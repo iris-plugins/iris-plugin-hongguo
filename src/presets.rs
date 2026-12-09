@@ -1,1 +1,470 @@
-//! Declarative workspace presets and theme helpers for Hongguo binge-watching.
+//! Declarative workspace presets, command/action identifiers, and binge-mode helpers
+//! for Hongguo short-drama playback on Iris `v0.0.24`.
+
+/// Plugin identifier declared in `plugin.json`.
+pub const PLUGIN_ID: &str = "hongguo.drama";
+
+/// Media source identifier declared in `plugin.json`.
+pub const SOURCE_ID: &str = "hongguo";
+
+/// Portrait 9:16 binge-watching workspace preset ID.
+pub const PRESET_PORTRAIT: &str = "binge-portrait";
+
+/// Landscape 16:9 binge-watching workspace preset ID.
+pub const PRESET_LANDSCAPE: &str = "binge-landscape";
+
+/// Borderless always-on-top immersive portrait preset ID (sidebar collapsed for continuous aspect lock).
+pub const PRESET_IMMERSE: &str = "binge-immerse";
+
+/// All declared Hongguo preset IDs in display order.
+pub const ALL_PRESET_IDS: [&str; 3] = [PRESET_PORTRAIT, PRESET_LANDSCAPE, PRESET_IMMERSE];
+
+/// Modal & timed-overlay identifiers.
+pub const MODAL_SEARCH_ID: &str = "hongguo_search";
+pub const MODAL_SETTINGS_ID: &str = "hongguo_settings";
+pub const DANMAKU_TRACK_ID: &str = "hongguo_danmaku";
+
+/// Declared command IDs (matching `plugin.json` `commands[].id`).
+pub const CMD_NEXT_EPISODE: &str = "next_episode";
+pub const CMD_PREV_EPISODE: &str = "prev_episode";
+pub const CMD_NEXT_DRAMA: &str = "next_drama";
+pub const CMD_TOGGLE_ORIENTATION: &str = "toggle_orientation";
+pub const CMD_TOGGLE_IMMERSE: &str = "toggle_immerse";
+pub const CMD_TOGGLE_DRAWER: &str = "toggle_drawer";
+pub const CMD_SEARCH: &str = "search";
+pub const CMD_CYCLE_SPEED: &str = "cycle_speed";
+pub const CMD_TOGGLE_FAVORITE: &str = "toggle_favorite";
+pub const CMD_TOGGLE_DANMAKU: &str = "toggle_danmaku";
+pub const CMD_EXIT_PRESET: &str = "exit_preset";
+pub const CMD_SETTINGS: &str = "settings";
+
+/// All 12 declared command IDs in manifest order.
+pub const ALL_COMMAND_IDS: [&str; 12] = [
+    CMD_NEXT_EPISODE,
+    CMD_PREV_EPISODE,
+    CMD_NEXT_DRAMA,
+    CMD_TOGGLE_ORIENTATION,
+    CMD_TOGGLE_IMMERSE,
+    CMD_TOGGLE_DRAWER,
+    CMD_SEARCH,
+    CMD_CYCLE_SPEED,
+    CMD_TOGGLE_FAVORITE,
+    CMD_TOGGLE_DANMAKU,
+    CMD_EXIT_PRESET,
+    CMD_SETTINGS,
+];
+
+/// Static UI action IDs dispatched by sidebar widgets, toolbar buttons, and status badges.
+pub const ACT_PRESET_PORTRAIT: &str = "preset_portrait";
+pub const ACT_PRESET_LANDSCAPE: &str = "preset_landscape";
+pub const ACT_PRESET_IMMERSE: &str = "preset_immerse";
+pub const ACT_EXIT_PRESET: &str = CMD_EXIT_PRESET;
+
+pub const ACT_NEXT_EPISODE: &str = CMD_NEXT_EPISODE;
+pub const ACT_PREV_EPISODE: &str = CMD_PREV_EPISODE;
+pub const ACT_NEXT_DRAMA: &str = CMD_NEXT_DRAMA;
+pub const ACT_TOGGLE_ORIENTATION: &str = CMD_TOGGLE_ORIENTATION;
+pub const ACT_TOGGLE_IMMERSE: &str = CMD_TOGGLE_IMMERSE;
+pub const ACT_TOGGLE_DRAWER: &str = CMD_TOGGLE_DRAWER;
+pub const ACT_SEARCH: &str = CMD_SEARCH;
+pub const ACT_CYCLE_SPEED: &str = CMD_CYCLE_SPEED;
+pub const ACT_TOGGLE_FAVORITE: &str = CMD_TOGGLE_FAVORITE;
+pub const ACT_TOGGLE_DANMAKU: &str = CMD_TOGGLE_DANMAKU;
+pub const ACT_SETTINGS: &str = CMD_SETTINGS;
+
+pub const ACT_TAB_RECOMMEND: &str = "tab_recommend";
+pub const ACT_TAB_RANK: &str = "tab_rank";
+pub const ACT_TAB_CATEGORY: &str = "tab_category";
+pub const ACT_TAB_SEARCH: &str = "tab_search";
+pub const ACT_TAB_EPISODES: &str = "tab_episodes";
+pub const ACT_TAB_LIBRARY: &str = "tab_library";
+
+pub const ACT_OPEN_EPISODES: &str = "open_episodes";
+pub const ACT_REFRESH: &str = "refresh_feed";
+pub const ACT_LOAD_MORE: &str = "load_more";
+pub const ACT_SEARCH_SUBMIT: &str = "search_submit";
+pub const ACT_RESET_DEVICE: &str = "reset_device";
+pub const ACT_CLEAR_HISTORY: &str = "clear_history";
+
+/// Parameterized action ID prefixes (dot-separated so every ID passes `iris_api::is_valid_id`).
+pub const ACT_PREFIX_HOME_SECTION: &str = "home_sec.";
+pub const ACT_PREFIX_CHART: &str = "chart.";
+pub const ACT_PREFIX_CATEGORY: &str = "cat.";
+pub const ACT_PREFIX_THEME: &str = "theme.";
+pub const ACT_PREFIX_DRAMA: &str = "drama.";
+pub const ACT_PREFIX_PLAY_DRAMA: &str = "play.";
+pub const ACT_PREFIX_PLAY_EP: &str = "ep.";
+pub const ACT_PREFIX_EP_CHUNK: &str = "chunk.";
+pub const ACT_PREFIX_FAV: &str = "fav.";
+
+/// Supported playback speed steps cycled by `cycle_speed`.
+pub const SPEED_STEPS: [f64; 4] = [1.0, 1.25, 1.5, 2.0];
+
+/// Returns the speed multiplier for `index` (clamped/wrapped safely into `SPEED_STEPS`).
+pub fn speed_at(index: usize) -> f64 {
+    SPEED_STEPS[index % SPEED_STEPS.len()]
+}
+
+/// Advances to the next speed step in `SPEED_STEPS`, returning `(next_index, next_speed)`.
+pub fn next_speed(current_index: usize) -> (usize, f64) {
+    let next_idx = (current_index.wrapping_add(1)) % SPEED_STEPS.len();
+    (next_idx, SPEED_STEPS[next_idx])
+}
+
+/// Formats a speed multiplier as a concise badge/button label (e.g. `"1.0×"`, `"1.25×"`).
+pub fn format_speed_label(speed: f64) -> String {
+    if (speed - 1.25).abs() < 0.01 {
+        "1.25×".to_string()
+    } else if (speed - 1.5).abs() < 0.01 {
+        "1.5×".to_string()
+    } else if (speed - 2.0).abs() < 0.01 {
+        "2.0×".to_string()
+    } else {
+        format!("{speed:.1}×")
+    }
+}
+
+/// Normalizes either a bare preset ID (`"binge-portrait"`) or a canonical host preset ID
+/// (`"plugin:hongguo.drama:binge-portrait"`) to its static Hongguo preset ID.
+pub fn normalize_preset_id(raw: &str) -> Option<&'static str> {
+    let bare = raw
+        .trim()
+        .strip_prefix("plugin:hongguo.drama:")
+        .unwrap_or(raw.trim());
+    match bare {
+        PRESET_PORTRAIT => Some(PRESET_PORTRAIT),
+        PRESET_LANDSCAPE => Some(PRESET_LANDSCAPE),
+        PRESET_IMMERSE => Some(PRESET_IMMERSE),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `preset_id` refers to one of Hongguo's declared presets
+/// (either bare or prefixed with `"plugin:hongguo.drama:"`).
+pub fn is_hongguo_preset(preset_id: &str) -> bool {
+    normalize_preset_id(preset_id).is_some()
+}
+
+/// Returns a concise Chinese label for a Hongguo preset ID.
+pub fn preset_short_label(preset_id: &str) -> Option<&'static str> {
+    match normalize_preset_id(preset_id)? {
+        PRESET_PORTRAIT => Some("竖屏 9:16"),
+        PRESET_LANDSCAPE => Some("横屏 16:9"),
+        PRESET_IMMERSE => Some("沉浸置顶"),
+        _ => None,
+    }
+}
+
+/// Recommends the standard docked preset matching a drama's aspect orientation.
+pub const fn recommended_preset_for_orientation(is_portrait: bool) -> &'static str {
+    if is_portrait {
+        PRESET_PORTRAIT
+    } else {
+        PRESET_LANDSCAPE
+    }
+}
+
+/// Computes the target preset when toggling between portrait and landscape modes.
+pub fn next_orientation_preset(current: Option<&str>) -> &'static str {
+    match current.and_then(normalize_preset_id) {
+        Some(PRESET_PORTRAIT | PRESET_IMMERSE) => PRESET_LANDSCAPE,
+        Some(PRESET_LANDSCAPE) | None => PRESET_PORTRAIT,
+        _ => PRESET_PORTRAIT,
+    }
+}
+
+/// Returns `true` if `current` is currently in a portrait-oriented preset (`binge-portrait` or `binge-immerse`).
+pub fn is_portrait_preset(current: Option<&str>) -> bool {
+    matches!(
+        current.and_then(normalize_preset_id),
+        Some(PRESET_PORTRAIT | PRESET_IMMERSE)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_plugin_sdk::api::{
+        AspectMode, ChromeStyle, ControlDensity, DockMode, PresetChromeStyle, PresetFitWindow,
+        PresetOnEof, PresetOsdAnchor, PresetSide, PresetThemeSpec, SidebarEntryPlacement,
+        SidebarTab, ThemeMode, TitlebarMode, is_valid_hex_color, is_valid_id,
+        v2::{Capability, Manifest},
+    };
+    use std::collections::BTreeSet;
+
+    const MANIFEST_JSON: &str = include_str!("../plugin.json");
+
+    #[test]
+    fn plugin_manifest_deserializes_and_validates_strictly() {
+        let manifest: Manifest =
+            serde_json::from_str(MANIFEST_JSON).expect("plugin.json must decode into v2::Manifest");
+        manifest
+            .validate()
+            .expect("plugin.json must pass Manifest::validate()");
+
+        assert_eq!(manifest.id, PLUGIN_ID);
+        assert_eq!(manifest.name, "红果短剧");
+        assert_eq!(manifest.version, "0.1.0");
+        assert_eq!(manifest.protocol, 2);
+        assert_eq!(manifest.abi, 2);
+        assert_eq!(manifest.entry.as_deref(), Some("plugin.wasm"));
+        assert_eq!(manifest.settings_command_id.as_deref(), Some(CMD_SETTINGS));
+
+        let expected_perms = [
+            Capability::NetHttp,
+            Capability::MediaSource,
+            Capability::ReadState,
+            Capability::ControlPlayback,
+            Capability::UiTheme,
+            Capability::UiSidebar,
+            Capability::UiModal,
+            Capability::UiStatus,
+            Capability::UiToolbar,
+            Capability::UiOverlay,
+            Capability::Notifications,
+        ];
+        assert_eq!(manifest.permissions.len(), expected_perms.len());
+        for cap in expected_perms {
+            assert!(
+                manifest.permissions.contains(&cap),
+                "missing capability {cap:?}"
+            );
+        }
+
+        assert!(!manifest.network.net_public);
+        assert!(manifest.network.public_ports.is_empty());
+        assert!(manifest.network.tcp_targets.is_empty());
+        let hosts: Vec<&str> = manifest
+            .network
+            .net_hosts
+            .iter()
+            .map(|r| r.host.as_str())
+            .collect();
+        for required in [
+            "hongguoduanju.com",
+            "*.fqnovel.com",
+            "*.snssdk.com",
+            "*.qznovelvod.com",
+            "*.fqnovelvod.com",
+            "*.douyinvod.com",
+            "*.byteimg.com",
+            "*.fqnovelpic.com",
+            "*.douyinpic.com",
+        ] {
+            assert!(hosts.contains(&required), "missing host rule {required}");
+        }
+        for rule in &manifest.network.net_hosts {
+            assert_eq!(rule.schemes, vec!["https".to_string()]);
+            assert_eq!(rule.ports, vec![443]);
+        }
+
+        assert_eq!(manifest.sources.len(), 1);
+        let src = &manifest.sources[0];
+        assert_eq!(src.id, SOURCE_ID);
+        assert_eq!(src.icon.as_deref(), Some("video"));
+        assert_eq!(src.badge.as_deref(), Some("红果"));
+        assert!(src.supports_search);
+        assert!(!src.requires_auth);
+        assert!(src.configurable);
+        assert!(!src.removable);
+
+        assert_eq!(
+            manifest.subscribe_events,
+            vec!["media_ended", "media_closed", "workspace_changed"]
+        );
+
+        assert_eq!(manifest.commands.len(), ALL_COMMAND_IDS.len());
+        assert!(
+            manifest.commands.iter().filter(|c| c.context_menu).count() <= 16,
+            "context_menu command count must not exceed 16"
+        );
+        for (cmd, expected_id) in manifest.commands.iter().zip(ALL_COMMAND_IDS.iter()) {
+            assert_eq!(cmd.id, *expected_id);
+            assert!(cmd.context_menu);
+            assert!(
+                cmd.shortcut_hint.as_deref().is_some_and(|s| !s.is_empty()),
+                "command {} missing shortcut_hint",
+                cmd.id
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_manifest_theme_and_presets_meet_host_bounds() {
+        let manifest: Manifest = serde_json::from_str(MANIFEST_JSON).unwrap();
+        let theme = manifest.theme.as_ref().expect("theme must be declared");
+        assert_eq!(theme.mode, Some(ThemeMode::Dark));
+        assert_eq!(theme.preferred_chrome_style, Some(ChromeStyle::Minimal));
+        assert_eq!(theme.density, Some(ControlDensity::Compact));
+        assert_eq!(theme.corner_radius, Some(0.0));
+        assert_eq!(theme.line.as_deref(), Some("#00000000"));
+        assert_eq!(theme.accent.as_deref(), Some("#FF4D5A"));
+
+        for color in [
+            &theme.window_bg,
+            &theme.panel,
+            &theme.hover,
+            &theme.selected,
+            &theme.line,
+            &theme.line_strong,
+            &theme.text,
+            &theme.text_muted,
+            &theme.text_dim,
+            &theme.text_faint,
+            &theme.accent,
+            &theme.accent_text,
+            &theme.danger,
+            &theme.overlay,
+            &theme.scrim,
+            &theme.titlebar_bg,
+            &theme.dock_bg,
+            &theme.sidebar_bg,
+            &theme.card_bg,
+            &theme.timeline_track,
+            &theme.timeline_buffer,
+            &theme.timeline_fill,
+            &theme.timeline_ab,
+            &theme.timeline_marker,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(is_valid_hex_color(color), "invalid hex color {color}");
+        }
+
+        let shell = theme.shell.as_ref().expect("theme.shell must be declared");
+        assert_eq!(shell.titlebar, Some(TitlebarMode::Hidden));
+        assert_eq!(shell.dock, Some(DockMode::BottomHover));
+        assert_eq!(shell.hide_dividers, Some(true));
+        assert_eq!(shell.sidebar_entries, Some(SidebarEntryPlacement::Bottom));
+        assert_eq!(shell.viewport_drag_window, Some(true));
+        assert_eq!(shell.fit_window_to_video, Some(true));
+        assert_eq!(shell.sidebar_width, Some(320.0));
+        assert_eq!(shell.floating_dock_max_width, Some(0.0));
+        assert_eq!(shell.dock_margin, Some(0.0));
+
+        assert_eq!(manifest.presets.len(), 3);
+        let ids: Vec<&str> = manifest.presets.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ALL_PRESET_IDS);
+
+        for preset in &manifest.presets {
+            assert_eq!(preset.open_source_id.as_deref(), Some(SOURCE_ID));
+            assert!(preset.name.len() <= 64);
+            assert!(preset.description.as_ref().is_none_or(|d| d.len() <= 160));
+
+            let layout = preset.layout.as_ref().expect("preset layout required");
+            assert_eq!(layout.theme, Some(PresetThemeSpec::SelfTheme));
+            assert_eq!(
+                layout.chrome_style,
+                Some(PresetChromeStyle::Auto),
+                "chrome_style MUST be auto so theme.shell is preserved"
+            );
+            assert_eq!(layout.fit_window_to_video, Some(PresetFitWindow::On));
+            assert_eq!(layout.sidebar_mode, Some(SidebarTab::Plugins));
+            assert_eq!(layout.osd_anchor, Some(PresetOsdAnchor::TopCenter));
+            if let Some([w, h]) = layout.window_size {
+                assert!((480.0..=7680.0).contains(&w));
+                assert!((300.0..=4320.0).contains(&h));
+            }
+            if let Some(dw) = layout.directory_width {
+                assert!((160.0..=640.0).contains(&dw));
+            }
+
+            let pb = preset.playback.as_ref().expect("preset playback required");
+            assert_eq!(pb.on_eof, Some(PresetOnEof::Next));
+            assert_eq!(pb.single_click_pause, Some(true));
+            assert_eq!(pb.seek_step, Some(5.0));
+            assert_eq!(pb.aspect, Some(AspectMode::Original));
+        }
+
+        let portrait = &manifest.presets[0];
+        let p_layout = portrait.layout.as_ref().unwrap();
+        assert_eq!(p_layout.window_size, Some([480.0, 854.0]));
+        assert_eq!(p_layout.directory_side, Some(PresetSide::Right));
+        assert_eq!(p_layout.directory_width, Some(320.0));
+        assert_eq!(p_layout.directory_open, Some(true));
+
+        let landscape = &manifest.presets[1];
+        let l_layout = landscape.layout.as_ref().unwrap();
+        assert_eq!(l_layout.window_size, Some([960.0, 540.0]));
+        assert_eq!(l_layout.directory_side, Some(PresetSide::Right));
+        assert_eq!(l_layout.directory_open, Some(true));
+
+        let immerse = &manifest.presets[2];
+        let i_layout = immerse.layout.as_ref().unwrap();
+        assert_eq!(i_layout.window_size, Some([480.0, 854.0]));
+        assert_eq!(i_layout.directory_open, Some(false));
+        assert_eq!(i_layout.always_on_top, Some(true));
+    }
+
+    #[test]
+    fn preset_and_speed_helpers_behave_consistently() {
+        assert_eq!(next_speed(0), (1, 1.25));
+        assert_eq!(next_speed(1), (2, 1.5));
+        assert_eq!(next_speed(2), (3, 2.0));
+        assert_eq!(next_speed(3), (0, 1.0));
+        assert_eq!(speed_at(99), 2.0);
+        assert_eq!(format_speed_label(1.0), "1.0×");
+        assert_eq!(format_speed_label(1.25), "1.25×");
+        assert_eq!(format_speed_label(1.5), "1.5×");
+        assert_eq!(format_speed_label(2.0), "2.0×");
+
+        assert!(is_hongguo_preset(PRESET_PORTRAIT));
+        assert!(is_hongguo_preset("plugin:hongguo.drama:binge-landscape"));
+        assert!(is_hongguo_preset("plugin:hongguo.drama:binge-immerse"));
+        assert!(!is_hongguo_preset("default"));
+        assert!(!is_hongguo_preset("plugin:other:binge-portrait"));
+
+        assert_eq!(recommended_preset_for_orientation(true), PRESET_PORTRAIT);
+        assert_eq!(recommended_preset_for_orientation(false), PRESET_LANDSCAPE);
+
+        assert_eq!(
+            next_orientation_preset(Some(PRESET_PORTRAIT)),
+            PRESET_LANDSCAPE
+        );
+        assert_eq!(
+            next_orientation_preset(Some(PRESET_IMMERSE)),
+            PRESET_LANDSCAPE
+        );
+        assert_eq!(
+            next_orientation_preset(Some(PRESET_LANDSCAPE)),
+            PRESET_PORTRAIT
+        );
+        assert_eq!(next_orientation_preset(None), PRESET_PORTRAIT);
+
+        let all_static_actions = [
+            ACT_PRESET_PORTRAIT,
+            ACT_PRESET_LANDSCAPE,
+            ACT_PRESET_IMMERSE,
+            ACT_EXIT_PRESET,
+            ACT_NEXT_EPISODE,
+            ACT_PREV_EPISODE,
+            ACT_NEXT_DRAMA,
+            ACT_TOGGLE_ORIENTATION,
+            ACT_TOGGLE_IMMERSE,
+            ACT_TOGGLE_DRAWER,
+            ACT_SEARCH,
+            ACT_CYCLE_SPEED,
+            ACT_TOGGLE_FAVORITE,
+            ACT_TOGGLE_DANMAKU,
+            ACT_SETTINGS,
+            ACT_TAB_RECOMMEND,
+            ACT_TAB_RANK,
+            ACT_TAB_CATEGORY,
+            ACT_TAB_SEARCH,
+            ACT_TAB_EPISODES,
+            ACT_TAB_LIBRARY,
+            ACT_OPEN_EPISODES,
+            ACT_REFRESH,
+            ACT_LOAD_MORE,
+            ACT_SEARCH_SUBMIT,
+            ACT_RESET_DEVICE,
+            ACT_CLEAR_HISTORY,
+        ];
+        let mut unique = BTreeSet::new();
+        for id in all_static_actions {
+            assert!(is_valid_id(id), "invalid action id {id}");
+            assert!(unique.insert(id), "duplicate action id {id}");
+        }
+    }
+}
