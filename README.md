@@ -1,0 +1,131 @@
+# 红果短剧 · Iris 专用刷剧插件 (`iris-plugin-hongguo`)
+
+面向 **Iris Media Player (`v0.0.24+`，Protocol v2 / ABI v2)** 打造的红果短剧专用追剧 Wasm 插件：纯 Rust 编译至 `wasm32-unknown-unknown`（零 WASI、零外部进程依赖），无需登录或 VIP，开箱支持全集 1080p 加密 MP4 边下边解、无边框暗夜追剧界面、竖屏 9:16 / 横屏 16:9 / 沉浸置顶三套工作区预设与顶部非遮挡定时弹幕。
+
+---
+
+## 核心特性
+
+- **极简无边框「红果暗夜极简」主题**：深曜石底色（`#090A0E`）搭配红果珊瑚红强调色（`#FF4D5A` / `#FF6B76`），隐藏标题栏、零分割线（`hide_dividers: true`）、视口拖拽移动窗口、底缘悬浮控制条（`bottom_hover`）。
+- **三套专用刷剧工作区预设**：一键切入竖屏 9:16、横屏 16:9 或纯享沉浸置顶模式；播放中检测到横/竖屏与当前预设不匹配时，侧栏直接给出「一键切换」提示；点击**退回默认**即可完整恢复 Iris 原生本地视频播放界面（不污染 `settings.conf`）。
+- **全集加密 MP4 流式解密 (`StreamSource::RandomAccess`)**：通过匿名设备注册 + v5 签名拉取完整剧集列表与直链，自动避开 libmpv 不支持的 `bytevc2` 私有编码（优先选择 `h264` / `hevc` 高清流），在 `StreamStore` 中按 Range 分片完成 `moov` 快启重排与 AES-128-CTR 实时解密，全程常驻内存仅 1–2 MiB。
+- **专注红果六标签剧库侧栏**：集成 **推荐 / 榜单 / 分类 / 搜索 / 选集 / 追剧** 六个视图，支持 30 集分段选集（轻松驾驭 600+ 集长漫剧）、追剧收藏与观看历史断点续播。
+- **顶部非遮挡定时弹幕**：采用 Iris `TimedCue` 窗口化定时覆盖层，将弹幕错峰排布于视口上方 `6%–32%` 的 5 条轨道中，不遮挡人物主体与底部字幕。
+- **最小权限网络白名单**：不申请宽泛的 `net_public`，仅向 `hongguoduanju.com` 及必要的 `*.fqnovel.com`、`*.snssdk.com`、VOD CDN 与封面图域名开放 HTTPS 443 访问，并声明 `sensitive_keys` 防止设备 Cookie、签名头与 `spade_a` 泄露至日志。
+
+---
+
+## 三套刷剧工作区预设
+
+| 预设名称 | ID | 窗口初始尺寸 | 侧栏状态 | 置顶 | 贴合视频比例 | 适用场景 |
+|---|---|---|---|---|---|---|
+| **红果竖屏刷剧 9:16** | `binge-portrait` | `480 × 854` | 右侧展开（`320px`） | 否 | `on` | 日常刷竖屏短剧，边看边选集/挑剧 |
+| **红果横屏看剧 16:9** | `binge-landscape` | `960 × 540` | 右侧展开（`320px`） | 否 | `on` | 观看横屏漫剧、AI 剧或传统横屏短剧 |
+| **红果纯享沉浸 · 竖屏置顶** | `binge-immerse` | `480 × 854` | 收起 | **是** | `on` | 悬浮置顶专注追剧；收起侧栏保证在 `v0.0.24` 及 `main` 上均持续锁定视频比例 |
+
+> **如何退回本地视频模式？**
+> 点击红果侧栏顶部、底栏工具条上的 **「退回默认」** 按钮，或在右键菜单 / 命令面板（`⌘P` / `Ctrl+P`）执行 **「退回 Iris 默认模式」**（推荐快捷键 `Alt+Shift+Q`），即可还原 Iris 默认工作区与本地文件源。
+
+---
+
+## 安装方式
+
+### 方式一：安装 `.irisplugin` 发布包（推荐）
+
+1. 前往本仓库 **GitHub Releases** 下载最新的 `hongguo.drama-v0.1.0.irisplugin`（并可对照 `SHA256SUMS` 校验）。
+2. 打开 **Iris Media Player (`v0.0.24+`)**，进入 **设置 → 插件**。
+3. 点击 **从本地安装包安装**（或直接填写 GitHub Releases 安装包链接），在权限审阅弹窗中核对权限与域名白名单后确认安装。
+4. 在侧栏切换到 **插件** 标签，或通过 Iris 工作区预设选择器切换到 **红果竖屏刷剧 9:16** 即可开始刷剧。
+
+### 方式二：源码构建与开发者模式加载
+
+```bash
+# 1. 编译优化后的 Wasm 产物并打包确定性 .irisplugin
+cargo build --release --target wasm32-unknown-unknown
+python3 -B scripts/pack.py
+
+# 产出路径：
+#   dist/hongguo.drama-v0.1.0.irisplugin
+#   dist/SHA256SUMS
+
+# 2. 若需本地开发热重载（Iris DevTools 模式）：
+python3 -B scripts/pack.py --dev-dir dist/dev
+```
+
+---
+
+## 快捷键与刷剧操控
+
+### 1. Iris 内置即用快捷键（安装后直接生效）
+
+| 快捷键 | 功能 |
+|---|---|
+| `PageUp` / `PageDown` | 上一集 / 下一集（自动对接红果剧集播放列表） |
+| `Space` / 单击画面 | 暂停 / 继续播放 |
+| `←` / `→` | 快退 / 快进 5 秒（预设已设 `seek_step: 5.0`） |
+| `[` / `]` | 减速 / 加速播放 |
+| `Tab` | 展开 / 收起红果侧栏 |
+| `T` | 窗口置顶开关 |
+| `Alt+W` | 贴合视频比例开关 |
+| `⌘P` / `Ctrl+P` | 打开命令面板搜索红果命令 |
+
+### 2. 红果插件命令与推荐自定义按键
+
+由于 Iris `v0.0.24` 的 `shortcut_hint` 仅作展示提示，不会自动覆盖用户全局键位，建议打开 **Iris 设置 → 快捷键 → 插件命令** 按下表一键绑定（所有 12 条命令同时已注册到视口右键菜单与命令面板）：
+
+| 命令 ID | 功能 | 推荐快捷键 |
+|---|---|---|
+| `next_episode` | 下一集 | `J` |
+| `prev_episode` | 上一集 | `K` |
+| `next_drama` | 换一部热剧 | `N` |
+| `toggle_orientation` | 切换竖屏 9:16 / 横屏 16:9 模式 | `V` |
+| `toggle_immerse` | 切换纯享沉浸置顶 | `I` |
+| `toggle_drawer` | 展开 / 收起红果侧栏 | `E` |
+| `search` | 搜索红果短剧 | `/` |
+| `cycle_speed` | 循环切换倍速（`1.0×` / `1.25×` / `1.5×` / `2.0×`） | `X` |
+| `toggle_favorite` | 追剧收藏开关 | `S` |
+| `toggle_danmaku` | 开关顶部定时弹幕 | `D` |
+| `exit_preset` | 退回 Iris 默认模式 | `Alt+Shift+Q` |
+| `settings` | 打开红果短剧设置 | `Alt+,` |
+
+---
+
+## 本地开发、测试与打包
+
+需 Rust `1.100.0` 工具链及 `wasm32-unknown-unknown` 目标（仓库 `rust-toolchain.toml` 已声明）：
+
+```bash
+# 格式检查
+cargo fmt --all -- --check
+
+# 全量单元测试（含加密签名黄金向量、CENC MP4 重写与 UI 门禁校验）
+cargo test
+
+# 严格 Clippy 检查
+cargo clippy --all-targets -- -D warnings
+
+# Wasm 零 WASI 编译检查
+cargo check --target wasm32-unknown-unknown
+
+# 发布版编译 + 确定性打包（Stored ZIP + SHA256SUMS）
+cargo build --release --target wasm32-unknown-unknown
+python3 -B scripts/pack.py
+```
+
+---
+
+## Iris `v0.0.24` 协议边界说明
+
+本插件严格遵循 Iris `v0.0.24` 正式协议（零未定义字段），充分利用了当前版本支持的无边框壳层、工作区预设、媒体源、`RandomAccess` 流式解密和窗口化定时覆盖层。以下三项更深度的宿主原生体验在 `v0.0.24` 协议层暂未开放，已整理为增量演进提案见 [docs/PROTOCOL_V0_0_25_PROPOSAL.md](docs/PROTOCOL_V0_0_25_PROPOSAL.md)：
+
+1. **窗口比例锁与更低竖屏最小宽度**：当前 `fit_window_to_video` 依赖视频帧元数据加载后触发，且受限于全局 `MIN_WINDOW_SIZE = 480×300`（竖屏 9:16 最小约 `480×854`）以及 Iris `main` 上展开侧栏时暂停比例锁的策略——因此本插件额外提供了默认收起侧栏的 **「红果纯享沉浸 · 竖屏置顶」** 预设以保证全版本连续比例锁。
+2. **预设级隐藏宿主内置标签与本地入口**：当前预设可默认聚焦到 `plugins` 侧栏标签，但宿主仍保留「文件 / 源 / 队列」标签与本地打开入口，需通过 `v0.0.25` 协议扩展实现预设级专注裁剪。
+3. **预设作用域快捷键自动覆写**：当前 `shortcut_hint` 仅作提示，需用户在「设置 → 快捷键」中手动绑定；`v0.0.25` 提案定义了受控、可审阅且退出预设即自动撤销的预设级临时键位层。
+
+---
+
+## 许可协议与致谢
+
+- 本项目遵循 **[GPL-3.0-only](LICENSE)** 开源协议。
+- 协议调研、匿名设备注册、签名算法与 CENC-AES-CTR MP4 流式解密方案参考并致谢开源项目 [`zfdang/hongguo-open-player`](https://github.com/zfdang/hongguo-open-player)（GPL-3.0-only）及相关上游社区研究成果。
+- 本插件仅作为第三方开源播放器 Iris 的社区扩展工具，不存储或分发任何受版权保护的影视内容。
