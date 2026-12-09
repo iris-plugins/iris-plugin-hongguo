@@ -1,0 +1,5 @@
+/target
+/dist
+*.irisplugin
+SHA256SUMS
+.DS_Store

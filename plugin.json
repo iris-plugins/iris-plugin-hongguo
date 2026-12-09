@@ -1,0 +1,22 @@
+{
+  "id": "hongguo.drama",
+  "name": "红果短剧",
+  "version": "0.1.0",
+  "protocol": 2,
+  "abi": 2,
+  "author": "Community",
+  "description": "红果短剧 Iris 插件（支持浏览、搜索、加密 MP4 流式解密与追剧工作区预设）",
+  "entry": "plugin.wasm",
+  "permissions": [
+    "media_source",
+    "control_playback",
+    "read_state",
+    "ui_sidebar",
+    "ui_status",
+    "ui_toolbar",
+    "ui_modal",
+    "ui_theme",
+    "notifications",
+    "net_http"
+  ]
+}

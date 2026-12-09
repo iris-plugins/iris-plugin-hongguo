@@ -1,0 +1,844 @@
+{
+  "meta": {
+    "source_repo": "https://github.com/zfdang/hongguo-open-player",
+    "commit": "ce5d23242eb0cfad60b35607f5d1b4f3e573e1c5",
+    "generated_at": "2026-12-09",
+    "fixed_now_ms": 1796800000123,
+    "fixed_ts_sec": 1796800000,
+    "fixed_process_nonce_hex": "00112233445566778899aabbccddeeff1020",
+    "fixed_process_nonce_b64url": "ABEiM0RVZneImaq7zN3u_xAg",
+    "fixed_process_started_ms": 1796800000123,
+    "fixed_device": {
+      "device_id": "3427596767620026",
+      "iid": "3427596767624122",
+      "cdid": "2c209a94-9ff4-4b0a-a106-a296dea586de"
+    },
+    "note_on_existing_fixtures": "Also run all 36 upstream golden vectors in test/fixtures/v5/signing-v5-carrier.json (4) and test/fixtures/v5/signing-v5-f13.json (32)."
+  },
+  "constant_locations": {
+    "sm3_pure_js": {
+      "file": "src/server/native/sm3.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/sm3.js",
+      "start_line": 2,
+      "end_line": 35
+    },
+    "v5_magic_license_sign_key_sbox": {
+      "file": "src/server/native/v5-sign.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/v5-sign.js",
+      "start_line": 38,
+      "end_line": 58
+    },
+    "v5_hash_table": {
+      "file": "src/server/native/v5-sign.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/v5-sign.js",
+      "start_line": 61,
+      "end_line": 69
+    },
+    "v5_hash_f13_and_branch": {
+      "file": "src/server/native/v5-sign.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/v5-sign.js",
+      "start_line": 74,
+      "end_line": 123
+    },
+    "v5_aes_v3": {
+      "file": "src/server/native/v5-sign.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/v5-sign.js",
+      "start_line": 140,
+      "end_line": 209
+    },
+    "v5_medusa_and_helios": {
+      "file": "src/server/native/v5-sign.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/v5-sign.js",
+      "start_line": 253,
+      "end_line": 367
+    },
+    "v5_playback_ua_and_query": {
+      "file": "src/server/native/app-source.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/app-source.js",
+      "start_line": 46,
+      "end_line": 50
+    },
+    "v3_device_profile": {
+      "file": "src/server/native/app-source.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/app-source.js",
+      "start_line": 53,
+      "end_line": 59
+    },
+    "v3_branch2_sv_and_orders": {
+      "file": "src/server/native/app-source.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/app-source.js",
+      "start_line": 102,
+      "end_line": 103
+    },
+    "v3_hash_f13_and_xgorgon": {
+      "file": "src/server/native/app-source.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/app-source.js",
+      "start_line": 116,
+      "end_line": 139
+    },
+    "v3_device_proto_and_sbox": {
+      "file": "src/server/native/app-source.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/app-source.js",
+      "start_line": 141,
+      "end_line": 142
+    },
+    "v3_aes_v3_xmxor_medusa_helios": {
+      "file": "src/server/native/app-source.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/app-source.js",
+      "start_line": 147,
+      "end_line": 168
+    },
+    "v3_signed_search_and_metadata": {
+      "file": "src/server/native/app-source.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/app-source.js",
+      "start_line": 258,
+      "end_line": 339
+    },
+    "spade_a_and_decrypt_spade_url": {
+      "file": "src/server/native/app-source.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/app-source.js",
+      "start_line": 402,
+      "end_line": 437
+    },
+    "tt_encrypt_kdf_salt_and_register": {
+      "file": "src/server/native/playback-device.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/playback-device.js",
+      "start_line": 14,
+      "end_line": 133
+    },
+    "danmaku_base_params_and_signers": {
+      "file": "src/server/native/danmaku-sign.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/danmaku-sign.js",
+      "start_line": 125,
+      "end_line": 366
+    },
+    "argus_shortplay_signer": {
+      "file": "src/server/native/argus.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/argus.js",
+      "start_line": 162,
+      "end_line": 292
+    },
+    "mp4_cenc_box_rewrite_and_plan": {
+      "file": "src/server/native/hongguo.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/native/hongguo.js",
+      "start_line": 842,
+      "end_line": 1220
+    },
+    "mp4_range_media_streaming_decrypt": {
+      "file": "src/server/services/rangeMedia.js",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/src/server/services/rangeMedia.js",
+      "start_line": 7,
+      "end_line": 118
+    },
+    "existing_v5_carrier_fixtures": {
+      "file": "test/fixtures/v5/signing-v5-carrier.json",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/test/fixtures/v5/signing-v5-carrier.json",
+      "count": 4
+    },
+    "existing_v5_f13_fixtures": {
+      "file": "test/fixtures/v5/signing-v5-f13.json",
+      "abs_path": "/Users/alpen/.gemini/antigravity/brain/af02b3e5-c79c-4f12-b9a8-0059f538659e/scratch/hongguo-open-player/test/fixtures/v5/signing-v5-f13.json",
+      "count": 32
+    }
+  },
+  "sm3": [
+    {
+      "name": "empty",
+      "input_utf8": "",
+      "expected_hex": "1ab21d8355cfa17f8e61194831e81a8f22bec8c728fefb747ed035eb5082aa2b"
+    },
+    {
+      "name": "abc",
+      "input_utf8": "abc",
+      "expected_hex": "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0"
+    },
+    {
+      "name": "two_blocks_abcd_x16",
+      "input_utf8": "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd",
+      "expected_hex": "debe9ff92275b8a138604889c18e5a4d6fdb70e5387e5765293dcba39c0c5732"
+    },
+    {
+      "name": "query_string_sample",
+      "input_utf8": "aid=8662&app_name=novelread&version_code=73932&device_id=3427596767620026&_rticket=1796800000123",
+      "expected_hex": "16c2989597f2ee2b766c69d9862ad5d8f6bea0b487974aff6ec7f1c4fc00b94d"
+    }
+  ],
+  "v5_signer": {
+    "aes_v3_v5_variants": [
+      {
+        "ts": 1796800000,
+        "word_mod4": 0,
+        "key_hex": "d4ceeaacf94e63fe4d16cad4aad8aa74",
+        "iv_hex": "8c40f9208b4ca8c8d75642919f62030a",
+        "source_hex": "fe5c710ce65711a73599c7cb499db0cf3cc1c61a7a6042e8974fb673ad49739d3fb12ef58c5c50e2ff64ce31f901b6d85b101b395fb992e520e28440891806a0aa4dfc05616e6486f8a133867ead5e8fcbde6da2ea42f40772bf79754d3a9d9518720fd4d648414c4142c9078c433b6cd85d968d705c318ce0f317104de3444b9d04c457c90b48d7d04c1e0816c1ea2a5d7aaff4919786e9db8ecc8d44d2ea1854657792567bcf323651398c03b3932e1b0543bac19e93509890404cd8b6c35deac6291a1d447742b2a85b7f1c832a3534e8e076faaae3fa1074bca1a0b999a3fcfcb50db2fd029552485722fee74d16b8042cad47d8bb399fb1e03e0801e965bdeeb1d2",
+        "expected_hex": "99fe5c790ce65713a77599c7cb499db0ce3cc1c60a7a6042e8976fbe73adc9719c7fb126f58c5c50e2bf44ce31fd81b6d85b1013395f3990e460c28450891804a1ea4df415656e6486b8a133967e2d5e8ecbde65b2eec2f60772bf797549ba9f95585207d4d648434c4162c90788433b6c985d9e9d70dc318de0f317004de3444b9d24cc47cd0b48d7906c161812c1e82a5d5aa7e4951786e89baec49d40d2ea1954457f8252fbcd337651398c03b3932f5b054bbac19e9150d8b0485cd836c15ceae6211a1d447743b2885b7f1883283474e8e866feaae1fb1074b4b1a43999a2bcdcb50db67d029552485f22fe674d17f8042cbd4358b9399fb1e03e0801e965bdeeb1d2"
+      },
+      {
+        "ts": 1796800001,
+        "word_mod4": 1,
+        "key_hex": "d4ceeaacf94e63fe4d16cad4aad8aa74",
+        "iv_hex": "8c40f9208b4ca8c8d75642919f62030a",
+        "source_hex": "d88d6d59f37aa3aa828ae772023150dfa3b4501abb26cc92a2429acb1f9157e00dbba87df369410a5c19869f966f39cc7890732a9455f14f797ef03c96734353b19e7fae6c14eebf82113f7561a3aabf889628fc58dc579178398737b8e92bfb21e745bd2652e2fe7d403ec58c08efa084358ec7f035764d1484644be23171fec85feb685c8bbf7cbd7ba5fc5e29e7ab0556e31900d0094d08207d998968be012cd2c7a2ae79cd0da1dd9beded38a1c87aa97bf7d844b4dbdab20f6d8ab7b4b49a020c9a571674ae1a858add6e67ed4488aea7acd6783bc1cc4a319bdbcb9708f92ca26e75248447f83846197a2f37f0c4feb6cd7b62e752a242dc5f0142efb2525aee0c",
+        "expected_hex": "2098ad6559f77aa3aac2aaef7206b150dfa3b4580abfa6ce92a2429acb1f9155e04d9ba86df769430a1c19869f92ef3bcc38b07b2a9455f34e395ef82c92f34152b19e7fae6894ecbe823137656523a8bfc8b620ec5cdc559038398f27b8e929fa21c74dbd26d2e0fe3d4036c58c88eda0c4358ed7f035764d14846c5be2b173fe885fe3785c8bbd7dfd5badec5ea9e5ab4576eb0904500b4c08007d898968be006cd2c7a2aaf9cf0ce1fd9bfde9b8a3c83a8973e7d8c4b6db9a92077d8a37b4b49a02048a571676ae1aa582cd6e67ef4488aea7acd27839c0cc6a319bdfcb9709b92caa7e71a48447f83846197aaf37f1c4debecd7f62e552a242dc5f0142efb2525aee0c"
+      },
+      {
+        "ts": 1796800002,
+        "word_mod4": 2,
+        "key_hex": "d4ceeaacf94e63fe4d16cad4aad8aa74",
+        "iv_hex": "8c40f9208b4ca8c8d75642919f62030a",
+        "source_hex": "84db361be31307f080bbdaecca1e1f4a50ccd26c331c45d6bf15fa5fb5c752b2a1c857633aacd8ebfb7cbcf28873ebfb8c2e201eeaa32f64512d058d3c856f2cc85772b5e562a25ed5a8ffff1d2b50dc358dc3b95a5b7c88381737e2e4427e4e9ed467c6732a1761b1600493e20fd25477e45941c093df58f3e2f1e5f674fd8c04e121c5c3fc29d92bc2e877b5b1b7aa108ae53cb5ee3ce2f5165bfcf71f7f206d78a3c497e098a4ad17704b4686190e494e57da5d56dde8acd7459a8e96c1526302194b4d0a4d1ea81e0c0d92014f90fd672b00e6e9d8590c126616d3d3fe0a0e76f484bf2eb2a900f2dc447f720c4dad52010fed7c932092e4ba1fff62395840c446db",
+        "expected_hex": "5a84fb3e0be39305f0c09bdaecca1e1f4a50ccd26c379c47d7ff35f25fb54752b3a1c857633a2cd8ebfb5cb4f28c73e9fb8c2e281eeea32d65110d0d8d3c856d2d885772a5e162a05ed588ffff1d2b52dd358dcba95adb7e8978173ff2e0427c4fdef46fd677aa1761f1400483e68fd05577e45941c013dd59b3c2f9e5f2f4fd8d44e121c5c7fc29d86be2e077b1b1b5ab10aaed3cb56e3ee2f5365bfcf39f7d206d58abc497e098a4ed17785b4206190f496e57ca5dd6dde9ecf74d9a8e96c3536302195b490a4f1fe81e040d92814f90bd672300e669da594c326e16d3d3fc0a0e76f484bb2eb2a840f2d4447f720e4ded52091fed7c912092e4ba1fff62395840c446db"
+      },
+      {
+        "ts": 1796800003,
+        "word_mod4": 3,
+        "key_hex": "d4ceeaacf94e63fe4d16cad4aad8aa74",
+        "iv_hex": "8c40f9208b4ca8c8d75642919f62030a",
+        "source_hex": "772efaa9e25bcc5e8685b40fdc465f191b605da0a2b621562007ea4de89f27f76538cf4200efe152173fffbf88fd4103a44f74128f3525e1b1209fe438dbb26629a619032d8dd4fc3ac08f7fcccf78faf1f1760bbde164b51bb0e33a3f6d96d9cd48bd9ab5e57fb1032ea12f70633c38e57664dc0a2533edc9d57120f896fc1a8c7611190bd6c013f607e5f25da38f0263910aaa3d9c53d24153cd7272089598e0f4c12f1811aecc7ed0221faff9860249b5d5b952b3dab0fcd63f54bd4c9b9b9e2abb214b5a8986b8bd67f0a2a77d5ed432dad77b63ed1c470ec693d72d76682fa89e2246be1efeec01b6b21f0c50d7fad1e40c261d93c4cdf5b675e2ce497018e8ae23",
+        "expected_hex": "a1372ef2a9e65bce5fc6a5b40fdc465d195b405db0a2b621566027ea5dec1f27f66538cf5200efe353573fffaf8cfd4102e46f7c028fb525e0b1009fe438dbb06769a611132d8dd6fd7ae08f6fc8cf78fab1d1760bb9e164b45b90e32a3b6d94d9cd48bd9ab1e57fb0430ea93f70e33c39a57664cc0ea533ed89d57130f896fc1b8c5619090bd6c213f607e5e25da38f0363910aba399c51d20153c56272089599e0d4c93f1811aecd7ed0221fabf9840309b5ddb952b3dab1bcd63f54b94c9b9bde2abb314bda8b87b8bd67f0a6a77f5ed432d2c77b63ed1d070ece93d7ad74686f889e3246be1effec01b6a21b8c50d6bad1e41c261d93c4cdf5b675e2ce497018e8ae23"
+      }
+    ],
+    "get_video_tab": {
+      "base_url": "https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v1/",
+      "query_values": {
+        "aid": "8662",
+        "app_name": "novelread",
+        "version_code": "73932",
+        "version_name": "7.3.9.32",
+        "channel": "vivo_8662_64",
+        "device_platform": "android",
+        "device_type": "PGT-AN10",
+        "os_version": "12",
+        "update_version_code": "73932",
+        "manifest_version_code": "73932",
+        "pv_player": "73932",
+        "iid": "3427596767624122",
+        "cdid": "2c209a94-9ff4-4b0a-a106-a296dea586de",
+        "device_id": "3427596767620026",
+        "video_id": "7710505564828093465",
+        "video_id_type": "0",
+        "device_level": "1",
+        "need_all_video_definition": "1",
+        "need_mp4_align": "0",
+        "use_os_player": "0",
+        "video_platform": "1024",
+        "source": "0",
+        "from_video_id": ""
+      },
+      "body_hex": null,
+      "now_ms": 1796800000123,
+      "ts_sec": 1796800000,
+      "rng_u32_draws": {
+        "helios_random": 287454020,
+        "medusa_msg_rand": 1432778632,
+        "medusa_nonce": 2578103244,
+        "medusa_xm_rand": 305419896
+      },
+      "expected_query": "aid=8662&app_name=novelread&version_code=73932&version_name=7.3.9.32&channel=vivo_8662_64&device_platform=android&device_type=PGT-AN10&os_version=12&update_version_code=73932&manifest_version_code=73932&pv_player=73932&iid=3427596767624122&cdid=2c209a94-9ff4-4b0a-a106-a296dea586de&device_id=3427596767620026&video_id=7710505564828093465&video_id_type=0&device_level=1&need_all_video_definition=1&need_mp4_align=0&use_os_player=0&video_platform=1024&source=0&from_video_id=&_rticket=1796800000132",
+      "expected_hash_f13_v5_hex": "e9bf782fe6a07d805c4bccf66d9b6ed16c7bd997",
+      "expected_url": "https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v1/?aid=8662&app_name=novelread&version_code=73932&version_name=7.3.9.32&channel=vivo_8662_64&device_platform=android&device_type=PGT-AN10&os_version=12&update_version_code=73932&manifest_version_code=73932&pv_player=73932&iid=3427596767624122&cdid=2c209a94-9ff4-4b0a-a106-a296dea586de&device_id=3427596767620026&video_id=7710505564828093465&video_id_type=0&device_level=1&need_all_video_definition=1&need_mp4_align=0&use_os_player=0&video_platform=1024&source=0&from_video_id=&_rticket=1796800000132",
+      "expected_headers": {
+        "x-khronos": "1796800000",
+        "x-helios": "RDMiEWXhBuMS9xuy46xbrQzGNUqHgEZfAtLNfPM+kMBqCMvu",
+        "x-medusa": "Bf4Yay21V6FJixUoP0u2RyKT1D3MuwABqMp4XiQWASsGWLaUi+oLnx34gcrHpaLwsONKkhaJtyosX6uTHG3f/EqBj6Dj8fJPC2RwDz2fyUAwaL2VFPBLFiTHK+ERDCGhwBgireYN2Im4lcBOBoGfojDlEr+JlNrSVML03/5feoD6RbSxy73oFxPRwqyBS6q7sHCaCIVU3RcBZsNNOpbJprSMOKgloAQc1Nf6t6CqoL/b3F00bUT6RecL3PXlSHqzoASCRGjK151JCjWdf0jbihueOb85ZboPV3prjeDkT0Qz6YIZ9lsWf3cPgaSaz4oKQJ8VP9+g4QuR+ZaYNPyXS357T1nYXZKmtWRr1pb5wwok3oSfows5f3AHZDB13f04mXfI3c6dD1wgFjXRQInd1gpkT7RNEO5bVPceHDDUG8D+Pr37CWpfUK/t3HMTnM6xiBAVnCyzCV8hcxbDc3dh18UrSOaj22h+cbv11CdXTaN3QxS791pptMQUY1NHGnlb1eT9euuY/jAiwOv/g7ggIGuCyjxs2yp6Jk2fNhXdbcIoh8EQKQAnrZefKMkTBNWuUwhaBMPF7CbmjzTLoR/Q17kNfQeYZBBQQXzk719HRd1eHOec7tMmYtoCjsakWk6sJ1y1+q/J//qvyf+qmQ=="
+      }
+    },
+    "post_multi_video_detail": {
+      "base_url": "https://reading.snssdk.com/novel/player/multi_video_detail/preload/v1",
+      "query_values": {
+        "aid": "8662",
+        "app_name": "novelread",
+        "version_code": "74332",
+        "version_name": "7.4.3.32",
+        "channel": "vivo_8662_64",
+        "device_platform": "android",
+        "device_type": "PGT-AN10",
+        "os_version": "12",
+        "update_version_code": "74332",
+        "iid": "3427596767624122",
+        "cdid": "2c209a94-9ff4-4b0a-a106-a296dea586de",
+        "device_id": "3427596767620026"
+      },
+      "body_json_utf8": "{\"biz_param\":{\"detail_page_version\":0,\"device_level\":1,\"disable_digg_stat\":false,\"disable_video_relate_book\":false,\"need_all_video_definition\":true,\"need_mp4_align\":false,\"use_os_player\":false,\"use_server_dns\":false,\"video_platform\":1024},\"series_id\":\"7710503618658454553\",\"dr_scene\":\"preload\"}",
+      "body_gzip_hex": "1f8b0800000000000013558d4b6ec3300c44efc2b517766327812e43d0d1d8204a4b02a5184883dcbd403f2eba7df366e649b37e7011978dc293229aa8719115bcc3abe644a1ef2862d71bd8b0c3280c1d45ad321b38eaba726dd2282c62157fc9ae11991d260d3ce7fc7e1809882c663f4ac4a249dbd755f3fbafb09591c5744d47ef5ec1b9723179c0ffd10adfe11c533df0f77631694bf68dc2d0bf8daf8e2a5c51592305ba5c867eea4fe7e17a9eaee3344ed3893a8acef586040a541c9625d2eb1366b80fbc26010000",
+      "body_md5_hex": "37e4f04d548c7660bc213b550f11a6a8",
+      "now_ms": 1796800000123,
+      "ts_sec": 1796800000,
+      "rng_u32_draws": {
+        "helios_random": 573785173,
+        "medusa_msg_rand": 1719109785,
+        "medusa_nonce": 2864434397,
+        "medusa_xm_rand": 2271560481
+      },
+      "expected_query": "aid=8662&app_name=novelread&version_code=74332&version_name=7.4.3.32&channel=vivo_8662_64&device_platform=android&device_type=PGT-AN10&os_version=12&update_version_code=74332&iid=3427596767624122&cdid=2c209a94-9ff4-4b0a-a106-a296dea586de&device_id=3427596767620026&_rticket=1796800000180",
+      "expected_hash_f13_v5_hex": "0b2a555be19c6d8adc8313db0d8cee657507d6f1",
+      "expected_url": "https://reading.snssdk.com/novel/player/multi_video_detail/preload/v1?aid=8662&app_name=novelread&version_code=74332&version_name=7.4.3.32&channel=vivo_8662_64&device_platform=android&device_type=PGT-AN10&os_version=12&update_version_code=74332&iid=3427596767624122&cdid=2c209a94-9ff4-4b0a-a106-a296dea586de&device_id=3427596767620026&_rticket=1796800000180",
+      "expected_headers": {
+        "x-khronos": "1796800000",
+        "x-helios": "VUQzIt6pnZ2unPeFEJUSID+/DCVYKdA048jwRdw3W++NUi8o",
+        "x-medusa": "Bf4Yay21V6FJixUoP0u2RyKT1D3dzAABAcoBQ2WDgckFWBs0rVvfn8Q0h8RhOxdzQpWnop+3NUwoJnQ0WO7Vq89OZCuP4UW+CcdIdPdRXa3WiMC0k7FU9B10aaot3WDraJdMqSmA7TO2VYXDahOflFXi9OWq+DEEDSrpTJJ/nHYwO82qC+y2RKUbidfE30t+5ocXw+N7Rm7hTA0Te7xKAKS+gcCPPCIOiOsan7QNgfYFMNHG/e8xCDPi6drommnYjFpm/5GSd4rleFe3IUuZVp9srtKCMsMl40mBuRxTzYuj5C9mMKlxS0Si8RFTlBB0phCJ54UwNedXY+DZx4N1Czs/ZmpnIxtE+JBjnAse89fuGxcOHTc6ybyVrpGyxhaiN571Cr2UC/DQe86W89P3sAJeGAZxY+ZyAwTwYw1nIM1cXoZllZ/ayvixrTrQE33w+woIjUrKxg0v2zLXWh2Do5H98q68LheG3Fb3vs6ab5EM2NdN/oBLpSteTBN9XfW7R1ZQ/GEQipg4eUBhq0BrKQ3YBCNKjsRWuiWcVUMJaaXCl+dWzXNEHwDZgamzmtWBD22PLkbi8Dvlgt3ehav3pEqZVoXYk+cCKw1RMrlAk36UjTWi9imSR0Sjm5KejrhpdFNN+ifr//on6/+7qg==",
+        "Content-Type": "application/json; charset=utf-8",
+        "x-ss-stub": "37E4F04D548C7660BC213B550F11A6A8"
+      }
+    },
+    "helios_v5": {
+      "ts_sec": 1796800000,
+      "random_u32": 287454020,
+      "expected": "RDMiEWXhBuMS9xuy46xbrQzGNUqHgEZfAtLNfPM+kMBqCMvu"
+    },
+    "medusa_v5": {
+      "query": "aid=8662&app_name=novelread&version_code=73932&version_name=7.3.9.32&channel=vivo_8662_64&device_platform=android&device_type=PGT-AN10&os_version=12&update_version_code=73932&manifest_version_code=73932&pv_player=73932&iid=3427596767624122&cdid=2c209a94-9ff4-4b0a-a106-a296dea586de&device_id=3427596767620026&video_id=7710505564828093465&video_id_type=0&device_level=1&need_all_video_definition=1&need_mp4_align=0&use_os_player=0&video_platform=1024&source=0&from_video_id=&_rticket=1796800000132",
+      "body_hex": null,
+      "ts_sec": 1796800000,
+      "values": {
+        "aid": "8662",
+        "app_name": "novelread",
+        "version_code": "73932",
+        "version_name": "7.3.9.32",
+        "channel": "vivo_8662_64",
+        "device_platform": "android",
+        "device_type": "PGT-AN10",
+        "os_version": "12",
+        "update_version_code": "73932",
+        "manifest_version_code": "73932",
+        "pv_player": "73932",
+        "iid": "3427596767624122",
+        "cdid": "2c209a94-9ff4-4b0a-a106-a296dea586de",
+        "device_id": "3427596767620026",
+        "video_id": "7710505564828093465",
+        "video_id_type": "0",
+        "device_level": "1",
+        "need_all_video_definition": "1",
+        "need_mp4_align": "0",
+        "use_os_player": "0",
+        "video_platform": "1024",
+        "source": "0",
+        "from_video_id": "",
+        "_rticket": "1796800000132"
+      },
+      "rng_u32_draws": {
+        "medusa_msg_rand": 1432778632,
+        "medusa_nonce": 2578103244,
+        "medusa_xm_rand": 305419896
+      },
+      "expected": "Bf4Yay21V6FJixUoP0u2RyKT1D3MuwABqMp4XiQWASsGWLaUi+oLnx34gcrHpaLwsONKkhaJtyosX6uTHG3f/EqBj6Dj8fJPC2RwDz2fyUAwaL2VFPBLFiTHK+ERDCGhwBgireYN2Im4lcBOBoGfojDlEr+JlNrSVML03/5feoD6RbSxy73oFxPRwqyBS6q7sHCaCIVU3RcBZsNNOpbJprSMOKgloAQc1Nf6t6CqoL/b3F00bUT6RecL3PXlSHqzoASCRGjK151JCjWdf0jbihueOb85ZboPV3prjeDkT0Qz6YIZ9lsWf3cPgaSaz4oKQJ8VP9+g4QuR+ZaYNPyXS357T1nYXZKmtWRr1pb5wwok3oSfows5f3AHZDB13f04mXfI3c6dD1wgFjXRQInd1gpkT7RNEO5bVPceHDDUG8D+Pr37CWpfUK/t3HMTnM6xiBAVnCyzCV8hcxbDc3dh18UrSOaj22h+cbv11CdXTaN3QxS791pptMQUY1NHGnlb1eT9euuY/jAiwOv/g7ggIGuCyjxs2yp6Jk2fNhXdbcIoh8EQKQAnrZefKMkTBNWuUwhaBMPF7CbmjzTLoR/Q17kNfQeYZBBQQXzk719HRd1eHOec7tMmYtoCjsakWk6sJ1y1+q/J//qvyf+qmQ=="
+    }
+  },
+  "v3_signer": {
+    "x_gorgon": [
+      {
+        "name": "get_no_body",
+        "query": "aid=8662&app_name=novelread&device_id=3427596767620026&ts=1796800000&_rticket=1796800000123",
+        "body_hex": null,
+        "timestamp": 1796800000,
+        "random_u16": 14975,
+        "expected": "84047f3a4001967a93d6f4c4632c1a1f53ce6a2fc0dddc09019e"
+      },
+      {
+        "name": "post_with_body",
+        "query": "aid=8662&app_name=novelread&device_id=3427596767620026&ts=1796800000&_rticket=1796800000123",
+        "body_hex": "7b227265715f7363656e65223a2264656661756c74222c226f6666736574223a307d",
+        "timestamp": 1796800000,
+        "random_u16": 14975,
+        "expected": "84047f3a4001967a9337a7d3ad031a1f53ce6a2fc0dddc09019e"
+      }
+    ],
+    "helios": {
+      "khronos": 1796800000,
+      "random_u32": 1146447479,
+      "expected": "d2ZVRAQxNC0jQY8bPgSi2cuxGhbdPJ7lX32CMaAbmcmG2AqT"
+    },
+    "hash_f13_all_branches": [
+      {
+        "branch": 0,
+        "query": "aid=8662&probe=0&_rticket=1796800000123",
+        "query_sm3_hex": "f0b6bf201c14777d12164f5d86d769ac9157c9b613648a42e368318ddee1081a",
+        "body_hex": null,
+        "body_md5_hex": "00000000000000000000000000000000",
+        "khronos": 1796800000,
+        "expected_hex": "34a18648f17070ebd5d97e46bad6910ab54010ea"
+      },
+      {
+        "branch": 1,
+        "query": "aid=8662&probe=2&_rticket=1796800000125",
+        "query_sm3_hex": "c9205bc53560691d00c07ffd3e9d29643449a59d0ba567cbfddaf41d7a896fc5",
+        "body_hex": null,
+        "body_md5_hex": "00000000000000000000000000000000",
+        "khronos": 1796800000,
+        "expected_hex": "c9205bc53560691d00c07ffd3e9d296400000000000000000000000000000000ded8605a"
+      },
+      {
+        "branch": 2,
+        "query": "aid=8662&probe=0&_rticket=1796800000123",
+        "query_sm3_hex": "f0b6bf201c14777d12164f5d86d769ac9157c9b613648a42e368318ddee1081a",
+        "body_hex": "7b2262223a307d",
+        "body_md5_hex": "a210e273fde64f54b76743525e111f3f",
+        "khronos": 1796800000,
+        "expected_hex": "793881a2d2a39d85bb2ee6e56b8e0ed10598fcc2"
+      }
+    ],
+    "get_search_tab": {
+      "keyword": "初见玫瑰",
+      "page": 1,
+      "now_ms": 1796800000123,
+      "ts_sec": 1796800000,
+      "rng": {
+        "x_gorgon_random_u16": 11084,
+        "helios_random_u32": 324508639,
+        "medusa_message_rand_u32": 610839776,
+        "medusa_env_launch": 107,
+        "medusa_env_pid": 10456,
+        "medusa_random_u32": 2557891634,
+        "medusa_xm_rand_u32": 4275878552,
+        "medusa_env_ts_sec": 1796800000
+      },
+      "expected_url": "https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v?ac=wifi&channel=update_64&aid=8662&app_name=novelread&version_code=72232&version_name=7.2.2.32&device_platform=android&os=android&ssmix=a&device_type=25053RT47C&device_brand=Redmi&language=zh&os_api=36&os_version=16&manifest_version_code=72232&resolution=1280*2772&dpi=520&update_version_code=72232&host_abi=arm64-v8a&dragon_device_type=phone&pv_player=72232&compliance_status=0&need_personal_recommend=1&player_so_load=1&is_android_pad_screen=0&iid=3427596767624122&device_id=3427596767620026&cdid=2c209a94-9ff4-4b0a-a106-a296dea586de&query=%E5%88%9D%E8%A7%81%E7%8E%AB%E7%91%B0&count=20&tab_type=11&bookshelf_search_plan=4&use_correct=true&user_is_login=0&offset=0&ts=1796800000&_rticket=1796800000123",
+      "expected_headers": {
+        "User-Agent": "com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)",
+        "Accept": "application/json; charset=utf-8,application/x-protobuf",
+        "x-ss-req-ticket": "1796800000123",
+        "x-tt-request-tag": "t=0;n=0",
+        "sdk-version": "2",
+        "passport-sdk-version": "50561",
+        "x-xs-from-web": "0",
+        "x-khronos": "1796800000",
+        "x-ladon": "axj+AA==",
+        "x-argus": "AP4Yaw==",
+        "x-gorgon": "84044c2b4001352fa5d6daf2c6f754b8816bb9e6a0a99b4569d5",
+        "x-helios": "35tXEx+6QaI/TzRNtRiJwAk8ekQeO07E/IAN4BVVx5MI1J5j",
+        "x-medusa": "A/4Ya/cWR5HXKcRQ1tTQG1cxeXMyVAABBRWYutz+AYSCGDmD396Kr11hcmDO9RgWxTPQZ57Ir3JRl/6hAOB9/+dm+AgRWSalG9ROXW/J6+G6W62K/nnjpW9n1E8QWX1c1Zg++a/knBKMHT3LVFQ4hq9MYA47ysBnHu7HyaQJ7rREez+1wOSEDF8UkwChpH91vcN3I/giixPCrCGxuYZQP8nRJzSsZY/I4kgpDwhBzl3BZfX0xyAJDmf+9UH1kmfABuMwBb45KWZvh6STqcZ8jZqyLKDwh6xdmpkt0lLNxx1JxYKMR2saY8enp+GTrLkGJfXd88N85gTqG2KfILJqG6dI2eXlBJkMJp++xE0ZLRpNhSDNQ/bt8QG3/UJYrQ3pcBn9nPPwb1IkZWGXnd9wlbo2pZy3TrtwUMoO2Q6FgBajsVAihBte9vG6i+cMwAYGnq/+9AGeaqvgubcHuV4v3ACZTlZyQw5X27FD2mxLTmWioCIotTO+V5XK8pDgBUexsHU2LwpX9v/Cc0YPfO+6BXQgExlvxOJnUwRgsVKqGSKOBF77HDi4sooNXB0hot0TgftAy8D0V/01oA00+laXAIZj2EMU7wn8n6cPGAy9Sqzkx28qxOH4YsxvyucHSXmUjDPM4L6IhNPhBnXQRKyYp3I2vX4R1CZSY2MsjwV9RzhHdOiKyQ4ImQef9nyAviepg2mOxIDvIMfKuyyP9/me71HXKZO0DXjTzqGYp/3K73lcp0xGRkqRJ4KYpiRkbjFHXa1h4gEubEM/sjPlz2dokJWMkGk+0MLP8/o939zpwLqqNaPYu/wa0Aa1ueB50fu6Il5Q+8J7a6bonmaJl8dj+fSZ696+rSFaqTDctgSwXQtV3VNJJ8LhfW/b8FnD3nJ0QiYjE9mNMRaYWpLEHPYFhS4L8PxHHJdt2gZKXwWgKC5JxF1f56byg5XxniQUzUex5ZM6d3G+ZvX9DYc1/QOOEToendcLmnst9S0s/E8S//xPE792mA==",
+        "x-tt-dt": ""
+      }
+    },
+    "get_cell_change_rank": {
+      "api_path": "/reading/bookapi/bookmall/cell/change/v",
+      "values": {
+        "tab_type": "26",
+        "client_req_type": "2",
+        "client_template": "2",
+        "background_selected_items": "",
+        "category_id": "0",
+        "limit": "20",
+        "cell_sub_id": "0",
+        "gender": "2",
+        "cell_id": "7470092475068071998",
+        "selected_items": "all",
+        "sub_selected_items": "ranklist_hot_play_sc",
+        "panel_selected_items": "",
+        "offset": "0",
+        "session_id": "",
+        "filter_ids": "",
+        "unlimited_selector_change_type": "0"
+      },
+      "body_hex": null,
+      "now_ms": 1796800000123,
+      "ts_sec": 1796800000,
+      "rng": {
+        "x_gorgon_random_u16": 20898,
+        "helios_random_u32": 270544960,
+        "medusa_message_rand_u32": 1348497536,
+        "medusa_env_launch": 112,
+        "medusa_env_pid": 11234,
+        "medusa_random_u32": 2426450112,
+        "medusa_xm_rand_u32": 3504402433,
+        "medusa_env_ts_sec": 1796800000
+      },
+      "expected_url": "https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/bookmall/cell/change/v?tab_type=26&client_req_type=2&client_template=2&background_selected_items=&category_id=0&limit=20&cell_sub_id=0&gender=2&cell_id=7470092475068071998&selected_items=all&sub_selected_items=ranklist_hot_play_sc&panel_selected_items=&offset=0&session_id=&filter_ids=&unlimited_selector_change_type=0&ac=wifi&channel=update_64&aid=8662&app_name=novelread&version_code=73532&version_name=7.3.5.32&device_platform=android&os=android&ssmix=a&device_type=25053RT47C&device_brand=Redmi&language=zh&os_api=36&os_version=16&manifest_version_code=73532&resolution=1280*2772&dpi=520&update_version_code=73532&host_abi=arm64-v8a&dragon_device_type=phone&pv_player=73532&compliance_status=0&need_personal_recommend=1&player_so_load=1&is_android_pad_screen=0&iid=3427596767624122&device_id=3427596767620026&cdid=2c209a94-9ff4-4b0a-a106-a296dea586de&ts=1796800000&_rticket=1796800000124",
+      "expected_headers": {
+        "User-Agent": "com.phoenix.read/73532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)",
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",
+        "x-xs-from-web": "0",
+        "sdk-version": "2",
+        "x-ss-dp": "8662",
+        "x-tt-store-region": "cn",
+        "x-tt-store-region-src": "did",
+        "x-ss-req-ticket": "1796800000124",
+        "x-khronos": "1796800000",
+        "x-gorgon": "8404a251400147bfe4506d9f7db63e1bcc058dacab24cacb4a55",
+        "x-ladon": "axj+AA==",
+        "x-argus": "AP4Yaw==",
+        "x-helios": "QDAgELDJaXjQF1hrWCJvjNnDBaqm2/5RvwnYlhnWtNpRoPKS",
+        "x-medusa": "A/4Ya/cWR5HXKcRQ1tTQG1cxeXPAsAABdxVB9PDYAQwNGHu/q0e2zmZo6Z0H1pHt6/7jDzCzKHobxw1LOvR9g1m2c19ubeChLJKJBQwQUGWALT+bEFdeAo0mvp7anKHn9ye6rsguPFM94M863ft+GNSp58KoFq22GXYWCe2Z4YdCwBZptYm2YgfrZswYvfJaJtGvbcjZd0HRNIc/7x5NI2BeMr0osd+ZvyJ33QxnQSoxX+6/zw+79+izG6tCzfwgLUpEIV0QD8dxOX2nSwna4Rz9PrMvZo6YookOZVJCT7Kgzph578+bjkk2/vyQkcRc/6Y2m3git1kU+lBrlnosaAn9FICD982whuQ5iy3VA+zfhGhSougRD6ez8emGXMZadKlOi25YQsKn2buulcRucwAzISGAcsGyCqqJsYgN2A9gnjDqEn8BgwwrLHPh9TKNLREaI7HUbsY/XLM7R5WZIfwzHfLeYI1dmm5m4W7UagbNh+Yd4RyBDFpUW3OsdM61ZjJ41uMbAZ+xQq5iJRaWCAcS4DjDOu9WfpcPYYmiTlvgZe3jfb2XhaLHMCcUCT/EPHU95RravtHILE7wkVVe2qt9fzKu+VBrt2abUVnCmjjfFdAnmR40SiGBOpRmrxIMEf+lxwzi1i4IfFvblrkoxEkkJgD789f5ffZkqPTrCGds/NP3pzQte6vWavmtalyZLNK0mw78zJ76S83DXtZaKwk6yFAk+MX6o9v4NBRIotZHIPksh5CE+JOsNjAI5R9KiSHDWcIvK5+FhOp3nI98fRl6uQLetgdObadzHOhxDjvTdUilgURDIlmUjxSEkLWYC/106Q6b1jZ2BkpazYBVChRGq6+VmV90yzn0lg3qdhmdPmbv9WoQcSNL6sEQbk4YogmUjSD4+wy/xZnX+UoFVAW5lnOnDJE8q6LeI1egHBZrHWN7IjingOLJyKVjy0LKZpIrdkIcsIZ/DMfik1nIGGsBuhmwD7SlGDC8+v/K//r/y7+gkA==",
+        "x-tt-dt": ""
+      }
+    },
+    "post_category_landpage": {
+      "api_path": "/reading/distribution/category/landpage/v/",
+      "values": {},
+      "payload_json_utf8": "{\"filter_ids\":\"\",\"req_scene\":\"default\",\"offset\":0,\"need_selector_panel\":true,\"limit\":15,\"select_items\":{\"genre\":[\"short_play\"],\"sort\":[\"hot_score\"],\"category_dim_theme\":[],\"category_dim_role\":[],\"category_dim_epoch\":[],\"gender\":[],\"online_time\":[],\"creation_status\":[]},\"session_id\":\"\",\"req_type\":\"default\",\"client_req_type\":3}",
+      "body_hex": "7b2266696c7465725f696473223a22222c227265715f7363656e65223a2264656661756c74222c226f6666736574223a302c226e6565645f73656c6563746f725f70616e656c223a747275652c226c696d6974223a31352c2273656c6563745f6974656d73223a7b2267656e7265223a5b2273686f72745f706c6179225d2c22736f7274223a5b22686f745f73636f7265225d2c2263617465676f72795f64696d5f7468656d65223a5b5d2c2263617465676f72795f64696d5f726f6c65223a5b5d2c2263617465676f72795f64696d5f65706f6368223a5b5d2c2267656e646572223a5b5d2c226f6e6c696e655f74696d65223a5b5d2c226372656174696f6e5f737461747573223a5b5d7d2c2273657373696f6e5f6964223a22222c227265715f74797065223a2264656661756c74222c22636c69656e745f7265715f74797065223a337d",
+      "now_ms": 1796800000123,
+      "ts_sec": 1796800000,
+      "rng": {
+        "x_gorgon_random_u16": 30600,
+        "helios_random_u32": 2712847316,
+        "medusa_message_rand_u32": 3858106136,
+        "medusa_env_launch": 103,
+        "medusa_env_pid": 10888,
+        "medusa_random_u32": 422198092,
+        "medusa_xm_rand_u32": 1567522688,
+        "medusa_env_ts_sec": 1796800000
+      },
+      "expected_url": "https://api5-normal-sinfonlineb.fqnovel.com/reading/distribution/category/landpage/v/?ac=wifi&channel=update_64&aid=8662&app_name=novelread&version_code=73532&version_name=7.3.5.32&device_platform=android&os=android&ssmix=a&device_type=25053RT47C&device_brand=Redmi&language=zh&os_api=36&os_version=16&manifest_version_code=73532&resolution=1280*2772&dpi=520&update_version_code=73532&host_abi=arm64-v8a&dragon_device_type=phone&pv_player=73532&compliance_status=0&need_personal_recommend=1&player_so_load=1&is_android_pad_screen=0&iid=3427596767624122&device_id=3427596767620026&cdid=2c209a94-9ff4-4b0a-a106-a296dea586de&ts=1796800000&_rticket=1796800000125",
+      "expected_headers": {
+        "User-Agent": "com.phoenix.read/73532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)",
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",
+        "x-xs-from-web": "0",
+        "sdk-version": "2",
+        "x-ss-dp": "8662",
+        "x-tt-store-region": "cn",
+        "x-tt-store-region-src": "did",
+        "x-ss-req-ticket": "1796800000125",
+        "x-khronos": "1796800000",
+        "x-gorgon": "840488774001473d11b6df232c00f28036acc5c09d216d32121c",
+        "x-ladon": "axj+AA==",
+        "x-argus": "AP4Yaw==",
+        "x-helios": "1MOyodIXiu56LpT2XAbCKKemN/gQ65N91Uwz7o58l+N5fW1f",
+        "x-medusa": "A/4Ya/cWR5HXKcRQ1tTQG1cxeXNMOwAB7DXAe25dAzwGOE8hYL1WGn752epOes2tb5ug0TWvf1/WUGJ7V4zpwBaJRs/7syVKO+XI+4ovWaKC9Rj6TJxM+lhafm4rIjFPB+u6n0zpdiSQMTLI4yTqYmhMaz9ld6kte72Ov2px70xepfqBoM8BI+egrHZdrXftH3XTaUqwIl+X5E/ccY59341AsRASP+KW4liB63bSiAfu8tJSWVYH/joa112fnYl1q2T62drKwtBxg0qhjLw2TbCVcAKvmPkOx4gbGTDQp5TNb+HbxvF9VH/zzqraxJJp3G/d7BS6Xp41u2HPSJGLkkHCGThzaUbiYEhsaByv4WoyvH/tzRb9NQZNvNVBiIOaYya9LFqZ7mfMyd+NZ74djYHJnvXvt8wafuMeqwknSFUfZU9FsKS7dOZOlmQZpf6IdIBQ9yusxdB0klwoa2PIXptB5IDOk8yXPYSvowG1ioPTD2QOut2YDGM6yB6+0cPvhDTFXmoitZaJvsgLQuZw9JMwPNviWmNtCOq1DiqkaTwQfLGvIa4x9x1IDT9JRjJuKwmg5X1U0bJrh0BEIOjAKAjNrp1EMnqc72ZiubiDIxmsmv+OHY/u1pHrOEtwWiX3cQcrJE/7L11mRuFbzvN0AL3N8rB4pUTjXv2U+4hxSl9ZWaK2CDDIAjWXxtZ/m1MzVTdcl0x0rKqnS4D1Ohn2MrHrBXGRshY5qbLkQvpjRzkQd/sYXxhWcalx3V0IdsH8XjykT0U8YJU/hthB8VPXpx+t2UHOS06E57Mg/1Qomlfp/Kbb2tn4++eyC2PN17TchLMzfsVK9/FMEKAyGoM+d6OTDiEo0kTkJ0yPv1dCR89P48GsuuNPvanT/K7+gvUeDhwJyL2R3UPU7/Qb0Dc7rS/ZFJLEFlZ3mXiVGLDs1S/GC4m2YE8QkXU2zup8BZmpmQ5l3z8FSS8OfkIJfZ9G2aK0+fECn4DzVAi6/q/N//6vzL8qGQ==",
+        "x-tt-dt": "",
+        "Content-Type": "application/json; charset=utf-8",
+        "x-ss-stub": "709C86E5148A48B2D9873A2D580446AB"
+      }
+    },
+    "branch_of": [
+      {
+        "url": "https://api5-normal-sinfonlineb.fqnovel.com/test?aid=8662&probe=0&_rticket=1796800000123",
+        "body_hex": null,
+        "khronos": 1796800000,
+        "expected_branch": 0
+      },
+      {
+        "url": "https://api5-normal-sinfonlineb.fqnovel.com/test?aid=8662&probe=2&_rticket=1796800000125",
+        "body_hex": null,
+        "khronos": 1796800000,
+        "expected_branch": 1
+      },
+      {
+        "url": "https://api5-normal-sinfonlineb.fqnovel.com/test?aid=8662&probe=0&_rticket=1796800000123",
+        "body_hex": "7b2262223a307d",
+        "khronos": 1796800000,
+        "expected_branch": 2
+      }
+    ],
+    "aes_v3_variants": [
+      {
+        "ts": 1796800000,
+        "word_mod4": 0,
+        "key_hex": "f1593376766ea98d34f31b057a9d5be4",
+        "iv_hex": "1fe109a4125283f418de9e051a969e12",
+        "source_hex": "4d6fa0c250f0698bebf5a83e56f10672aa5bba6769f6240cbb60621d96e31772b1db8e8d51be56f478f739bdf97b0b8f66ac9495e3c40ff94222985e4076e6bb78325cef0c339987c815a65f213d10b950c001ace72c3f5dcacc8c23214fd592202bb26939fc85ae8a019d11affef72c295de02f381d553f452ddaba75e0ca51fe5d316ed5e7a7478262645c90412719c994320dd62991763ec2b50039531d3df262643c4e2dbacde97edddbcaa5828025c7a28a7ff598870b82d4b17bc1a604d405f3414f7e812da9369f81aa31529d8b3ba18f3f7c70ce9589b26b42e0288da05b3eb14cbaa96107ed8adb3ee016a54f1757fc84974912e895181ca74c92f5945f3330",
+        "expected_hex": "146d6fa0c250f0690bcbb5a82e56f107728a5bbe7761f4250cbb20661d96e316f2919b8a9d51be56f458b73dbdf97b0a0f46ec9085ebc60ff942229c4e4874e63b583258ff04339807c815a65f293d10b970c001bcef2c3eddca8c8833214fd412006bb66939fe84aeaa019901affef6ac091de42f381d55bf452ddaba7de0cb51fe1d317ed5e5a6c78262645c98412619e9d4360dd62991f63ec2b50039511c3df262603c4e2dbb4de97ed9dbcaa7838025c7a69a77f798870b82d4b173c3a604f405f7514f7e802d89769f91a233531d8b7ba19f377c714e95c9b67b4ae2298d805b3ea144b8a96127ed8edb36e016a54f1753ec84974912e895181ca74c92f5945f3330"
+      },
+      {
+        "ts": 1796800001,
+        "word_mod4": 1,
+        "key_hex": "f1593376766ea98d34f31b057a9d5be4",
+        "iv_hex": "1fe109a4125283f418de9e051a969e12",
+        "source_hex": "c7ae7643ed4f3f6a0ecd0abc45c6fc9331ab42802994527bc58708905247e78745b2ae49c080ae9fbcaf80ef5a7f992b69613129bcda81a6732448da0206150297524172bb97caf36e087c829afc74c8f16e82622a9604239f110a17a14c73bcc18590739a07a3d05f283fc07d10f8c1e8cdaf4bf7c086b80d0c560704c9a096a6788cb3a3c718c5bba518b2dbbb728aa865d48b44b4ebd3d39ed861cb271fe00c2c3efe25dfebc119bb5ac4a68a4947970db4353f52945b7ce9f57c5ae1757ee95240886b26e8b5510a4f6cb595806b95388a7ab22036b82f18b60b46394d39f2cfba3a0eb9a1d51ab19017b78c180763e5b45ef2bd35bff8516f85366a3aefe5a2c053",
+        "expected_hex": "8ec7ae7243e54d3eea0ecd0abc4dc6fd1311ab4680219652fbe5870c805a47e68745b2aa49c882ae9fbcef80ff527d992b49213129bcda8026536448da0a041582b7124572bb97ca736e08788292fe7548f16e86622a9605a3bf510a17a94e733ce18594639207a3505f683fc07510f9c1e8cdab4bf7c286382d0c56070cc9a01686788cb3a3c518c59be51cb2dbb9728a8865d09b4cb4ea53f39edc71c3271f600c2c3efe2dddeb4139fb5ac4ae884847970db035375295db5ce9f57c52e175fee95244986324e835514a4f6cb59581eb95788e7aba2037b82f58b20b4e3b4cb9f2cfba3a06b9a0d53af19007b78e190763a5b04efabd35bff8516f85366a3aefe5a2c053"
+      },
+      {
+        "ts": 1796800002,
+        "word_mod4": 2,
+        "key_hex": "f1593376766ea98d34f31b057a9d5be4",
+        "iv_hex": "1fe109a4125283f418de9e051a969e12",
+        "source_hex": "eebea512fa9dd96ccb2388b7e7b023b6e7a18523674e24400344d073c51d2308064d90a339b3ea102a9b99817c5caeb6d2c1953520b5c2e2a29da1b3a3d35148445299e9c907d982077cf68212bd87fb22dd103d702fdcc8d1ed0ee2d4fb23f3965ce27b181ffc04ea183b08245625cbe9046ec43190e6b478c359850854ecc1ef6ab34c64f445f612806d9f5b78eeb14755069848485aad6e3c343fc7a0be2f9b6a70d32f0e6cc6813b2a913e3b35780ee17139cbdd4945dd4c7898c9305ef6e3d9e7d85bda402e274ed58c725a01734efb47ea6a3b9fee7cde36d6b305688c1e77ebcfaa013ff3140993b17ec86ce93bd71b02bfef6fa27d30744a5d08ce26971235b8",
+        "expected_hex": "9aeebea502f29fd96ceb2388b7e7b222b6c7e181336f4e25402344d063c51f2208064d94a339b3ea902adb99917c5caeb6f281952528b7c2e2829da5a3a3d150c8645299e9c105d982273cf2821abd86fb02dd103d782fddc8f1ad0af2d4f923f3965ce67b181ffd84ca583f082c56244bc9046ed43190e73478c35d850854ed41cf6ab35c64f644f632c06d9f5b7aef314755029840485bad6e3c342fc7a0beaf9b2a74d3270c6cc6817b2a813e3934780ee17529c3dd4945fd4c7c98c9325ef6e399e3c85bda41ae270ed19c7a5a00736ebb47ea62399eee5c9e36d6b307690c3e77efdfaa033f73340993a17ec86c693b971b12bfed6ea27d30744a5d08ce26971235b8"
+      },
+      {
+        "ts": 1796800003,
+        "word_mod4": 3,
+        "key_hex": "f1593376766ea98d34f31b057a9d5be4",
+        "iv_hex": "1fe109a4125283f418de9e051a969e12",
+        "source_hex": "260ccf9205d22c92775b9f5a742f838813fe028d7c586893c64cc4febcebf73f27380e3e203fed6db3dd6c7f9d0d4ca8b613a6a77c9fff8914a0520a23cfaf3f9c9ae2d0cbe9fd1efcc15c80119f2b7190648f4e69b63c79a9572c4e4ecb785ff9df5eb6975fa7de6feefb1e81a5469450d1a60c8e8367a188cbb5dba9fb46374e5ae3e3fe56e030f5e2645f9b66c2ec18c9e013c6c35e7a48cf99d28379682f4e3665cc897e7cc028541a08b3e36817d9926b19a55eae7bfa2c5fdd4f4b4d03e5d78dea80c58f2071cdf644e11c59e89ccbaf31a4b120e665d46194a61bd01db736b710ddedf44fc313a7273cc930cfcd367e7057b64e9f6e6fca44fdf892b9ded813c3",
+        "expected_hex": "e5264ccb920dd02d92575b9b4a7c2d838813fe068d7c5a6993c64cc0feb4e9f73f07780a3e203fededb39d686f9d0d4d289613a2a77c9dff8914a0561a23cfafbfbc9ae2c0c3ebfd1efc815c90199d2b71b0648b4e69b63c79a9572c4e4ecb78dff99f5ab69f5fa7de4feeff1e81a5471450d1a20c8e8366a1888bb5dba1f946b76e5ae7e3f656e030d5e2605f9b64c26c18c9e403c6c15ffa488f99d2837b682f6e3661cc897e7d4008141a18bbe16997f9926f19a55eae7bfa6c5bdd4f4b4c83e59789ea80c78f20518df654e11c59689c8baf31acb1206645946584a61bd19db776b300d5edf44fc313a32734cb30cfcd767a605fb64f1f6e6fca44fdf892b9ded813c3"
+      }
+    ],
+    "build_medusa": {
+      "url": "https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v?ac=wifi&channel=update_64&aid=8662&app_name=novelread&version_code=72232&version_name=7.2.2.32&device_platform=android&os=android&ssmix=a&device_type=25053RT47C&device_brand=Redmi&language=zh&os_api=36&os_version=16&manifest_version_code=72232&resolution=1280*2772&dpi=520&update_version_code=72232&host_abi=arm64-v8a&dragon_device_type=phone&pv_player=72232&compliance_status=0&need_personal_recommend=1&player_so_load=1&is_android_pad_screen=0&iid=3427596767624122&device_id=3427596767620026&cdid=2c209a94-9ff4-4b0a-a106-a296dea586de&query=%E5%88%9D%E8%A7%81%E7%8E%AB%E7%91%B0&count=20&tab_type=11&bookshelf_search_plan=4&use_correct=true&user_is_login=0&offset=0&ts=1796800000&_rticket=1796800000123",
+      "body_hex": null,
+      "khronos": 1796800000,
+      "device_id": "3427596767620026",
+      "version_name": "7.2.2.32",
+      "rng": {
+        "medusa_message_rand_u32": 610839776,
+        "medusa_env_launch": 107,
+        "medusa_env_pid": 10456,
+        "medusa_random_u32": 2557891634,
+        "medusa_xm_rand_u32": 4275878552,
+        "medusa_env_ts_sec": 1796800000
+      },
+      "expected": "A/4Ya/cWR5HXKcRQ1tTQG1cxeXMyVAABBRWYutz+AYSCGDmD396Kr11hcmDO9RgWxTPQZ57Ir3JRl/6hAOB9/+dm+AgRWSalG9ROXW/J6+G6W62K/nnjpW9n1E8QWX1c1Zg++a/knBKMHT3LVFQ4hq9MYA47ysBnHu7HyaQJ7rREez+1wOSEDF8UkwChpH91vcN3I/giixPCrCGxuYZQP8nRJzSsZY/I4kgpDwhBzl3BZfX0xyAJDmf+9UH1kmfABuMwBb45KWZvh6STqcZ8jZqyLKDwh6xdmpkt0lLNxx1JxYKMR2saY8enp+GTrLkGJfXd88N85gTqG2KfILJqG6dI2eXlBJkMJp++xE0ZLRpNhSDNQ/bt8QG3/UJYrQ3pcBn9nPPwb1IkZWGXnd9wlbo2pZy3TrtwUMoO2Q6FgBajsVAihBte9vG6i+cMwAYGnq/+9AGeaqvgubcHuV4v3ACZTlZyQw5X27FD2mxLTmWioCIotTO+V5XK8pDgBUexsHU2LwpX9v/Cc0YPfO+6BXQgExlvxOJnUwRgsVKqGSKOBF77HDi4sooNXB0hot0TgftAy8D0V/01oA00+laXAIZj2EMU7wn8n6cPGAy9Sqzkx28qxOH4YsxvyucHSXmUjDPM4L6IhNPhBnXQRKyYp3I2vX4R1CZSY2MsjwV9RzhHdOiKyQ4ImQef9nyAviepg2mOxIDvIMfKuyyP9/me71HXKZO0DXjTzqGYp/3K73lcp0xGRkqRJ4KYpiRkbjFHXa1h4gEubEM/sjPlz2dokJWMkGk+0MLP8/o939zpwLqqNaPYu/wa0Aa1ueB50fu6Il5Q+8J7a6bonmaJl8dj+fSZ696+rSFaqTDctgSwXQtV3VNJJ8LhfW/b8FnD3nJ0QiYjE9mNMRaYWpLEHPYFhS4L8PxHHJdt2gZKXwWgKC5JxF1f56byg5XxniQUzUex5ZM6d3G+ZvX9DYc1/QOOEToendcLmnst9S0s/E8S//xPE792mA=="
+    }
+  },
+  "danmaku_signer": {
+    "stamp_ms": 1796800000123,
+    "stamp_sec": 1796800000,
+    "device_id": "3427596767620026",
+    "install_id": "3427596767624122",
+    "nonce_11b_hex": "0a1b2c3d4e5f60718293a4",
+    "expected_raw_query": "_rticket=1796800000123&ac=wifi&aid=8662&app_name=novelread&channel=update_64&device_brand=Redmi&device_id=3427596767620026&device_platform=android&device_type=25053RT47C&dpi=520&iid=3427596767624122&language=zh&manifest_version_code=73532&os=android&os_api=36&os_version=16&resolution=1280%2A2772&ssmix=a&update_version_code=73532&version_code=73532&version_name=7.3.5.32",
+    "expected_headers": {
+      "X-Gorgon": "840480eb00006611625a238b67b148f3dbaec5c9696eee80d3b9",
+      "X-Khronos": "1796800000",
+      "X-SS-Req-Ticket": "1796800000000",
+      "X-SS-STUB": "",
+      "X-Argus": "PMxhgUKIXtho/6stSub0VASKJDoVY13IeJ5USEZ0fLHWQWqtSUXzJBWLWB+tvi5dJKpUwAeIXwf9ZvWAhZKlmRZPUajzNxZioz/4h3SFI+bdMnkBZxu8T1WiJGVcKMebAqdjS3aYqAyn7KdbkPE9VEH/DXAVzQoo2dDDzTqKP+9912MA29t5ISFrzO0R39HMrCxv3e3YNCUrvTBlj3lH9kB5g0KFkK8vzyabUw1LD9kzOQ==",
+      "X-Ladon": "LD1OXzL9o0qnKhDc5gQjHjujgARKx2zZBxdu5NKULSJzOZ5O"
+    }
+  },
+  "tt_encrypt": {
+    "minimal_from_gzip_bytes": {
+      "plaintext_json_utf8": "{\"magic_tag\":\"ss_app_log\",\"header\":{\"aid\":8662,\"cdid\":\"11111111-2222-4333-8444-555555555555\"},\"_gen_time\":1796800000123}",
+      "gzipped_hex": "1f8b08000000000000134dc64d0a80201006d0bb7c6b851ccdcccb0c438a09fd51eda2bb47d0a2b77a17662975e0530a228e8365db785a0b14c62c29ef8817a426c4e03d290ce93dcc4713116967add5c139a7db1fdc0a5cf2c2679d33a2e97a1f9a97217b3fb5283e8278000000",
+      "random_32b_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "expected_body_hex": "746305100000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1fd5a54ede600e2bc8437d45af8c5f3db9bc97f1b41b95c2c6264ed85f2ca57cf54abcf4c233382c64e7ff5788a106132126807d8a1dc838876c4cc33d86b1e30d40d4dd57270cbc25bf786f968406fb6e4c83e4601640e0b0ac44d9464cafa5d7900585474869aeb220c7743786a53e9cf0f78233d6e3bedbf7844b2a5860d9c5361c7d8543670a858a224afe1e7670d0920e0b339c0520de4fc37dfa6996cc1f17f98d0c13b8c8b645f80456ced92d6f",
+      "expected_x_ss_stub": "0F66314307ED6E2650E2EC5AA4830B33"
+    },
+    "full_device_register_request": {
+      "now_ms": 1796800000123,
+      "cdid": "11111111-2222-4333-8444-555555555555",
+      "clientudid": "66666666-7777-4888-8999-aaaaaaaaaaaa",
+      "req_id": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+      "openudid_hex": "a1b2c3d4e5f60718",
+      "random_32b_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "expected_body_len": 950,
+      "expected_body_hex": "746305100000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f92f816b9737d62008cd11b5bbfaca50be6b2bcbc42a9159e042346ab411e65c4983bd70f1d6d5eeca4161b42d3546c80f73bc47d28dde210db467764d275aacd9acb87797b1b533f1a679d0c958901aec05dd8578d897364694779c0f883eae01bc16da9cd7ef9375ce382aafa018a617f93be7b6271e50915add47d8b2600ba2e2162d5f986e485045ff579384446fe44dad2a418ed5154bfb8fee2c100eafd2804caee48716db5d12b6b65664fc0aca633467d66d632249c99ca9940c89da12b510c21ec75b219ef5f66d53f3b9edb40cd259e54b4d1dc50821966782e695b5a5d670375df12b0b5bb82ea02accc188f468c060a5c521ad90085d81d745cd401a1515ddc07f6dd15b56c68b7fea48e90157213823ef6e3ba5a9b5b24db515b3fa67b83bed93143e3ea9430ba738a14144114411f6727d05a949cc2b79655fa3aa16a6b0c84026c9adce974249628297051233a4636d57a715c6a567e4a792c59c4ed8da51af5e8f6ea01fb9ac9ab17189ee15218724d80b8481f0d5b8795103279464e4f470cf9834ab6c2b4e8e99b4f4f4fc6efb88624116acd71156ad9dc605d2a445c5e74340374bdbca0401034394d33954245be7023c9f9083180c7b3c79c527e9385eb67d650bb55ece416f2f80ccdf3a35f23dd550d76cf89fc28161326163cb2931d9b27ebdd29b31e90e5c0c840f09e1695b22d8657345b263137394fe0f25d18616cb8d354935020468a0a34c4829eeac9b36153c719eb276b80e1ec770ff9832f53aa0f9cea65c3e601b95a1d27b8a88f647a37ee1cb4e12bd2c95116edd8e93d5fccc9ef0a13f3a05add20e8c3b8262179455b35caf9177583fdb270216bae1053d093b8ec30a6a140c4826a5d0c3feaac6ae52a1eb0454dd6b883d6baf2e0d307be855a0f234953dff0ace92f41c9e485e2a49c5ef5f53743a2536b38b301d889b0575b063e6fcbbd1112a3fa7e00347f27daf6960720fd7b6fedac310074ae4f90e402080e2ee7ad20473e68ad4dbe4c785aa3f331857c6055240b281c43c58085cdecf1323279ec7b1c257b8c5b4a58f7b04e940b178fd41a42c69798d48efe24fef00114e81a6aff6746cd22083787e4d7fa449221e3ddfba7dbae9a0b932249965ae2c1009cf062999f707c50b2b5e81d8ae91b02849f8ded0376a91d244e08ac47bb3a35e85e555f72f7bd1ed42b174ceaed73e3f25c0748c9bb58e493cfca90abf709fbfce5dfab3e1537db49d8fd91b0943e2e0f486fa77cfe53c0ba55f1462c6fa2862a6a",
+      "expected_x_ss_stub": "79B1C8AA35B54E074468A207F8A9C167",
+      "expected_headers": {
+        "User-Agent": "com.phoenix.read/74332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)",
+        "Accept": "application/json",
+        "Content-Type": "application/octet-stream;tt-data=a",
+        "log-encode-type": "gzip",
+        "x-ss-dp": "8662",
+        "x-ss-req-ticket": "1796800000123",
+        "x-vc-bdturing-sdk-version": "4.0.3.cn",
+        "lc": "101",
+        "sdk-version": "2",
+        "passport-sdk-version": "5051452",
+        "x-neptune": "-8|50:51:59:30:40:47:49:39",
+        "x-ss-stub": "79B1C8AA35B54E074468A207F8A9C167"
+      },
+      "plaintext_json_utf8": "{\"magic_tag\":\"ss_app_log\",\"header\":{\"display_name\":\"红果免费短剧\",\"update_version_code\":74332,\"manifest_version_code\":74332,\"app_version_minor\":\"7.4.3.32\",\"aid\":8662,\"channel\":\"update_64\",\"package\":\"com.phoenix.read\",\"app_version\":\"7.4.3.32\",\"version_code\":74332,\"sdk_version\":\"3.7.0-rc.34-fanqie-xiaoshuo\",\"sdk_target_version\":29,\"git_hash\":\"3a88f4e\",\"os\":\"Android\",\"os_version\":\"16\",\"os_api\":36,\"device_model\":\"25053RT47C\",\"device_brand\":\"Redmi\",\"device_manufacturer\":\"Redmi\",\"cpu_abi\":\"arm64-v8a\",\"release_build\":\"b5e187f\",\"density_dpi\":520,\"display_density\":\"mdpi\",\"resolution\":\"1280x2772\",\"language\":\"zh\",\"timezone\":8,\"access\":\"wifi\",\"not_request_sender\":0,\"carrier\":\"CHINA MOBILE\",\"mcc_mnc\":\"46000\",\"rom\":\"eng.root.20231116.160340\",\"rom_version\":\"W528JS release-keys\",\"cdid\":\"11111111-2222-4333-8444-555555555555\",\"sig_hash\":\"56a962410c494bbaf0b58dba20cae56f\",\"openudid\":\"a1b2c3d4e5f60718\",\"clientudid\":\"66666666-7777-4888-8999-aaaaaaaaaaaa\",\"ipv6_list\":[],\"region\":\"CN\",\"tz_name\":\"Asia/Shanghai\",\"tz_offset\":28800,\"sim_region\":\"cn\",\"sim_serial_number\":[],\"oaid_may_support\":false,\"req_id\":\"bbbbbbbb-cccc-4ddd-8eee-ffffffffffff\",\"device_platform\":\"android\",\"custom\":{\"account_region_src\":\"fallback\",\"account_region\":\"cn\",\"host_bit\":64,\"dragon_device_type\":\"phone\"},\"pre_installed_channel\":\"\",\"apk_first_install_time\":1796800000123,\"is_system_app\":0,\"sdk_flavor\":\"china\",\"guest_mode\":0},\"_gen_time\":1796800000123}",
+      "gzipped_hex": "1f8b08000000000000136d54cb8ee53410fd9551ad9d90d74d72b36b5a480c82419a4162814656c5ae24562776da762e7dbbd54b16b3e00f1048b361c58e0dfccf307c0672eea3efa0ae5d7cec538f73520f3061af04f7d84303ce719c673e9a1e180c84922c340f20959b47dc738d1341031fff7effcfafbf7cf8e9e77ffffcebe36f7f7c78f73b305866899ef88eac5346736124415315799e319850ab8e9c7f1e0d194fc0a4b4b1d0401517711ee719304025a1a9cb32632006d49a46684ed9ca0218cc286eb00f850933c5f36048abbbd8124af884fc53da674b71f2e6e2761e5771125911e745d4a1be5514dd29346e580c1cee7ab43df9a727d99641af3c1fd00d8100ebba2b081818070d5c69698d92ebe7459ab43c9ce0aca0c94b0692764a109f8c5c7bcd36c9267ffd5d515dc3196b2d6a090dbc2639a9a7e309f5d2a1f08b0dc29d51312f1c5b050da09dca22dad5080c2c8d848e78bba83170b51b4aebaa5bd9b4537ecf65a8689325ecec8023020d4c010c24ce8c8b3f7692d5c95d565561be23ea7e39c8723f0003af26ba379aa0a919a010e4c2487e545d60d1c6734bb74bf08823bdda2e6120d05ab57672fde5cb57572fbef9f6f3975f7f010c2621f8a4053450944992843acc040d90ee636b8c8fb324cbd3342de3b44cf2e278e162e6df6fb2faab372f8e23886e68efc29c64f01aa4c788b22ccba222cff3a82e8a22da5c443080ea4f426f4adc96599126a2d8166d8b5dd26e6ad9629608a44d19666a66d2cb811fd33613b92c68d3954995d621f3a848fb235e1e23aaaaaa8a8abaaea37abbdd467811c040cdbb928fca79687e781b94e80fbd5dbf0ae3be3ffdad574ee1676f06d4fd80ea8098ae73e4a1c9ea3a494223133fbf161a0e278eacc291eb656a830421854125f9847bee967936d643d3e1e828e4bee56be9ed31222184880a2965541351d45dc4935de7117d676c500ecfff86589c0f623e04979845fb636ddcd9207887e3d8a2b801f63ffc54fb609ce7adf2d094050369b1379a1f13fafd1c46320fc1888f0c664b5c69e7711c49f2a7f5b22e8e1bde29ebfce9020f0e8626adb6659d8448b39c8172dced9da7292cced5b4612f7423eed63d2606a58356fd6aed69dd35c92303de937e8ef0f13f66aaeffc90050000"
+    }
+  },
+  "spade_a": [
+    {
+      "name": "live_ep1_portrait_7710505458045291545",
+      "spade_a": "oLwuxVSCLf5nhBr5S4Qw/Xm1AvhJhAD5Tqkf1VaZHeVOrwaYmA==",
+      "expected_key_hex": "ecc1be2dff9fca02d63e1e599d042c94"
+    },
+    {
+      "name": "live_ep6_portrait_7710505564828093465",
+      "spade_a": "oLwu81S4KcBXiRnEVr8c7k2UAt15kjPvTKMd80+OAt5PpgeQkA==",
+      "expected_key_hex": "e9c5faf3767d298d82c82ef5989e473b"
+    },
+    {
+      "name": "live_landscape_7711686075948747800",
+      "spade_a": "l7wZwGGLKPZlvC3AYogy8Um+NcR6vzX1Sb4B9UiIAcdSjBqnpw==",
+      "expected_key_hex": "6fa52f541e718ab9ec7d72c4030e0695"
+    }
+  ],
+  "decrypt_spade_url": {
+    "synthetic": {
+      "key_seed_b64": "kEPcaBuUv+r2KcTfIUfvkLwlC4TAMGLv7g3/xo+h5pc=",
+      "ciphertext_b64": "qAABABJR5fUc+xxBj+OqZt+fUsLN+5y3b5IrJ+gldTuKr8x/45rAMi6BogXi19DcR3CoG62woDX0UYCPHsHk8rBMy9Y8EZlqv34AY1tbtm1va5FGQoKOCtF5WeSDP8pl6mJ1u62s962NxluFX13JWPCRkIjTvYsMPJo+2ckU9ao0lAQk",
+      "expected_url": "https://v26-reading-videocdn302.qznovelvod.com/sample/6b19514e/video/tos/cn/tos-cn-v-6fcc8e/test/?a=8662&mime_type=video_mp4"
+    },
+    "live": {
+      "source": "live_fallback_api_2026_12_09",
+      "key_seed_b64": "Z6f0Q5BIKVBMctlrSWFFl/Ed/plXfr+FcsHlDeiFoXU=",
+      "ciphertext_b64": "qAABAB92nZ2HlfNsnQRONGqKLp1CTuejoPZ4XTnWqGDjox/b5Z2Yi6xrBKnbW+E/wjbygo/7i5lW3gHYgx4v8wkrdPihCskLyBA2CXhT1GhNmkbsAQ5z5bKH+iBYhAuVSURDByzE/CraW7sWSb0YDofr8dfFqKznMVTxqjDutjXRGFitrnx9PluFWHaoCZ+IB7lLvFHmEKhX7vclvmAh/LriLJYb00g2JHxDiCxUhSYH3UuUam85lZMbov99XO4YTUrGQer+qpcVisLFZ/mSrXHsKlDzEGhVHQASvgRUX1zo+wIdbh+gBZOPumLyduy37X8POIOKts4CaszET07+V7zu91lOmHBjUeGeU3CbbVrcr/lasgdQXlLy85nbI72nWgRCvLvstIy/x/TJ3Cf92fNvZjO1/LJIjWPNvE9uwiX2EZdM9Ow+9C/kSBQDpqqWGaGZr89BACb5QD7M4+D64dTBgshtpbeQFERzcEP0gZtHhAekSfxTQegcV1gvM6Ao04be79PwoUywHFhlupd6JjaLO6EvA+ShF+Uuy2IIRocNK7moV0K9JMGejNatTdyoSYt/gJ9b4piNvPx+fiNTd5lOg4nCbccQNlmytIHY1eM+G78UoZ1CsYK8Q8fWOzNeUPfPwLQnbTh/K2Lnp6KNI5gFmPFszFcP33AFxT1qkVBGlfpgCg0V5FCmIOPyQrsFrSTwpEpnWxMNEqD2V/E0S+xAU1YO7TZPHleK7S6BqE+bnW/2aj+s65XwYPqlHygNoGEQEVm06GtIewJKVv0KVcwAr0BjbmZ5mPgkK6Mocey7Q70H6253yeYf2ErJ3A0EmMynMQMegPLCG0s0++kiFRr9+XeNy87fazen8Ka/u5FTpbK9ZOomBRc/fLAofh+51lqVkMF2c9gLOKN4J6+B0MO5VWg=",
+      "expected_url": "https://v3-reading-videocdn302.qznovelvod.com/d8236c18ea8583ce4ad403a2d910098c/6b190d8d/video/tos/cn/tos-cn-v-6fcc8e/oYQPIggG8AdgBWa1gtIfIOJnM6L1X7FQhTvuAt/?a=8662&ch=0&cr=9&dr=0&er=1&lr=default&net=5&cd=0%7C0%7C0%7C9&cv=1&bt=122&cs=5&ds=1&eid=59904&ft=SE7n3JIX9-Nx73usWUFVhiJYVcJy9432bLIgyy2DZmkaA3&mime_type=video_mp4&qs=0&rc=Njg4aTw5OTs4NTo1ZmZoM0BpMzp0NzhvOmV5ZjMzNGhoM0AvMzViX14zXjAxMl40MWIwYSMwZ3FsYWFmbi9hLS1kXzBzcw%3D%3D&ult=300&btag=80000e00028000&cdn_type=2&dy_q=1796800215&feature_id=1d9b720d76361e039556c186ff68f49f&l=2026120915101528910ED6A32AE966DDCB&n80=1&n80_dm=bjk4LXYtcmVhZGluZ3ZpZGVvLnF6bm92ZWx2b2QuY29t&n80_tk=4d9f73388f004a37038ae1ae44da5af1&pwid=1&req_cdn_type=r"
+    }
+  },
+  "cenc_mp4": [
+    {
+      "name": "moov_before_mdat_hevc_aac",
+      "description": "ftyp + moov (encv/hvc1 + hvcC + saiz/saio/sgpd/sbgp + 3 samples across 2 chunks stco; enca/mp4a + esds + 2 samples stco) + mdat",
+      "key_hex": "ecc1be2dff9fca02d63e1e599d042c94",
+      "encrypted_mp4_size": 994,
+      "encrypted_mp4_hex": "0000001c6674797069736f6d0000020069736f6d69736f326d703431000002ee6d6f6f76000001be7472616b000001b66d646961000001ae6d696e66000001a67374626c000000c6737473640000000000000001000000b6656e637600000000000000010000000000000000000000000000000004380780004800000048000000000000000100000000000000000000000000000000000000000000000000000000000000000018ffff000000106876634301020304050607080000005073696e660000000c66726d6168766331000000147363686d0000000063656e630001000000000028736368690000002074656e6300000000000001086b0d9843f8818b5d6f601662000debeb000000207374737a00000000000000000000000300000025000000350000002900000028737473630000000000000002000000010000000200000001000000020000000100000001000000187374636f000000000000000200000312000003b90000002873656e6300000000000000037c2698494ad92de81fe00f13bf27a9b2c49ee5931eed6ab3000000147361697a000000000000000000000000000000147361696f00000000000000000000000000000014736770640000000000000000000000000000001473626770000000000000000000000000000001287472616b000001206d646961000001186d696e66000001107374626c0000009c7374736400000000000000010000008c656e6361000000000000000100000000000000000002001000000000ac4400000000001865736473000000000319000200041140150000000000005073696e660000000c66726d616d703461000000147363686d0000000063656e630001000000000028736368690000002074656e6300000000000001086b0d9843f8818b5d6f601662000debeb0000001c7374737a0000000000000000000000020000001d000000300000001c737473630000000000000001000000010000000200000001000000147374636f00000000000000010000036c0000002073656e630000000000000002795bad5147ceb42b39d26016aaed9a8c000000d86d6461744d77c9ff0a2430256b45c4128b42aeac1befe17048b90674410431f0adfa4d80cfcc6508071e7aaca3fc34cbcd6be02c5ede4a90139c1bf9ba11e2297b016d56f6f06504fd7399dec956e54215e1beeb1d82ed8d4ba73140444a90a2e04f8837a97b76eea68c44b7eb898becdb0ce0a2829bd91a851e3bc7281c100cde9582aafa2659f395c4bb1cf04f203f76190952f8b65eee29a8780c132f40920a1b9352440b9f1d8ca67f3ac1daae5548ee95ec9291934b530da9c74fd7bbbaba2381511e4b892d0ab9f9063435088d0c0388bf",
+      "expected_virtual_size": 682,
+      "expected_encrypted_flag": true,
+      "expected_rebuilt_moov_size": 438,
+      "expected_rebuilt_moov_hex": "000001b66d6f6f76000000f67472616b000000ee6d646961000000e66d696e66000000de7374626c00000076737473640000000000000001000000666876633100000000000000010000000000000000000000000000000004380780004800000048000000000000000100000000000000000000000000000000000000000000000000000000000000000018ffff00000010687663430102030405060708000000207374737a00000000000000000000000300000025000000350000002900000028737473630000000000000002000000010000000200000001000000020000000100000001000000187374636f0000000000000002000001da00000281000000b87472616b000000b06d646961000000a86d696e66000000a07374626c0000004c7374736400000000000000010000003c6d703461000000000000000100000000000000000002001000000000ac4400000000001865736473000000000319000200041140150000000000001c7374737a0000000000000000000000020000001d000000300000001c737473630000000000000001000000010000000200000001000000147374636f000000000000000100000234",
+      "expected_segments": [
+        {
+          "start": 0,
+          "size": 28,
+          "kind": "remote",
+          "remote_offset": 0
+        },
+        {
+          "start": 28,
+          "size": 438,
+          "kind": "moov_buffer",
+          "remote_offset": null
+        },
+        {
+          "start": 466,
+          "size": 216,
+          "kind": "remote",
+          "remote_offset": 778
+        }
+      ],
+      "expected_samples": [
+        {
+          "remote_offset": 786,
+          "size": 37,
+          "iv_hex": "7c2698494ad92de8"
+        },
+        {
+          "remote_offset": 823,
+          "size": 53,
+          "iv_hex": "1fe00f13bf27a9b2"
+        },
+        {
+          "remote_offset": 876,
+          "size": 29,
+          "iv_hex": "795bad5147ceb42b"
+        },
+        {
+          "remote_offset": 905,
+          "size": 48,
+          "iv_hex": "39d26016aaed9a8c"
+        },
+        {
+          "remote_offset": 953,
+          "size": 41,
+          "iv_hex": "c49ee5931eed6ab3"
+        }
+      ],
+      "expected_decrypted_full_mp4_hex": "0000001c6674797069736f6d0000020069736f6d69736f326d703431000001b66d6f6f76000000f67472616b000000ee6d646961000000e66d696e66000000de7374626c00000076737473640000000000000001000000666876633100000000000000010000000000000000000000000000000004380780004800000048000000000000000100000000000000000000000000000000000000000000000000000000000000000018ffff00000010687663430102030405060708000000207374737a00000000000000000000000300000025000000350000002900000028737473630000000000000002000000010000000200000001000000020000000100000001000000187374636f0000000000000002000001da00000281000000b87472616b000000b06d646961000000a86d696e66000000a07374626c0000004c7374736400000000000000010000003c6d703461000000000000000100000000000000000002001000000000ac4400000000001865736473000000000319000200041140150000000000001c7374737a0000000000000000000000020000001d000000300000001c737473630000000000000001000000010000000200000001000000147374636f000000000000000100000234000000d86d6461748b8dad9f32239db2e7cfbd27f479e7561cab8899ea0b8e073e140d659dee8e4f5680d669db7cd2889e03394258dc69690e1de2a9de9e8b6c8fa2828a7860a047af5c66abe11971c56742da52b7487f1e076bcfa49f6a3787eb3f15eae0f4a67c38a19cf00bbeb54fd0655e55ed2750b7b9d707700a57e70a76d7f09b0075820d8a13fd1a88b8302cd1d476218a20c2ec8255b1997b87aefc4bf1dd319ac62ec6de9be6005d916e049a95275d628d08d0ae78329c9bc886ef440e11bdc93f865130d0af62c0b33d117b4775a22039560a",
+      "range_slices": [
+        {
+          "name": "header_ftyp_and_moov_prefix",
+          "start": 0,
+          "end_inclusive": 63,
+          "length": 64,
+          "expected_hex": "0000001c6674797069736f6d0000020069736f6d69736f326d703431000001b66d6f6f76000000f67472616b000000ee6d646961000000e66d696e66000000de"
+        },
+        {
+          "name": "cross_moov_to_mdat_boundary",
+          "start": 446,
+          "end_inclusive": 499,
+          "length": 54,
+          "expected_hex": "000000147374636f000000000000000100000234000000d86d6461748b8dad9f32239db2e7cfbd27f479e7561cab8899ea0b8e073e14"
+        },
+        {
+          "name": "unaligned_mid_block_multi_sample",
+          "start": 497,
+          "end_inclusive": 559,
+          "length": 63,
+          "expected_hex": "073e140d659dee8e4f5680d669db7cd2889e03394258dc69690e1de2a9de9e8b6c8fa2828a7860a047af5c66abe11971c56742da52b7487f1e076bcfa49f6a"
+        },
+        {
+          "name": "tail_of_file",
+          "start": 647,
+          "end_inclusive": 681,
+          "length": 35,
+          "expected_hex": "8d08d0ae78329c9bc886ef440e11bdc93f865130d0af62c0b33d117b4775a22039560a"
+        }
+      ]
+    },
+    {
+      "name": "mdat_before_moov_avc_aac_co64_faststart",
+      "description": "ftyp + free + mdat + tail moov (encv/avc1 + avcC + 3 multi-block samples co64; enca/mp4a + esds + 2 samples stco); tests faststart relocation + co64/stco rewrite + mid-block multi-sample range decrypt",
+      "key_hex": "e9c5faf3767d298d82c82ef5989e473b",
+      "encrypted_mp4_size": 1182,
+      "encrypted_mp4_hex": "0000001c6674797069736f6d0000020069736f6d69736f326d70343100000020667265650000000000000000000000000000000000000000000000000000015c6d646174a2d4dcadb33bc9f227939d6e8a30963c452027e7843e09c0be070991b1d1e0040a0e6d3c6ef66faffea1755637c4567a742d235d595f987d052bb17f36d9e97cdf7ffbb5dc92137991e0e01d1c98d0892af0632eb85e8800a499cc18f3126be31aa36fa94ddabf2b9034f2bfcdfc260bb13fac41aa89957a42797b8408d83d8e9ec0b27a4d8afa8713ebe5bbef5c1c7f987ce9ccf6a7583b81008014eb2f35b070ee39e964dde339ff46c92eb19bb5403a16324b159252e6107a8d24174c45fa13f0dfd65bc3b05d151fd6bb68ad9fa9f9321e26e15ec66e087133a23edc3fa50beb931a337d341c2a34dfa3446da9b88972aec6249de9fec62d1e4c350841af3582704b9bbca706a83248aac1442c2ba9d16a744885b296863f0427a7125dffa10eea562d5830f0c99d9c0a9d8018676a11e15a6c0ea38d17edbfc8657e3d7028f1f7d19f129ff5d24a4e3209a8c6ad4018d116000003066d6f6f76000001c67472616b000001be6d646961000001b66d696e66000001ae7374626c000000c6737473640000000000000001000000b6656e637600000000000000010000000000000000000000000000000004380780004800000048000000000000000100000000000000000000000000000000000000000000000000000000000000000018ffff000000106176634301020304050607080000005073696e660000000c66726d6161766331000000147363686d0000000063656e630001000000000028736368690000002074656e6300000000000001086b0d9843f8818b5d6f601662000debeb000000207374737a00000000000000000000000300000049000000640000002d0000002873747363000000000000000200000001000000010000000100000002000000020000000100000020636f36340000000000000002000000000000004400000000000000c40000002873656e6300000000000000038f7339aac0c1e12300b00172af3da034a4c1286086395a98000000147361697a000000000000000000000000000000147361696f00000000000000000000000000000014736770640000000000000000000000000000001473626770000000000000000000000000000001387472616b000001306d646961000001286d696e66000001207374626c0000009c7374736400000000000000010000008c656e6361000000000000000100000000000000000002001000000000ac4400000000001865736473000000000319000200041140150000000000005073696e660000000c66726d616d703461000000147363686d0000000063656e630001000000000028736368690000002074656e6300000000000001086b0d9843f8818b5d6f601662000debeb0000001c7374737a000000000000000000000002000000370000004300000028737473630000000000000002000000010000000100000001000000020000000100000001000000187374636f00000000000000020000008d000001550000002073656e630000000000000002551f837ac2237bd9643c86c61291e12d",
+      "expected_virtual_size": 870,
+      "expected_encrypted_flag": true,
+      "expected_rebuilt_moov_size": 462,
+      "expected_rebuilt_moov_hex": "000001ce6d6f6f76000000fe7472616b000000f66d646961000000ee6d696e66000000e67374626c00000076737473640000000000000001000000666176633100000000000000010000000000000000000000000000000004380780004800000048000000000000000100000000000000000000000000000000000000000000000000000000000000000018ffff00000010617663430102030405060708000000207374737a00000000000000000000000300000049000000640000002d0000002873747363000000000000000200000001000000010000000100000002000000020000000100000020636f3634000000000000000200000000000002120000000000000292000000c87472616b000000c06d646961000000b86d696e66000000b07374626c0000004c7374736400000000000000010000003c6d703461000000000000000100000000000000000002001000000000ac4400000000001865736473000000000319000200041140150000000000001c7374737a000000000000000000000002000000370000004300000028737473630000000000000002000000010000000100000001000000020000000100000001000000187374636f00000000000000020000025b00000323",
+      "expected_segments": [
+        {
+          "start": 0,
+          "size": 28,
+          "kind": "remote",
+          "remote_offset": 0
+        },
+        {
+          "start": 28,
+          "size": 32,
+          "kind": "remote",
+          "remote_offset": 28
+        },
+        {
+          "start": 60,
+          "size": 462,
+          "kind": "moov_buffer",
+          "remote_offset": null
+        },
+        {
+          "start": 522,
+          "size": 348,
+          "kind": "remote",
+          "remote_offset": 60
+        }
+      ],
+      "expected_samples": [
+        {
+          "remote_offset": 68,
+          "size": 73,
+          "iv_hex": "8f7339aac0c1e123"
+        },
+        {
+          "remote_offset": 141,
+          "size": 55,
+          "iv_hex": "551f837ac2237bd9"
+        },
+        {
+          "remote_offset": 196,
+          "size": 100,
+          "iv_hex": "00b00172af3da034"
+        },
+        {
+          "remote_offset": 296,
+          "size": 45,
+          "iv_hex": "a4c1286086395a98"
+        },
+        {
+          "remote_offset": 341,
+          "size": 67,
+          "iv_hex": "643c86c61291e12d"
+        }
+      ],
+      "expected_decrypted_full_mp4_hex": "0000001c6674797069736f6d0000020069736f6d69736f326d7034310000002066726565000000000000000000000000000000000000000000000000000001ce6d6f6f76000000fe7472616b000000f66d646961000000ee6d696e66000000e67374626c00000076737473640000000000000001000000666176633100000000000000010000000000000000000000000000000004380780004800000048000000000000000100000000000000000000000000000000000000000000000000000000000000000018ffff00000010617663430102030405060708000000207374737a00000000000000000000000300000049000000640000002d0000002873747363000000000000000200000001000000010000000100000002000000020000000100000020636f3634000000000000000200000000000002120000000000000292000000c87472616b000000c06d646961000000b86d696e66000000b07374626c0000004c7374736400000000000000010000003c6d703461000000000000000100000000000000000002001000000000ac4400000000001865736473000000000319000200041140150000000000001c7374737a000000000000000000000002000000370000004300000028737473630000000000000002000000010000000100000001000000020000000100000001000000187374636f00000000000000020000025b000003230000015c6d64617409186c99f6acd99ddd1baca736fab32f5c5d40e18151e41e64105ed05970c3ac5f4d3d925ba77365b21f531fe2c055308808ab019f1288c4bf4b8e9e78b22cf9221b76b30b261e878bcee18cac0ddd272812df4779e4c328680b092848eb047eaf2f1f83fe042bc6abd2ad31579105cfb0d92cdef43db389b2b77f3818588a93bb4e4920b7e327763692c3d7121c6624542ad78c0e79d4dbaf05dbdebde258dfd66c69b7984f0949ba2beab80e499fbfae7dd12e745899f825133bf3fb42db2262e5f0513f61ddeb088edbd1fdc4bb0fcd5e9d3aa3c270781d0c734999a38b34dae0f4f428ce1a4fb0a8f73a3238e9dd2f86698b96d01b6bc75307b411b663d7d24e09e7d2c496260a3a5f8c212e9025308988d92419da046d66d74f7cc053b66d59cce73606239a6fb20286820041113d092bc6933d1af2c5b27bdfe40b4ad5c85178dfce0fca4133bff4ce84792fd879c12077",
+      "range_slices": [
+        {
+          "name": "header_ftyp_free_moov_prefix",
+          "start": 0,
+          "end_inclusive": 79,
+          "length": 80,
+          "expected_hex": "0000001c6674797069736f6d0000020069736f6d69736f326d7034310000002066726565000000000000000000000000000000000000000000000000000001ce6d6f6f76000000fe7472616b000000f6"
+        },
+        {
+          "name": "cross_relocated_moov_to_mdat_boundary",
+          "start": 505,
+          "end_inclusive": 563,
+          "length": 59,
+          "expected_hex": "6f00000000000000020000025b000003230000015c6d64617409186c99f6acd99ddd1baca736fab32f5c5d40e18151e41e64105ed05970c3ac5f4d"
+        },
+        {
+          "name": "unaligned_mid_block_spanning_3_samples",
+          "start": 569,
+          "end_inclusive": 699,
+          "length": 131,
+          "expected_hex": "65b21f531fe2c055308808ab019f1288c4bf4b8e9e78b22cf9221b76b30b261e878bcee18cac0ddd272812df4779e4c328680b092848eb047eaf2f1f83fe042bc6abd2ad31579105cfb0d92cdef43db389b2b77f3818588a93bb4e4920b7e327763692c3d7121c6624542ad78c0e79d4dbaf05dbdebde258dfd66c69b7984f0949ba2b"
+        },
+        {
+          "name": "tail_of_file",
+          "start": 830,
+          "end_inclusive": 869,
+          "length": 40,
+          "expected_hex": "820041113d092bc6933d1af2c5b27bdfe40b4ad5c85178dfce0fca4133bff4ce84792fd879c12077"
+        }
+      ]
+    }
+  ]
+}
