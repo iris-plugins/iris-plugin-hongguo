@@ -2,8 +2,12 @@
 //! Pure-Rust, zero-WASI response parsers, HTML `_ROUTER_DATA` extractor,
 //! search relevance filter, and CENC-aware stream selector for Hongguo.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fmt;
 
+use serde::Deserialize;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 use crate::api::requests::{chart_selector_pair, is_valid_theme_id};
@@ -841,6 +845,9 @@ pub fn parse_app_search_response(body: &[u8]) -> Result<FeedPageResult, String> 
 
 /// Parses a v5-signed `POST /novel/player/multi_video_detail/preload/v1` response into a
 /// [`DramaDetail`] with strict `series_id` verification and episodes sorted ascending by `index`.
+///
+/// Uses streaming typed `serde` deserialization (skipping all unused fields with `IgnoredAny`)
+/// so large 655–1,000+ episode payloads stay well inside Iris's 2s Wasm callback deadline.
 pub fn parse_detail_preload_response(
     body: &[u8],
     expected_series_id: &str,
@@ -849,26 +856,35 @@ pub fn parse_detail_preload_response(
     if expected.is_empty() || !expected.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("invalid expected_series_id: {expected_series_id}"));
     }
+    if body.is_empty() || body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Err("detail preload response body is empty".to_string());
+    }
 
-    let root = parse_json_object(body, "detail preload")?;
-    check_business_code(&root, "detail preload")?;
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let root = DetailRootSeed { expected }
+        .deserialize(&mut de)
+        .map_err(|e| format!("detail preload invalid JSON: {e}"))?;
+    de.end()
+        .map_err(|e| format!("detail preload invalid JSON: {e}"))?;
 
-    let data = root
-        .get("data")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "detail preload response missing data map".to_string())?;
+    if let Some(code) = root.error_code {
+        let msg = root.error_msg.unwrap_or_else(|| format!("code={code}"));
+        return Err(format!("detail preload rejected by server ({code}: {msg})"));
+    }
 
-    // Strict series_id lookup: never take the first map entry on mismatch.
-    let entry = data
-        .get(expected)
-        .and_then(Value::as_object)
+    if !root.has_data_map {
+        return Err("detail preload response missing data map".to_string());
+    }
+
+    // Strict series_id lookup: never take an unmatched map entry.
+    let entry = root
+        .matched_entry
         .ok_or_else(|| format!("detail preload response missing series_id {expected}"))?;
-    let vd = entry
-        .get("video_data")
-        .and_then(Value::as_object)
+    let mut vd = entry
+        .video_data
         .ok_or_else(|| format!("detail preload response missing video_data for {expected}"))?;
 
-    if let Some(actual_id) = first_numeric_id(vd, &["series_id_str", "series_id"])
+    if let Some(actual_id) = vd.series_id_str.0.as_deref().or(vd.series_id.0.as_deref())
         && actual_id != expected
     {
         return Err(format!(
@@ -877,31 +893,36 @@ pub fn parse_detail_preload_response(
     }
 
     let video_list = vd
-        .get("video_list")
-        .and_then(Value::as_array)
+        .video_list
+        .take()
         .ok_or_else(|| "detail preload response missing video_list".to_string())?;
 
-    let series_cover = normalize_cover_url(
-        &first_non_empty_str(vd, &["series_cover", "cover_url", "cover"]).unwrap_or_default(),
-    );
+    let raw_series_cover = first_non_empty_opt(&[
+        vd.series_cover.0.as_deref(),
+        vd.cover_url.0.as_deref(),
+        vd.cover.0.as_deref(),
+    ]);
+    let series_cover = raw_series_cover
+        .map(normalize_cover_url)
+        .unwrap_or_default();
 
     let mut episodes = Vec::with_capacity(video_list.len());
-    for item in video_list {
-        let Some(obj) = item.as_object() else {
+    for maybe_ep in video_list {
+        let Some(ep) = maybe_ep.0 else {
             continue;
         };
-        if let Some(ep_sid) = first_numeric_id(obj, &["series_id"])
+        if let Some(ep_sid) = ep.series_id.0.as_deref()
             && ep_sid != expected
         {
             return Err(format!(
                 "detail preload episode belongs to different series: expected {expected}, got {ep_sid}"
             ));
         }
-        let Some(vid) = first_numeric_id(obj, &["vid"]) else {
+        let Some(vid) = ep.vid.0 else {
             continue;
         };
-        let index = json_u64(obj.get("vid_index")).unwrap_or(0) as u32;
-        let raw_title = clean_text(first_non_empty_str(obj, &["title"]).unwrap_or_default());
+        let index = ep.vid_index.0.unwrap_or(0) as u32;
+        let raw_title = ep.title.0.as_deref().map(clean_text).unwrap_or_default();
         let title = if raw_title.is_empty() {
             if index > 0 {
                 format!("第 {index} 集")
@@ -911,16 +932,29 @@ pub fn parse_detail_preload_response(
         } else {
             raw_title
         };
-        let ep_cover = first_non_empty_str(obj, &["cover", "episode_cover", "cover_url"])
-            .map(|c| normalize_cover_url(&c))
-            .filter(|c| !c.is_empty())
-            .unwrap_or_else(|| series_cover.clone());
-        let duration_secs = json_f64(obj.get("duration")).unwrap_or(0.0).max(0.0);
-        let vertical = obj.get("vertical").and_then(Value::as_bool).unwrap_or(true);
-        let comment_count = json_u64(obj.get("comment_count")).unwrap_or(0);
-        let digg_count = json_u64(obj.get("digged_count"))
-            .or_else(|| json_u64(obj.get("digg_count")))
-            .unwrap_or(0);
+        let raw_ep_cover = first_non_empty_opt(&[
+            ep.cover.0.as_deref(),
+            ep.episode_cover.0.as_deref(),
+            ep.cover_url.0.as_deref(),
+        ]);
+        let ep_cover = match raw_ep_cover {
+            Some(c) if raw_series_cover == Some(c) && !series_cover.is_empty() => {
+                series_cover.clone()
+            }
+            Some(c) => {
+                let norm = normalize_cover_url(c);
+                if norm.is_empty() {
+                    series_cover.clone()
+                } else {
+                    norm
+                }
+            }
+            None => series_cover.clone(),
+        };
+        let duration_secs = ep.duration.0.unwrap_or(0.0).max(0.0);
+        let vertical = ep.vertical.0.unwrap_or(true);
+        let comment_count = ep.comment_count.0.unwrap_or(0);
+        let digg_count = ep.digged_count.0.or(ep.digg_count.0).unwrap_or(0);
 
         episodes.push(EpisodeInfo {
             vid,
@@ -943,10 +977,14 @@ pub fn parse_detail_preload_response(
     // Sort ascending by episode index (stable tie-breaker by vid).
     episodes.sort_by(|a, b| a.index.cmp(&b.index).then_with(|| a.vid.cmp(&b.vid)));
 
-    let title = clean_text(
-        first_non_empty_str(vd, &["series_title", "series_name", "title"])
-            .unwrap_or_else(|| "未命名短剧".to_string()),
-    );
+    let title = first_non_empty_opt(&[
+        vd.series_title.0.as_deref(),
+        vd.series_name.0.as_deref(),
+        vd.title.0.as_deref(),
+    ])
+    .map(clean_text)
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "未命名短剧".to_string());
     let cover = if !series_cover.is_empty() {
         series_cover
     } else {
@@ -955,16 +993,17 @@ pub fn parse_detail_preload_response(
             .map(|e| e.cover.clone())
             .unwrap_or_default()
     };
-    let intro =
-        clean_text(first_non_empty_str(vd, &["series_intro", "video_desc"]).unwrap_or_default());
-    let episode_count = parse_episode_count(vd).max(episodes.len() as u32);
+    let intro = first_non_empty_opt(&[vd.series_intro.0.as_deref(), vd.video_desc.0.as_deref()])
+        .map(clean_text)
+        .unwrap_or_default();
+    let episode_count = parse_episode_count_typed(&vd).max(episodes.len() as u32);
     let vertical = vd
-        .get("vertical")
-        .and_then(Value::as_bool)
+        .vertical
+        .0
         .unwrap_or_else(|| episodes.first().map(|e| e.vertical).unwrap_or(true));
-    let score = format_score_field(vd);
-    let heat_text = extract_heat_text(vd);
-    let tags = extract_tags(vd, 6);
+    let score = format_score_typed(&vd);
+    let heat_text = extract_heat_text_typed(&vd);
+    let tags = extract_tags_typed(&vd, 6);
 
     Ok(DramaDetail {
         series_id: expected.to_string(),
@@ -1365,6 +1404,784 @@ pub fn parse_danmaku_response(body: &[u8]) -> Result<DanmakuPageResult, String> 
 }
 
 // ---------------------------------------------------------------------------
+// Zero-Value streaming typed deserializers for large detail preload responses
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FlexibleOptString(Option<String>);
+
+impl<'de> Deserialize<'de> for FlexibleOptString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexibleOptString;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("string, number, or ignored JSON value")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(FlexibleOptString(Some(v.trim().to_string())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                let trimmed = v.trim();
+                if trimmed.len() == v.len() {
+                    Ok(FlexibleOptString(Some(v)))
+                } else {
+                    Ok(FlexibleOptString(Some(trimmed.to_string())))
+                }
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptString(Some(v.to_string())))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptString(Some(v.to_string())))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptString(Some(v.to_string())))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FlexibleOptString(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexibleOptString(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexibleOptString(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FlexibleOptString(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FlexibleOptString(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+fn validate_numeric_id_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 30
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && trimmed.bytes().any(|b| b != b'0')
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct FlexibleOptNumericId(Option<String>);
+
+impl<'de> Deserialize<'de> for FlexibleOptNumericId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexibleOptNumericId;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("numeric ID string or positive integer")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(FlexibleOptNumericId(validate_numeric_id_str(v)))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                let trimmed = v.trim();
+                if !trimmed.is_empty()
+                    && trimmed.len() <= 30
+                    && trimmed.bytes().all(|b| b.is_ascii_digit())
+                    && trimmed.bytes().any(|b| b != b'0')
+                {
+                    if trimmed.len() == v.len() {
+                        Ok(FlexibleOptNumericId(Some(v)))
+                    } else {
+                        Ok(FlexibleOptNumericId(Some(trimmed.to_string())))
+                    }
+                } else {
+                    Ok(FlexibleOptNumericId(None))
+                }
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptNumericId((v > 0).then(|| v.to_string())))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptNumericId((v > 0).then(|| v.to_string())))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptNumericId(None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FlexibleOptNumericId(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexibleOptNumericId(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexibleOptNumericId(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FlexibleOptNumericId(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FlexibleOptNumericId(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct FlexibleOptU64(Option<u64>);
+
+impl<'de> Deserialize<'de> for FlexibleOptU64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexibleOptU64;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("unsigned integer or numeric string")
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptU64(Some(v)))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptU64(u64::try_from(v).ok()))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(FlexibleOptU64(v.trim().parse::<u64>().ok()))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptU64(None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FlexibleOptU64(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexibleOptU64(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexibleOptU64(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FlexibleOptU64(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FlexibleOptU64(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct FlexibleOptI64(Option<i64>);
+
+impl<'de> Deserialize<'de> for FlexibleOptI64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexibleOptI64;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("signed integer or numeric string")
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptI64(Some(v)))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptI64(i64::try_from(v).ok()))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(FlexibleOptI64(v.trim().parse::<i64>().ok()))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptI64(None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FlexibleOptI64(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexibleOptI64(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexibleOptI64(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FlexibleOptI64(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FlexibleOptI64(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct FlexibleOptF64(Option<f64>);
+
+impl<'de> Deserialize<'de> for FlexibleOptF64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexibleOptF64;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("finite number or numeric string")
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptF64(v.is_finite().then_some(v)))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptF64(Some(v as f64)))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptF64(Some(v as f64)))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(FlexibleOptF64(
+                    v.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+                ))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FlexibleOptF64(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexibleOptF64(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexibleOptF64(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FlexibleOptF64(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FlexibleOptF64(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct FlexibleOptBool(Option<bool>);
+
+impl<'de> Deserialize<'de> for FlexibleOptBool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexibleOptBool;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("boolean or ignored JSON value")
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(FlexibleOptBool(Some(v)))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptBool(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptBool(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FlexibleOptBool(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(FlexibleOptBool(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexibleOptBool(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexibleOptBool(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FlexibleOptBool(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FlexibleOptBool(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawHotScoreData {
+    text: FlexibleOptString,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawSubTitleItem {
+    content: FlexibleOptString,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawTagObject {
+    name: FlexibleOptString,
+    tag_name: FlexibleOptString,
+    title: FlexibleOptString,
+}
+
+struct RawTagItem(Option<String>);
+
+impl<'de> Deserialize<'de> for RawTagItem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawTagItem;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("tag string or tag object")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RawTagItem(Some(v.to_string())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RawTagItem(Some(v)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut name = None;
+                let mut tag_name = None;
+                let mut title = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "name" => name = map.next_value::<FlexibleOptString>()?.0,
+                        "tag_name" => tag_name = map.next_value::<FlexibleOptString>()?.0,
+                        "title" => title = map.next_value::<FlexibleOptString>()?.0,
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                let picked = [name, tag_name, title]
+                    .into_iter()
+                    .flatten()
+                    .find(|s| !s.is_empty());
+                Ok(RawTagItem(picked))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawTagItem(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawTagItem(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawTagItem(None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawTagItem(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawTagItem(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawTagItem(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawTagItem(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawDetailEpisode {
+    series_id: FlexibleOptNumericId,
+    vid: FlexibleOptNumericId,
+    vid_index: FlexibleOptU64,
+    title: FlexibleOptString,
+    cover: FlexibleOptString,
+    episode_cover: FlexibleOptString,
+    cover_url: FlexibleOptString,
+    duration: FlexibleOptF64,
+    vertical: FlexibleOptBool,
+    comment_count: FlexibleOptU64,
+    digged_count: FlexibleOptU64,
+    digg_count: FlexibleOptU64,
+}
+
+struct RawMaybeEpisode(Option<RawDetailEpisode>);
+
+impl<'de> Deserialize<'de> for RawMaybeEpisode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawMaybeEpisode;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("episode object or ignored value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let ep = RawDetailEpisode::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(RawMaybeEpisode(Some(ep)))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawMaybeEpisode(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawMaybeEpisode(None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawMaybeEpisode(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawMaybeEpisode(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawMaybeEpisode(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawMaybeEpisode(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RawMaybeEpisode(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawMaybeEpisode(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawDetailVideoData {
+    series_id: FlexibleOptNumericId,
+    series_id_str: FlexibleOptNumericId,
+    series_title: FlexibleOptString,
+    series_name: FlexibleOptString,
+    title: FlexibleOptString,
+    series_cover: FlexibleOptString,
+    cover_url: FlexibleOptString,
+    cover: FlexibleOptString,
+    series_intro: FlexibleOptString,
+    video_desc: FlexibleOptString,
+    episode_cnt: FlexibleOptU64,
+    episode_count: FlexibleOptU64,
+    #[serde(rename = "episodeCount")]
+    episode_count_camel: FlexibleOptU64,
+    episode_right_text: FlexibleOptString,
+    sub_title: FlexibleOptString,
+    vertical: FlexibleOptBool,
+    #[serde(rename = "scoreText")]
+    score_text: FlexibleOptString,
+    score: FlexibleOptString,
+    rating: FlexibleOptF64,
+    hot_score_data: Option<RawHotScoreData>,
+    rec_text: FlexibleOptString,
+    #[serde(rename = "heatText")]
+    heat_text_camel: FlexibleOptString,
+    #[serde(rename = "primaryMetricText")]
+    primary_metric_text: FlexibleOptString,
+    hot_score: FlexibleOptU64,
+    play_cnt: FlexibleOptU64,
+    sub_title_list: Option<Vec<RawSubTitleItem>>,
+    tags: Option<Vec<RawTagItem>>,
+    category_list: Option<Vec<RawTagObject>>,
+    category_schema: FlexibleOptString,
+    video_list: Option<Vec<RawMaybeEpisode>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawDetailEntry {
+    video_data: Option<RawDetailVideoData>,
+}
+
+struct DetailDataMapSeed<'a> {
+    expected: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for DetailDataMapSeed<'_> {
+    type Value = (bool, Option<RawDetailEntry>);
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V<'a> {
+            expected: &'a str,
+        }
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = (bool, Option<RawDetailEntry>);
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("detail data map")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut matched = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key.as_ref() == self.expected {
+                        matched = map.next_value::<Option<RawDetailEntry>>()?;
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok((true, matched))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok((false, None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok((false, None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok((false, None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok((false, None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok((false, None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok((false, None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok((false, None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok((false, None))
+            }
+        }
+        deserializer.deserialize_any(V {
+            expected: self.expected,
+        })
+    }
+}
+
+struct DetailRootParsed {
+    error_code: Option<i64>,
+    error_msg: Option<String>,
+    has_data_map: bool,
+    matched_entry: Option<RawDetailEntry>,
+}
+
+struct DetailRootSeed<'a> {
+    expected: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for DetailRootSeed<'_> {
+    type Value = DetailRootParsed;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V<'a> {
+            expected: &'a str,
+        }
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = DetailRootParsed;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("detail preload response JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut error_code = None;
+                let mut error_msg = None;
+                let mut has_data_map = false;
+                let mut matched_entry = None;
+
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "code" | "Code" | "status_code" => {
+                            if let Some(c) = map.next_value::<FlexibleOptI64>()?.0
+                                && c != 0
+                                && error_code.is_none()
+                            {
+                                error_code = Some(c);
+                            }
+                        }
+                        "message" | "msg" | "Message" => {
+                            if error_msg.is_none() {
+                                if let Some(m) = map.next_value::<FlexibleOptString>()?.0
+                                    && !m.is_empty()
+                                {
+                                    error_msg = Some(m);
+                                }
+                            } else {
+                                let _: IgnoredAny = map.next_value()?;
+                            }
+                        }
+                        "data" => {
+                            if error_code.is_some() {
+                                let _: IgnoredAny = map.next_value()?;
+                            } else {
+                                let (is_map, entry) = map.next_value_seed(DetailDataMapSeed {
+                                    expected: self.expected,
+                                })?;
+                                has_data_map = is_map;
+                                matched_entry = entry;
+                            }
+                        }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+
+                Ok(DetailRootParsed {
+                    error_code,
+                    error_msg,
+                    has_data_map,
+                    matched_entry,
+                })
+            }
+        }
+        deserializer.deserialize_map(V {
+            expected: self.expected,
+        })
+    }
+}
+
+fn first_non_empty_opt<'a>(opts: &[Option<&'a str>]) -> Option<&'a str> {
+    opts.iter()
+        .copied()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+}
+
+fn parse_episode_count_from_text(text: &str) -> Option<u32> {
+    let pos = text.find('集')?;
+    let before = &text[..pos];
+    let digits_rev: String = before
+        .trim_end()
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits_rev.is_empty() {
+        return None;
+    }
+    let digits: String = digits_rev.chars().rev().collect();
+    digits.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn parse_episode_count_typed(vd: &RawDetailVideoData) -> u32 {
+    if let Some(n) = vd
+        .episode_cnt
+        .0
+        .or(vd.episode_count.0)
+        .or(vd.episode_count_camel.0)
+        && n > 0
+    {
+        return n as u32;
+    }
+    for text in [
+        vd.episode_right_text.0.as_deref(),
+        vd.sub_title.0.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(n) = parse_episode_count_from_text(text) {
+            return n;
+        }
+    }
+    0
+}
+
+fn format_score_typed(vd: &RawDetailVideoData) -> Option<String> {
+    if let Some(s) = first_non_empty_opt(&[vd.score_text.0.as_deref(), vd.score.0.as_deref()]) {
+        let cleaned = clean_text(s);
+        if !cleaned.is_empty() && cleaned != "0" && cleaned != "0.0" {
+            return Some(cleaned);
+        }
+    }
+    if let Some(rating) = vd.rating.0
+        && rating > 0.0
+    {
+        return Some(format!("{rating:.1}"));
+    }
+    None
+}
+
+fn extract_heat_text_typed(vd: &RawDetailVideoData) -> Option<String> {
+    if let Some(text) = vd
+        .hot_score_data
+        .as_ref()
+        .and_then(|h| h.text.0.as_deref())
+        .map(clean_text)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(text);
+    }
+    if let Some(text) = first_non_empty_opt(&[
+        vd.rec_text.0.as_deref(),
+        vd.heat_text_camel.0.as_deref(),
+        vd.primary_metric_text.0.as_deref(),
+    ])
+    .map(clean_text)
+    .filter(|s| !s.is_empty())
+    {
+        return Some(text);
+    }
+    if let Some(hot) = vd.hot_score.0.filter(|&v| v > 0) {
+        return Some(format_cn_count(hot, "热度"));
+    }
+    if let Some(plays) = vd.play_cnt.0.filter(|&v| v > 0) {
+        return Some(format_cn_count(plays, "播放"));
+    }
+    None
+}
+
+fn extract_tags_typed(vd: &RawDetailVideoData, max_tags: usize) -> Vec<String> {
+    let mut tags = Vec::new();
+    if let Some(arr) = vd.sub_title_list.as_deref() {
+        for item in arr {
+            if let Some(content) = item.content.0.as_deref() {
+                push_unique_tag(&mut tags, content, max_tags);
+            }
+        }
+    }
+    if tags.is_empty()
+        && let Some(arr) = vd.tags.as_deref()
+    {
+        for item in arr {
+            if let Some(s) = item.0.as_deref() {
+                push_unique_tag(&mut tags, s, max_tags);
+            }
+        }
+    }
+    if tags.is_empty()
+        && let Some(arr) = vd.category_list.as_deref()
+    {
+        for item in arr {
+            if let Some(s) = first_non_empty_opt(&[
+                item.name.0.as_deref(),
+                item.tag_name.0.as_deref(),
+                item.title.0.as_deref(),
+            ]) {
+                push_unique_tag(&mut tags, s, max_tags);
+            }
+        }
+    }
+    if tags.is_empty()
+        && let Some(schema_str) = vd.category_schema.0.as_deref()
+        && let Ok(arr) = serde_json::from_str::<Vec<RawTagObject>>(schema_str)
+    {
+        for item in arr {
+            if let Some(name) = item.name.0.as_deref() {
+                push_unique_tag(&mut tags, name, max_tags);
+            }
+        }
+    }
+    tags
+}
+
+// ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
@@ -1565,7 +2382,15 @@ fn strip_html_tags(s: &str) -> String {
 }
 
 fn clean_text(raw: impl AsRef<str>) -> String {
-    let stripped = strip_html_tags(raw.as_ref());
+    let s = raw.as_ref().trim();
+    if !s.contains('<')
+        && !s.contains('&')
+        && !s.contains("  ")
+        && !s.chars().any(|c| c.is_whitespace() && c != ' ')
+    {
+        return s.to_string();
+    }
+    let stripped = strip_html_tags(s);
     let decoded = stripped
         .replace("&nbsp;", " ")
         .replace("&NBSP;", " ")
@@ -2412,6 +3237,58 @@ mod tests {
         assert!(parse_detail_preload_response(&raw, "9999999999999999999").is_err());
         // Empty body MUST fail closed!
         assert!(parse_detail_preload_response(&[], "7710503618658454553").is_err());
+
+        // Large 1,000-episode detail payload with heavy unused fields parses cleanly & sorts.
+        let mut big_eps = Vec::with_capacity(1000);
+        for idx in (1..=1000u32).rev() {
+            big_eps.push(json!({
+                "vid": 7711686075948740000u64 + u64::from(idx),
+                "vid_index": idx,
+                "series_id": 7711686067681758270u64,
+                "title": format!("第{idx}集"),
+                "cover": "https://p3-reading-sign.fqnovelpic.com/novel-pic/shared~tplv.heic?x=1",
+                "duration": 120,
+                "vertical": false,
+                "comment_count": idx,
+                "digged_count": idx * 10,
+                "unused_nested": {"pallas_fid_labels": "x".repeat(256), "arr": [1, 2, 3, 4, 5]}
+            }));
+        }
+        let big_body = json!({
+            "code": 0,
+            "data": {
+                "9999999999999999999": {"video_data": {"series_title": "ignored"}},
+                "7711686067681758270": {
+                    "video_data": {
+                        "series_id": 7711686067681758270u64,
+                        "series_title": "千集长剧",
+                        "series_cover": "https://p3-reading-sign.fqnovelpic.com/novel-pic/shared~tplv.heic?x=1",
+                        "episode_cnt": 1000,
+                        "vertical": false,
+                        "hot_score": 57680000,
+                        "category_schema": "[{\"name\":\"玄幻\"},{\"name\":\"热血\"}]",
+                        "celebrities": [{"nickname": "ignored", "avatar": "https://example.com"}],
+                        "video_list": big_eps
+                    }
+                }
+            }
+        });
+        let big_detail = parse_detail_preload_response(
+            &serde_json::to_vec(&big_body).unwrap(),
+            "7711686067681758270",
+        )
+        .unwrap();
+        assert_eq!(big_detail.episodes.len(), 1000);
+        assert_eq!(big_detail.episodes[0].index, 1);
+        assert_eq!(big_detail.episodes[999].index, 1000);
+        assert!(!big_detail.vertical);
+        assert_eq!(big_detail.tags, vec!["玄幻", "热血"]);
+        assert_eq!(big_detail.heat_text.as_deref(), Some("5768万热度"));
+
+        // Server error code fails closed even if data is absent.
+        let err_body = br#"{"code":103001,"message":"invalid param"}"#;
+        let err = parse_detail_preload_response(err_body, "7710503618658454553").unwrap_err();
+        assert!(err.contains("103001"));
     }
 
     #[test]

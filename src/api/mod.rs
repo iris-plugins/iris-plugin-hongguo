@@ -46,7 +46,11 @@ const PUBLIC_COVER_ORIGIN: &str = "https://p3-novel.byteimg.com";
 
 /// Unescapes common JSON/HTML URL escapes (`\u002F`, `\/`, `\u0026`, `&amp;`).
 pub(crate) fn clean_escaped_url(raw: &str) -> String {
-    raw.trim()
+    let trimmed = raw.trim();
+    if !trimmed.contains('\\') && !trimmed.contains("&amp;") {
+        return trimmed.to_string();
+    }
+    trimmed
         .replace("\\u002F", "/")
         .replace("\\u002f", "/")
         .replace("\\/", "/")
@@ -146,38 +150,44 @@ fn matches_strict_subdomain(host: &str, domain: &str) -> bool {
 
 /// Rewrites signed/HEIC ByteDance `/novel-pic/*` cover URLs on `*.fqnovelpic.com` or
 /// `*.byteimg.com` to public JPEG variants (`https://p3-novel.byteimg.com/novel-pic/<id>~tplv-shrink:640:0.image`),
-/// preserving other valid `http(s)` URLs verbatim.
+/// upgrades `http://` to `https://` for trusted cover hosts (`*.byteimg.com`, `*.fqnovelpic.com`,
+/// `*.douyinpic.com`), and preserves other valid `http(s)` URLs verbatim.
 pub fn normalize_cover_url(url: &str) -> String {
     let cleaned = clean_escaped_url(url);
     if cleaned.is_empty() {
         return String::new();
     }
-    let Some((_, authority, path)) = split_http_url(&cleaned) else {
+    let Some((scheme, authority, path)) = split_http_url(&cleaned) else {
         return String::new();
     };
     let Some((host, _)) = parse_authority(authority) else {
         return String::new();
     };
-    let is_trusted_cover_host = matches_host_or_subdomain(&host, "fqnovelpic.com")
+    let is_novel_pic_host = matches_host_or_subdomain(&host, "fqnovelpic.com")
         || matches_host_or_subdomain(&host, "byteimg.com");
-    if !is_trusted_cover_host || !path.starts_with("/novel-pic/") {
-        return cleaned;
-    }
+    let is_trusted_cover_host =
+        is_novel_pic_host || matches_host_or_subdomain(&host, "douyinpic.com");
 
-    let before_tilde = path.split('~').next().unwrap_or(path);
-    let mut base_path = before_tilde;
-    for ext in [".heic", ".jpeg", ".jpg", ".png", ".webp"] {
-        if base_path.len() > ext.len()
-            && base_path[base_path.len() - ext.len()..].eq_ignore_ascii_case(ext)
-        {
-            base_path = &base_path[..base_path.len() - ext.len()];
-            break;
+    if is_novel_pic_host && path.starts_with("/novel-pic/") {
+        let before_tilde = path.split('~').next().unwrap_or(path);
+        let mut base_path = before_tilde;
+        for ext in [".heic", ".jpeg", ".jpg", ".png", ".webp"] {
+            if base_path.len() > ext.len()
+                && base_path[base_path.len() - ext.len()..].eq_ignore_ascii_case(ext)
+            {
+                base_path = &base_path[..base_path.len() - ext.len()];
+                break;
+            }
+        }
+        if base_path.len() > "/novel-pic/".len() {
+            return format!("{PUBLIC_COVER_ORIGIN}{base_path}~tplv-shrink:640:0.image");
         }
     }
-    if base_path == "/novel-pic/" || base_path.len() <= "/novel-pic/".len() {
-        return cleaned;
+
+    if scheme == "http" && is_trusted_cover_host {
+        return format!("https://{}", &cleaned["http://".len()..]);
     }
-    format!("{PUBLIC_COVER_ORIGIN}{base_path}~tplv-shrink:640:0.image")
+    cleaned
 }
 
 fn is_safe_cookie_value(val: &str) -> bool {
@@ -263,6 +273,29 @@ pub fn generate_uuid_v4(rng: &mut dyn FnMut(&mut [u8])) -> String {
 }
 
 /// Returns `true` when `url` is a valid `https://` URL (port 443 or omitted, no credentials)
+/// pointing to one of the allowed Hongguo image CDN host suffixes declared in `plugin.json`
+/// (`*.byteimg.com`, `*.fqnovelpic.com`, `*.douyinpic.com`).
+pub fn is_allowed_cover_url(url: &str) -> bool {
+    let Some((scheme, authority, _)) = split_http_url(url) else {
+        return false;
+    };
+    if scheme != "https" {
+        return false;
+    }
+    let Some((host, port)) = parse_authority(authority) else {
+        return false;
+    };
+    if let Some(p) = port
+        && p != "443"
+    {
+        return false;
+    }
+    matches_strict_subdomain(&host, "byteimg.com")
+        || matches_strict_subdomain(&host, "fqnovelpic.com")
+        || matches_strict_subdomain(&host, "douyinpic.com")
+}
+
+/// Returns `true` when `url` is a valid `https://` URL (port 443 or omitted, no credentials)
 /// pointing to one of the allowed Hongguo VOD CDN host suffixes declared in `plugin.json`
 /// (`*.qznovelvod.com`, `*.fqnovelvod.com`, `*.douyinvod.com`).
 pub fn is_allowed_media_url(url: &str) -> bool {
@@ -343,9 +376,19 @@ mod tests {
             "https://p3-novel.byteimg.com/novel-pic/abc123~tplv-shrink:640:0.image"
         );
 
-        // Non-/novel-pic/ byteimg banner URL is preserved verbatim.
+        // Non-/novel-pic/ byteimg banner URL is preserved verbatim, and HTTP is upgraded to HTTPS.
         let banner = "https://p11-novel-seo.byteimg.com/tos-cn-i-wu9im5hjhw/home/17cb1811364ca40499b124ac8515efdf.png~tplv-wu9im5hjhw-image.image";
         assert_eq!(normalize_cover_url(banner), banner);
+        assert_eq!(
+            normalize_cover_url(
+                "http://p11-novel-seo.byteimg.com/tos-cn-i-wu9im5hjhw/home/banner.png"
+            ),
+            "https://p11-novel-seo.byteimg.com/tos-cn-i-wu9im5hjhw/home/banner.png"
+        );
+        assert_eq!(
+            normalize_cover_url("HTTP://p26-sign.douyinpic.com/tos-cn-v-6fcc8e/thumb.jpeg"),
+            "https://p26-sign.douyinpic.com/tos-cn-v-6fcc8e/thumb.jpeg"
+        );
 
         // Non-ByteDance valid HTTPS URL is preserved.
         let external = "https://cdn.example.com/posters/123.jpg";
@@ -354,6 +397,39 @@ mod tests {
         // Empty or invalid scheme returns empty string.
         assert_eq!(normalize_cover_url(""), "");
         assert_eq!(normalize_cover_url("javascript:alert(1)"), "");
+    }
+
+    #[test]
+    fn is_allowed_cover_url_enforces_https_and_image_cdn_suffixes() {
+        assert!(is_allowed_cover_url(
+            "https://p3-novel.byteimg.com/novel-pic/abc~tplv-shrink:640:0.image"
+        ));
+        assert!(is_allowed_cover_url(
+            "https://p3-reading-sign.fqnovelpic.com:443/novel-pic/abc.jpeg"
+        ));
+        assert!(is_allowed_cover_url(
+            "https://p26-sign.douyinpic.com/tos-cn-v-6fcc8e/thumb.jpeg"
+        ));
+
+        // Reject HTTP, bare apex, credentials, non-443 ports, and unknown hosts.
+        assert!(!is_allowed_cover_url(
+            "http://p3-novel.byteimg.com/novel-pic/abc.jpg"
+        ));
+        assert!(!is_allowed_cover_url(
+            "https://byteimg.com/novel-pic/abc.jpg"
+        ));
+        assert!(!is_allowed_cover_url(
+            "https://user:pass@p3-novel.byteimg.com/novel-pic/abc.jpg"
+        ));
+        assert!(!is_allowed_cover_url(
+            "https://p3-novel.byteimg.com:8443/novel-pic/abc.jpg"
+        ));
+        assert!(!is_allowed_cover_url(
+            "https://evil-byteimg.com/novel-pic/abc.jpg"
+        ));
+        assert!(!is_allowed_cover_url(
+            "https://cdn.example.com/posters/123.jpg"
+        ));
     }
 
     #[test]

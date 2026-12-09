@@ -19,7 +19,10 @@ use iris_plugin_sdk::{
 };
 
 use crate::{
-    api::{normalize_cover_url, parser::SelectedStream, requests::media_download_headers},
+    api::{
+        is_allowed_cover_url, normalize_cover_url, parser::SelectedStream,
+        requests::media_download_headers,
+    },
     mp4::{Mp4StreamingPlan, TopLevelBox},
     presets::SOURCE_ID,
     state::{
@@ -571,7 +574,7 @@ pub fn build_resolved_media<H: Host>(
     };
 
     let resource_id = format!("ep_{}.mp4", sanitize_resource_part(&ep.vid));
-    let mut builder = StreamBuilder::random_access(
+    let builder = StreamBuilder::random_access(
         resource_id,
         Some(plan.virtual_size),
         StreamContext {
@@ -590,7 +593,14 @@ pub fn build_resolved_media<H: Host>(
         Some(active_quality.as_str().to_string()),
     );
 
-    // Populate playlist entries safely within Iris's 64 KiB MESSAGE_LIMIT and 1000-entry host cap.
+    // Populate playlist entries safely within Iris's 64 KiB MESSAGE_LIMIT and 1000-entry host cap
+    // using O(1) incremental byte-budget accounting per entry (avoids O(N^2) JSON re-serialization
+    // under Wasmtime Pulley64) plus a single final exact-size invariant check.
+    let mut media = builder.build();
+    let mut json_bytes = serde_json::to_vec(&media)
+        .map_err(|_| ErrorCode::Internal)?
+        .len();
+
     let current_pos = detail
         .episodes
         .iter()
@@ -628,12 +638,24 @@ pub fn build_resolved_media<H: Host>(
             duration,
             subtitle: Some(if item.vertical { "竖屏" } else { "横屏" }.to_string()),
         };
-        if !builder.try_push_playlist_entry(entry, RESOLVED_MEDIA_JSON_BUDGET)? {
+        let entry_len = serde_json::to_vec(&entry)
+            .map_err(|_| ErrorCode::Internal)?
+            .len();
+        if json_bytes + entry_len + 1 > RESOLVED_MEDIA_JSON_BUDGET {
             break;
         }
+        json_bytes += entry_len + 1;
+        media.playlist.push(entry);
     }
 
-    Ok(builder.build())
+    while serde_json::to_vec(&media)
+        .map_err(|_| ErrorCode::Internal)?
+        .len()
+        > RESOLVED_MEDIA_JSON_BUDGET
+        && media.playlist.pop().is_some()
+    {}
+
+    Ok(media)
 }
 
 /// Returns the standardized quality selector variants exposed on episode entries and streams.
@@ -780,12 +802,7 @@ fn compute_watched_ratio(
 fn cover_remote(raw_url: &str) -> Option<RemoteResource> {
     let normalized = normalize_cover_url(raw_url);
     let trimmed = normalized.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-        || trimmed.len() > 2048
-        || trimmed
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'@')
-    {
+    if !is_allowed_cover_url(trimmed) || trimmed.len() > 2048 {
         return None;
     }
     Some(RemoteResource {
@@ -1095,5 +1112,11 @@ mod tests {
         let blob_bytes = host.blobs.get(&context.blob).expect("blob transferred");
         let decoded = decode_stream_context(blob_bytes).unwrap();
         assert!(matches!(decoded, StreamBlobPayload::Ready { .. }));
+
+        // Cover URL allowlist & HTTP->HTTPS upgrade hygiene check.
+        assert!(cover_remote("https://evil.example.com/a.jpg").is_none());
+        assert!(cover_remote("http://evil.example.com/a.jpg").is_none());
+        let upgraded = cover_remote("http://p3-novel.byteimg.com/novel-pic/abc.heic").unwrap();
+        assert!(upgraded.url.starts_with("https://p3-novel.byteimg.com/"));
     }
 }

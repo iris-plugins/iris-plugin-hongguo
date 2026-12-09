@@ -731,13 +731,18 @@ pub fn build_fallback_play_request(fallback_url: &str) -> HttpRequestSpec {
 }
 
 /// Builds a signed danmaku fetch request (`POST /novel/commentapi/comment/list/{vid}/v1/`).
+///
+/// `series_id` is sent as `business_param.book_id` and `vid` as `group_id` (both are required
+/// by the upstream danmaku endpoint; an empty `book_id` is rejected with `code: 103001`).
 pub fn build_danmaku_request(
     device: &DeviceSession,
+    series_id: &str,
     vid: &str,
     cursor_offset_ms: u64,
     now_ms: u64,
     rng: &mut dyn FnMut(&mut [u8]),
 ) -> HttpRequestSpec {
+    let clean_series_id = series_id.trim();
     let clean_vid = vid.trim();
     let mut nonce = [0u8; 11];
     rng(&mut nonce);
@@ -767,7 +772,7 @@ pub fn build_danmaku_request(
         "aid": 8662,
         "compliance_status": 0,
         "business_param": {
-            "book_id": "",
+            "book_id": clean_series_id,
             "start_offset_time": cursor_offset_ms,
             "playlet_item_duration": 3_600_000,
             "need_danmaku_guide_type": [1, 3, 4, 2]
@@ -1104,6 +1109,7 @@ mod tests {
 
         let danmaku = build_danmaku_request(
             &dev,
+            "7710503618658454553",
             "7710505458045291545",
             15_000,
             now_ms,
@@ -1114,6 +1120,7 @@ mod tests {
         let dm_json: serde_json::Value =
             serde_json::from_slice(danmaku.body.as_ref().unwrap()).unwrap();
         assert_eq!(dm_json["group_id"], "7710505458045291545");
+        assert_eq!(dm_json["business_param"]["book_id"], "7710503618658454553");
         assert_eq!(dm_json["business_param"]["start_offset_time"], 15_000);
         assert_headers_safe(&danmaku);
 

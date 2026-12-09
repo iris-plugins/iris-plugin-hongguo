@@ -285,6 +285,7 @@ enum HttpJobKind {
     ResolveFallbackPlay(Box<ResolvePipeline>),
     ResolveMp4Probe(Box<ResolvePipeline>),
     Danmaku {
+        series_id: String,
         vid: String,
         duration_secs: f64,
         page_idx: u8,
@@ -319,6 +320,7 @@ enum DeviceWork {
     },
     Resolve(Box<ResolvePipeline>),
     Danmaku {
+        series_id: String,
         vid: String,
         duration_secs: f64,
     },
@@ -733,6 +735,7 @@ impl HongguoControlPlugin {
                             self.ensure_device_or_run(
                                 host,
                                 DeviceWork::Danmaku {
+                                    series_id: np.series_id,
                                     vid: np.vid,
                                     duration_secs: np.duration_secs,
                                 },
@@ -1021,9 +1024,6 @@ impl HongguoControlPlugin {
                 if let Some(dp) = values.get("default_portrait") {
                     self.persisted.settings.default_portrait = parse_bool_str(dp);
                 }
-                if let Some(an) = values.get("auto_next") {
-                    self.persisted.settings.auto_next = parse_bool_str(an);
-                }
                 self.save_state(host, true);
 
                 if self.persisted.settings.speed_index != prev_speed {
@@ -1031,15 +1031,32 @@ impl HongguoControlPlugin {
                         self.persisted.settings.playback_speed(),
                     ));
                 }
-                if prev_danmaku
-                    && !self.persisted.settings.danmaku_enabled
-                    && let Some((media, generation)) = win.0
-                {
-                    cmds.push(HostCommand::ClearTimedOverlay {
-                        media,
-                        generation,
-                        track: DANMAKU_TRACK_ID.to_string(),
-                    });
+                if prev_danmaku != self.persisted.settings.danmaku_enabled {
+                    if self.persisted.settings.danmaku_enabled {
+                        if let Some(np) = self.view.now_playing.clone() {
+                            let cached_for_vid =
+                                self.danmaku_cache.as_ref().is_some_and(|c| c.vid == np.vid);
+                            if cached_for_vid {
+                                self.maybe_emit_danmaku_overlay(host, win, cmds);
+                            } else {
+                                self.ensure_device_or_run(
+                                    host,
+                                    DeviceWork::Danmaku {
+                                        series_id: np.series_id,
+                                        vid: np.vid,
+                                        duration_secs: np.duration_secs,
+                                    },
+                                    cmds,
+                                );
+                            }
+                        }
+                    } else if let Some((media, generation)) = win.0 {
+                        cmds.push(HostCommand::ClearTimedOverlay {
+                            media,
+                            generation,
+                            track: DANMAKU_TRACK_ID.to_string(),
+                        });
+                    }
                 }
                 cmds.push(playback::show_osd("红果短剧设置已保存"));
                 self.push_ui_refresh(cmds);
@@ -1649,8 +1666,21 @@ impl HongguoControlPlugin {
             DeviceWork::Resolve(pipeline) => {
                 self.advance_resolve_pipeline(host, device, pipeline, cmds);
             }
-            DeviceWork::Danmaku { vid, duration_secs } => {
-                self.start_danmaku_page(host, device, vid, duration_secs, 0, 0, Vec::new());
+            DeviceWork::Danmaku {
+                series_id,
+                vid,
+                duration_secs,
+            } => {
+                self.start_danmaku_page(
+                    host,
+                    device,
+                    series_id,
+                    vid,
+                    duration_secs,
+                    0,
+                    0,
+                    Vec::new(),
+                );
             }
         }
     }
@@ -2213,6 +2243,7 @@ impl HongguoControlPlugin {
         &mut self,
         host: &mut H,
         device: &DeviceSession,
+        series_id: String,
         vid: String,
         duration_secs: f64,
         cursor_offset_ms: u64,
@@ -2221,12 +2252,13 @@ impl HongguoControlPlugin {
     ) {
         let now = self.now_ms(host);
         let spec = self.with_rng(host, |rng| {
-            build_danmaku_request(device, &vid, cursor_offset_ms, now, rng)
+            build_danmaku_request(device, &series_id, &vid, cursor_offset_ms, now, rng)
         });
         let _ = self.start_http(
             host,
             spec,
             HttpJobKind::Danmaku {
+                series_id,
                 vid,
                 duration_secs,
                 page_idx,
@@ -2882,6 +2914,7 @@ impl HongguoControlPlugin {
                 self.handle_mp4_probe_completion(host, &mut pipeline, outcome, cmds);
             }
             HttpJobKind::Danmaku {
+                series_id,
                 vid,
                 duration_secs,
                 page_idx,
@@ -2896,6 +2929,7 @@ impl HongguoControlPlugin {
                             self.start_danmaku_page(
                                 host,
                                 &dev,
+                                series_id,
                                 vid,
                                 duration_secs,
                                 page.next_offset_ms,
@@ -3122,6 +3156,7 @@ impl HongguoControlPlugin {
                     self.start_danmaku_page(
                         host,
                         &dev,
+                        detail.series_id.clone(),
                         ep.vid.clone(),
                         duration_secs,
                         0,
@@ -3693,6 +3728,7 @@ mod tests {
     #[derive(Default)]
     struct DualTestHost {
         inner: MockHost,
+        recorded_blobs: BTreeMap<Id, Vec<u8>>,
         replied: Vec<(Id, Vec<u8>, bool)>,
         failed: Vec<(Id, ErrorCode)>,
     }
@@ -3702,7 +3738,9 @@ mod tests {
             self.inner.submit(task)
         }
         fn blob(&mut self, bytes: &[u8]) -> Result<Id, ErrorCode> {
-            self.inner.blob(bytes)
+            let id = self.inner.blob(bytes)?;
+            self.recorded_blobs.insert(id, bytes.to_vec());
+            Ok(id)
         }
         fn take_blob(&mut self, id: Id) -> Result<Vec<u8>, ErrorCode> {
             self.inner.take_blob(id)
@@ -4018,6 +4056,67 @@ mod tests {
             c,
             HostCommand::ClearTimedOverlay { track, .. } if track == DANMAKU_TRACK_ID
         )));
+
+        // Re-enabling danmaku via MODAL_SETTINGS_ID while now_playing is active fetches danmaku
+        // with business_param.book_id == series_id!
+        plugin.control.persisted.device = Some(DeviceSession {
+            device_id: "3427596767620026".into(),
+            install_id: "3427596767624122".into(),
+            cdid: "00000000-0000-4000-8000-000000000001".into(),
+            cookie: "store-region=cn-bj".into(),
+            created_at_ms: 1_796_800_000_000,
+            sticky_video_tab_host: None,
+            sticky_host_until_ms: 0,
+        });
+        plugin.control.view.now_playing = Some(NowPlayingState {
+            series_id: "7777".into(),
+            drama_title: "测试热剧".into(),
+            vid: "8888".into(),
+            episode_index: 1,
+            episode_count: 50,
+            vertical: true,
+            width: 1080,
+            height: 1920,
+            definition: "1080p".into(),
+            codec: "hevc".into(),
+            duration_secs: 90.0,
+            paused: false,
+        });
+        let _ = host.inner.take_all_tasks();
+        let mut settings_vals = BTreeMap::new();
+        settings_vals.insert("danmaku_enabled".into(), "true".into());
+        let _ = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen0,
+                    HostEvent::ModalSubmit {
+                        id: MODAL_SETTINGS_ID.into(),
+                        values: settings_vals,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(plugin.control.persisted_state().settings.danmaku_enabled);
+        let dm_body_id = host
+            .inner
+            .tasks
+            .iter()
+            .find_map(|(_, t)| match t {
+                Task::HttpStart {
+                    url,
+                    body_handle: Some(bid),
+                    ..
+                } if url.contains("/comment/list/8888/v1/") => Some(*bid),
+                _ => None,
+            })
+            .expect("MODAL_SETTINGS_ID enabling danmaku must submit danmaku HTTP request");
+        let dm_body = std::str::from_utf8(host.recorded_blobs.get(&dm_body_id).unwrap()).unwrap();
+        assert!(
+            dm_body.contains("\"book_id\":\"7777\""),
+            "danmaku payload must populate business_param.book_id with series_id: {dm_body}"
+        );
 
         // CMD_TOGGLE_FAVORITE on selected drama persists favorite cleanly.
         plugin.control.view.selected_drama = Some(DramaDetail {
