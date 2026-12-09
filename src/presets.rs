@@ -379,14 +379,14 @@ mod tests {
 
         let portrait = &manifest.presets[0];
         let p_layout = portrait.layout.as_ref().unwrap();
-        assert_eq!(p_layout.window_size, Some([480.0, 854.0]));
+        assert_eq!(p_layout.window_size, Some([800.0, 854.0]));
         assert_eq!(p_layout.directory_side, Some(PresetSide::Right));
         assert_eq!(p_layout.directory_width, Some(320.0));
         assert_eq!(p_layout.directory_open, Some(true));
 
         let landscape = &manifest.presets[1];
         let l_layout = landscape.layout.as_ref().unwrap();
-        assert_eq!(l_layout.window_size, Some([960.0, 540.0]));
+        assert_eq!(l_layout.window_size, Some([1280.0, 540.0]));
         assert_eq!(l_layout.directory_side, Some(PresetSide::Right));
         assert_eq!(l_layout.directory_open, Some(true));
 

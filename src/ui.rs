@@ -1265,7 +1265,7 @@ fn build_favorites_section(
             make_prefixed_action(ACT_PREFIX_DRAMA, &fav.series_id).map(|act| ButtonSpec {
                 label: "选集".to_string(),
                 action_id: act,
-                icon: Some("layers".to_string()),
+                icon: None,
                 accent: false,
                 color: None,
                 disabled: false,
@@ -1282,7 +1282,7 @@ fn build_favorites_section(
             .map(|h| format!(" · 看到第{}集", h.last_episode_index))
             .unwrap_or_default();
         let subtitle = Some(format!("{orient}{hist_hint}"));
-        let badge = (fav.episode_count > 0).then(|| format!("全{}集", fav.episode_count));
+        let badge = (fav.episode_count > 0).then(|| format!("{}集", fav.episode_count));
         let active = active_sid == Some(fav.series_id.as_str());
 
         sec = sec.widget(Widget::ListItem {
@@ -1336,7 +1336,7 @@ fn build_history_section(
             make_prefixed_action(ACT_PREFIX_DRAMA, &hist.series_id).map(|act| ButtonSpec {
                 label: "选集".to_string(),
                 action_id: act,
-                icon: Some("layers".to_string()),
+                icon: None,
                 accent: false,
                 color: None,
                 disabled: false,
@@ -1419,7 +1419,7 @@ fn append_drama_list(
             make_prefixed_action(ACT_PREFIX_DRAMA, &drama.series_id).map(|act| ButtonSpec {
                 label: "选集".to_string(),
                 action_id: act,
-                icon: Some("layers".to_string()),
+                icon: None,
                 accent: false,
                 color: None,
                 disabled: false,
@@ -1436,15 +1436,7 @@ fn append_drama_list(
             raw_title
         };
         let subtitle = format_drama_subtitle(drama);
-        let badge = if drama.episode_count > 0 {
-            Some(format!("全{}集", drama.episode_count))
-        } else {
-            drama
-                .score
-                .as_deref()
-                .map(|s| sanitize_single_line(&format!("{s}分"), 24))
-                .filter(|s| !s.is_empty())
-        };
+        let badge = (drama.episode_count > 0).then(|| format!("{}集", drama.episode_count));
         let active = active_sid == Some(drama.series_id.as_str());
 
         sec = sec.widget(Widget::ListItem {
@@ -2108,6 +2100,38 @@ mod tests {
             w,
             Widget::ButtonGroup { buttons } if buttons.iter().any(|b| b.action_id == ACT_SEARCH_SUBMIT)
         )));
+
+        // Verify drama list items keep concise badges and compact secondary buttons so titles
+        // remain readable alongside thumbnails at 280–320px sidebar width.
+        view.active_tab = NavTab::Recommend;
+        let rec_panel = build_sidebar(&persisted, &view);
+        let rec_sec = rec_panel
+            .sections
+            .iter()
+            .find(|s| s.heading == "精选推荐")
+            .expect("recommend section must exist");
+        let list_items: Vec<_> = rec_sec
+            .widgets
+            .iter()
+            .filter_map(|w| match w {
+                Widget::ListItem {
+                    badge,
+                    secondary_action,
+                    ..
+                } => Some((badge, secondary_action)),
+                _ => None,
+            })
+            .collect();
+        assert!(!list_items.is_empty());
+        for (badge, sec) in list_items {
+            assert_eq!(badge.as_deref(), Some("88集"));
+            let sec = sec.as_ref().expect("drama row keeps secondary action");
+            assert_eq!(sec.label, "选集");
+            assert!(
+                sec.icon.is_none(),
+                "compact secondary action omits icon so drama title gets maximum width"
+            );
+        }
 
         // Verify orientation mismatch CTA appears when playing landscape in portrait preset.
         view.active_tab = NavTab::Episodes;

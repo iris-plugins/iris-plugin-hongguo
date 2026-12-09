@@ -167,20 +167,22 @@ iris_plugin_sdk::export_typed_plugin!(HongguoPlugin, |plugin, event| {
 // ControlStore state & async job model
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct WindowCtx {
     current_media: Option<(Id, Generation)>,
+    overlay_generation: Option<Generation>,
     overlay_window: Option<OverlayWindow>,
     sidebar_open: bool,
     sidebar_mode: Option<SidebarTab>,
 }
 
-type WindowStateTuple = (
-    Option<(Id, Generation)>,
-    Option<OverlayWindow>,
-    bool,
-    Option<SidebarTab>,
-);
+impl WindowCtx {
+    fn overlay_target(&self) -> Option<(Id, Generation)> {
+        let (media, _) = self.current_media?;
+        let generation = self.overlay_generation?;
+        Some((media, generation))
+    }
+}
 
 struct EpisodeDanmakuCache {
     vid: String,
@@ -408,19 +410,13 @@ impl HongguoControlPlugin {
                         |state, old, new| {
                             if old.media != new.media {
                                 state.current_media = None;
+                                state.overlay_generation = None;
                                 state.overlay_window = None;
                             }
                         },
-                        |state| {
-                            (
-                                state.current_media,
-                                state.overlay_window.clone(),
-                                state.sidebar_open,
-                                state.sidebar_mode,
-                            )
-                        },
+                        |state| state.clone(),
                     )
-                    .unwrap_or((None, None, false, None));
+                    .unwrap_or_default();
 
                 let mut cmds = Vec::new();
                 self.handle_control_body(host, generation, &mut ctx, *body, &mut cmds);
@@ -431,16 +427,13 @@ impl HongguoControlPlugin {
                     generation,
                     |_, _, _| {},
                     |state| {
-                        state.current_media = ctx.0;
-                        state.overlay_window = ctx.1.clone();
-                        state.sidebar_open = ctx.2;
-                        state.sidebar_mode = ctx.3;
+                        *state = ctx;
                     },
                 );
                 Ok(cmds)
             }
             unwrapped => {
-                let mut ctx = (None, None, false, None);
+                let mut ctx = WindowCtx::default();
                 let mut cmds = Vec::new();
                 self.handle_control_body(
                     host,
@@ -458,14 +451,14 @@ impl HongguoControlPlugin {
         &mut self,
         host: &mut H,
         window_gen: Generation,
-        win: &mut WindowStateTuple,
+        win: &mut WindowCtx,
         event: HostEvent<Value>,
         cmds: &mut Vec<HostCommand>,
     ) {
         match event {
             HostEvent::WindowOpened { snapshot } => {
                 if let Some(media) = snapshot.and_then(|s| s.media) {
-                    win.0 = Some((media, window_gen));
+                    win.current_media = Some((media, window_gen));
                 }
                 self.ensure_state_loaded(host);
                 if self.view.home_sections.is_empty() && !self.has_home_fetch_in_flight() {
@@ -477,8 +470,9 @@ impl HongguoControlPlugin {
                 generation,
                 snapshot,
             } => {
-                win.0 = snapshot.media.map(|m| (m, generation));
-                win.1 = None;
+                win.current_media = snapshot.media.map(|m| (m, generation));
+                win.overlay_generation = snapshot.media.map(|_| generation);
+                win.overlay_window = None;
                 if let Some(np) = self.view.now_playing.as_mut() {
                     np.paused = snapshot.paused;
                 }
@@ -497,7 +491,7 @@ impl HongguoControlPlugin {
                 snapshot,
             } => {
                 if let Some(media) = snapshot.media {
-                    win.0 = Some((media, generation));
+                    win.current_media = Some((media, generation));
                 }
                 if let Some(np) = self.view.now_playing.as_mut()
                     && np.paused != snapshot.paused
@@ -512,8 +506,9 @@ impl HongguoControlPlugin {
             }
             HostEvent::MediaClosed { .. } => {
                 self.record_now_playing_watched(host);
-                win.0 = None;
-                win.1 = None;
+                win.current_media = None;
+                win.overlay_generation = None;
+                win.overlay_window = None;
                 self.view.now_playing = None;
                 self.view.danmaku_count = 0;
                 self.push_ui_refresh(cmds);
@@ -523,8 +518,9 @@ impl HongguoControlPlugin {
                 generation,
                 window,
             } => {
-                win.0 = Some((media, generation));
-                win.1 = Some(window);
+                win.current_media = Some((media, window_gen));
+                win.overlay_generation = Some(generation);
+                win.overlay_window = Some(window);
                 self.ensure_danmaku_for_now_playing(host, win, cmds);
             }
             HostEvent::PresetActivated { preset_id } => {
@@ -543,12 +539,12 @@ impl HongguoControlPlugin {
                 sidebar_mode,
                 ..
             } => {
-                win.2 = sidebar_open;
-                win.3 = Some(sidebar_mode);
+                win.sidebar_open = sidebar_open;
+                win.sidebar_mode = Some(sidebar_mode);
             }
             HostEvent::Command { id, snapshot } => {
                 if let Some(media) = snapshot.and_then(|s| s.media) {
-                    win.0 = Some((media, window_gen));
+                    win.current_media = Some((media, window_gen));
                 }
                 self.handle_user_command(host, win, &id, None, cmds);
             }
@@ -558,7 +554,7 @@ impl HongguoControlPlugin {
                 snapshot,
             } => {
                 if let Some(media) = snapshot.and_then(|s| s.media) {
-                    win.0 = Some((media, window_gen));
+                    win.current_media = Some((media, window_gen));
                 }
                 self.handle_user_command(host, win, &id, value.as_deref(), cmds);
             }
@@ -629,7 +625,7 @@ impl HongguoControlPlugin {
     fn handle_user_command<H: Host>(
         &mut self,
         host: &mut H,
-        win: &mut WindowStateTuple,
+        win: &mut WindowCtx,
         id: &str,
         value: Option<&str>,
         cmds: &mut Vec<HostCommand>,
@@ -673,9 +669,9 @@ impl HongguoControlPlugin {
                 self.activate_preset_cmd(target, cmds);
             }
             CMD_TOGGLE_DRAWER => {
-                let next_open = !win.2;
-                win.2 = next_open;
-                win.3 = Some(SidebarTab::Plugins);
+                let next_open = !win.sidebar_open;
+                win.sidebar_open = next_open;
+                win.sidebar_mode = Some(SidebarTab::Plugins);
                 cmds.push(playback::focus_sidebar(
                     Some(next_open),
                     Some(SidebarTab::Plugins),
@@ -683,8 +679,8 @@ impl HongguoControlPlugin {
             }
             ACT_OPEN_EPISODES => {
                 self.view.active_tab = NavTab::Episodes;
-                win.2 = true;
-                win.3 = Some(SidebarTab::Plugins);
+                win.sidebar_open = true;
+                win.sidebar_mode = Some(SidebarTab::Plugins);
                 cmds.push(playback::focus_sidebar(
                     Some(true),
                     Some(SidebarTab::Plugins),
@@ -733,7 +729,7 @@ impl HongguoControlPlugin {
                     self.ensure_danmaku_for_now_playing(host, win, cmds);
                 } else {
                     cmds.push(playback::show_osd("短剧弹幕已关闭"));
-                    if let Some((media, generation)) = win.0 {
+                    if let Some((media, generation)) = win.overlay_target() {
                         cmds.push(HostCommand::ClearTimedOverlay {
                             media,
                             generation,
@@ -965,7 +961,7 @@ impl HongguoControlPlugin {
     fn handle_modal_submit<H: Host>(
         &mut self,
         host: &mut H,
-        win: &mut WindowStateTuple,
+        win: &mut WindowCtx,
         modal_id: &str,
         values: &BTreeMap<String, String>,
         cmds: &mut Vec<HostCommand>,
@@ -984,8 +980,8 @@ impl HongguoControlPlugin {
                 self.view.active_tab = NavTab::Search;
                 self.view.search_items.clear();
                 self.view.search_cursor = FeedCursor::default();
-                win.2 = true;
-                win.3 = Some(SidebarTab::Plugins);
+                win.sidebar_open = true;
+                win.sidebar_mode = Some(SidebarTab::Plugins);
                 cmds.push(playback::focus_sidebar(
                     Some(true),
                     Some(SidebarTab::Plugins),
@@ -1022,7 +1018,7 @@ impl HongguoControlPlugin {
                 if prev_danmaku != self.persisted.settings.danmaku_enabled {
                     if self.persisted.settings.danmaku_enabled {
                         self.ensure_danmaku_for_now_playing(host, win, cmds);
-                    } else if let Some((media, generation)) = win.0 {
+                    } else if let Some((media, generation)) = win.overlay_target() {
                         cmds.push(HostCommand::ClearTimedOverlay {
                             media,
                             generation,
@@ -2346,7 +2342,7 @@ impl HongguoControlPlugin {
     fn handle_completed<H: Host>(
         &mut self,
         host: &mut H,
-        win: &mut WindowStateTuple,
+        win: &mut WindowCtx,
         operation_id: Id,
         result: Value,
         cmds: &mut Vec<HostCommand>,
@@ -2543,7 +2539,7 @@ impl HongguoControlPlugin {
     fn on_http_finished<H: Host>(
         &mut self,
         host: &mut H,
-        win: &mut WindowStateTuple,
+        win: &mut WindowCtx,
         kind: HttpJobKind,
         outcome: Result<HttpDone, String>,
         cmds: &mut Vec<HostCommand>,
@@ -3385,7 +3381,7 @@ impl HongguoControlPlugin {
     fn ensure_danmaku_for_now_playing<H: Host>(
         &mut self,
         host: &mut H,
-        win: &WindowStateTuple,
+        win: &WindowCtx,
         cmds: &mut Vec<HostCommand>,
     ) {
         if !self.persisted.settings.danmaku_enabled {
@@ -3415,13 +3411,15 @@ impl HongguoControlPlugin {
     fn maybe_emit_danmaku_overlay<H: Host>(
         &self,
         host: &mut H,
-        win: &WindowStateTuple,
+        win: &WindowCtx,
         cmds: &mut Vec<HostCommand>,
     ) {
         if !self.persisted.settings.danmaku_enabled {
             return;
         }
-        let (Some((media, generation)), Some(window)) = (win.0, win.1.as_ref()) else {
+        let (Some((media, generation)), Some(window)) =
+            (win.overlay_target(), win.overlay_window.as_ref())
+        else {
             return;
         };
         let Some(np) = self.view.now_playing.as_ref() else {
@@ -4817,6 +4815,244 @@ mod tests {
         let cues_json: Value =
             serde_json::from_slice(host.inner.blobs.get(&cues_blob_id).unwrap()).unwrap();
         assert_eq!(cues_json.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn toggle_danmaku_preserves_post_seek_overlay_generation_across_stale_events() {
+        let (mut plugin, mut host, gen0) = boot_control_plugin();
+        let media_id = Id(42);
+        let gen_seek0 = Generation {
+            media: media_id,
+            seek: Id(0),
+            ..gen0
+        };
+        let gen_seek1 = Generation {
+            seek: Id(1),
+            ..gen_seek0
+        };
+
+        plugin.control.view.now_playing = Some(NowPlayingState {
+            series_id: "7777".into(),
+            drama_title: "测试弹幕剧".into(),
+            vid: "8888".into(),
+            episode_index: 1,
+            episode_count: 10,
+            vertical: true,
+            width: 1080,
+            height: 1920,
+            definition: "1080p".into(),
+            codec: "hevc".into(),
+            duration_secs: 90.0,
+            paused: false,
+        });
+        plugin.control.danmaku_cache = Some(EpisodeDanmakuCache {
+            vid: "8888".into(),
+            cues: build_danmaku_cues(
+                &[crate::state::DanmakuItem {
+                    text: "seek 后弹幕仍然可控".into(),
+                    offset_ms: 12_000,
+                    likes: 10,
+                }],
+                90.0,
+            ),
+        });
+
+        let snap = iris_plugin_sdk::api::v2::source::PlaybackSnapshot {
+            media: Some(media_id),
+            ..Default::default()
+        };
+
+        // 1. MediaOpened at seek=0.
+        let _ = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen_seek0,
+                    HostEvent::MediaOpened {
+                        generation: gen_seek0,
+                        snapshot: snap.clone(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+
+        // 2. Host advances overlay_generation.seek to 1 on seek and sends OverlayWindowChanged.
+        let cmds = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen_seek0,
+                    HostEvent::OverlayWindowChanged {
+                        media: media_id,
+                        generation: gen_seek1,
+                        window: OverlayWindow {
+                            revision: Id(3),
+                            start_ms: WireU64(10_000),
+                            end_ms: WireU64(40_000),
+                        },
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                HostCommand::SetTimedOverlay {
+                    media,
+                    generation,
+                    track,
+                    window_revision: Id(3),
+                    ..
+                } if *media == media_id && *generation == gen_seek1 && track == DANMAKU_TRACK_ID
+            )),
+            "OverlayWindowChanged must emit SetTimedOverlay with seek=1"
+        );
+
+        // 3. Stale StateChanged arrives with window generation (seek=0).
+        let _ = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen_seek0,
+                    HostEvent::StateChanged {
+                        generation: gen_seek0,
+                        snapshot: snap.clone(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+
+        // 4. Command(CMD_TOGGLE_DANMAKU) OFF arrives with window generation (seek=0) + snapshot.
+        //    ClearTimedOverlay MUST still carry seek=1, NOT stale seek=0!
+        let cmds = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen_seek0,
+                    HostEvent::Command {
+                        id: CMD_TOGGLE_DANMAKU.into(),
+                        snapshot: Some(snap.clone()),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(!plugin.control.persisted_state().settings.danmaku_enabled);
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                HostCommand::ClearTimedOverlay {
+                    media,
+                    generation,
+                    track,
+                } if *media == media_id
+                    && *generation == gen_seek1
+                    && generation.seek == Id(1)
+                    && track == DANMAKU_TRACK_ID
+            )),
+            "ClearTimedOverlay after seek must carry seek=1, got {cmds:?}"
+        );
+
+        // 5. Action(CMD_TOGGLE_DANMAKU) ON arrives with window generation (seek=0) + snapshot.
+        //    SetTimedOverlay MUST restore cues with seek=1!
+        let cmds = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen_seek0,
+                    HostEvent::Action {
+                        id: CMD_TOGGLE_DANMAKU.into(),
+                        value: None,
+                        snapshot: Some(snap.clone()),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(plugin.control.persisted_state().settings.danmaku_enabled);
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                HostCommand::SetTimedOverlay {
+                    media,
+                    generation,
+                    track,
+                    window_revision: Id(3),
+                    ..
+                } if *media == media_id
+                    && *generation == gen_seek1
+                    && generation.seek == Id(1)
+                    && track == DANMAKU_TRACK_ID
+            )),
+            "SetTimedOverlay when re-enabling danmaku after seek must carry seek=1, got {cmds:?}"
+        );
+
+        // 6. Disabling via MODAL_SETTINGS_ID after seek also clears with seek=1.
+        let mut settings_vals = BTreeMap::new();
+        settings_vals.insert("danmaku_enabled".into(), "false".into());
+        let cmds = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen_seek0,
+                    HostEvent::ModalSubmit {
+                        id: MODAL_SETTINGS_ID.into(),
+                        values: settings_vals,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                HostCommand::ClearTimedOverlay {
+                    media,
+                    generation,
+                    track,
+                } if *media == media_id
+                    && *generation == gen_seek1
+                    && track == DANMAKU_TRACK_ID
+            )),
+            "MODAL_SETTINGS_ID disabling danmaku after seek must clear with seek=1, got {cmds:?}"
+        );
+
+        // 7. MediaClosed clears overlay_generation so subsequent toggle emits no ClearTimedOverlay.
+        plugin.control.persisted.settings.danmaku_enabled = true;
+        let _ = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen_seek0,
+                    HostEvent::MediaClosed {
+                        generation: gen_seek0,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        let cmds = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen_seek0,
+                    HostEvent::Command {
+                        id: CMD_TOGGLE_DANMAKU.into(),
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, HostCommand::ClearTimedOverlay { .. })),
+            "MediaClosed must clear overlay_generation"
+        );
     }
 
     /// Encodes a 32-char hex key into a valid Hongguo `spade_a` Base64 string whose
