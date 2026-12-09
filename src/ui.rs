@@ -362,12 +362,6 @@ pub fn build_settings_modal(persisted: &PluginPersistedState) -> PluginModal {
             persisted.settings.default_portrait,
             None,
         )
-        .toggle(
-            "auto_next",
-            "本集结束后自动连播下一集",
-            persisted.settings.auto_next,
-            None,
-        )
         .divider()
         .stat("匿名设备会话", device_status, false)
         .button(
@@ -983,29 +977,18 @@ fn build_search_section(view: &UiViewState, used_ids: &mut BTreeSet<String>) -> 
             input_id,
             None,
             sanitize_single_line(&view.search_query, 128),
-            "输入剧名 / 题材，按 Enter 搜索…",
+            "输入剧名 / 题材，按 Enter 或点「提交」搜索…",
             Some(ACT_SEARCH_SUBMIT.to_string()),
         )
-        .button_group(vec![
-            ButtonSpec {
-                label: "搜索".to_string(),
-                action_id: ACT_SEARCH_SUBMIT.to_string(),
-                icon: Some("search".to_string()),
-                accent: true,
-                color: None,
-                disabled: false,
-                tooltip: Some("使用当前关键词检索红果短剧".to_string()),
-            },
-            ButtonSpec {
-                label: "弹窗搜索".to_string(),
-                action_id: ACT_SEARCH.to_string(),
-                icon: Some("command".to_string()),
-                accent: false,
-                color: None,
-                disabled: false,
-                tooltip: Some("打开快捷键搜索窗口 (/)".to_string()),
-            },
-        ]);
+        .widget(Widget::Button {
+            label: "弹窗搜索".to_string(),
+            action_id: ACT_SEARCH.to_string(),
+            icon: Some("command".to_string()),
+            accent: false,
+            color: None,
+            disabled: false,
+            tooltip: Some("打开快捷键搜索窗口 (/)".to_string()),
+        });
 
     if view.search_items.is_empty() {
         let msg = if view.search_query.trim().is_empty() {
@@ -1577,17 +1560,15 @@ fn fallback_title(raw: &str, series_id: &str) -> String {
 }
 
 fn cover_thumbnail(url: &str) -> Option<RemoteResource> {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-        || trimmed.len() > 2048
-        || trimmed
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'@')
+    let normalized = crate::api::normalize_cover_url(url);
+    if normalized.is_empty()
+        || normalized.len() > 2048
+        || !crate::api::is_allowed_cover_url(&normalized)
     {
         return None;
     }
     Some(RemoteResource {
-        url: trimmed.to_string(),
+        url: normalized,
         headers: Vec::new(),
         origin_grant: None,
     })
@@ -2100,12 +2081,62 @@ mod tests {
             assert!(depth <= 2, "tab {tab:?}: expected depth <= 2, got {depth}");
         }
 
+        // Verify search tab uses Input submit + modal search without duplicate dead Search button.
+        view.active_tab = NavTab::Search;
+        let search_panel = build_sidebar(&persisted, &view);
+        let search_sec = search_panel
+            .sections
+            .iter()
+            .find(|s| s.heading == "搜索短剧")
+            .expect("search section must exist");
+        assert!(search_sec.widgets.iter().any(|w| matches!(
+            w,
+            Widget::Input {
+                action_id: Some(act),
+                ..
+            } if act == ACT_SEARCH_SUBMIT
+        )));
+        assert!(search_sec.widgets.iter().any(|w| matches!(
+            w,
+            Widget::Button { action_id, .. } if action_id == ACT_SEARCH
+        )));
+        assert!(!search_sec.widgets.iter().any(|w| matches!(
+            w,
+            Widget::Button { action_id, .. } if action_id == ACT_SEARCH_SUBMIT
+        )));
+        assert!(!search_sec.widgets.iter().any(|w| matches!(
+            w,
+            Widget::ButtonGroup { buttons } if buttons.iter().any(|b| b.action_id == ACT_SEARCH_SUBMIT)
+        )));
+
         // Verify orientation mismatch CTA appears when playing landscape in portrait preset.
         view.active_tab = NavTab::Episodes;
         let panel = build_sidebar(&persisted, &view);
         let serialized = serde_json::to_string(&panel).unwrap();
         assert!(serialized.contains("一键切横屏 16:9"));
         assert!(serialized.contains("退回默认"));
+    }
+
+    #[test]
+    fn cover_thumbnail_normalizes_and_enforces_allowed_https_hosts() {
+        let normalized = cover_thumbnail(
+            "http://p3-reading-sign.fqnovelpic.com/novel-pic/abc123~tplv-noop.heic?x-expires=1",
+        )
+        .expect("trusted novel-pic cover should normalize");
+        assert_eq!(
+            normalized.url,
+            "https://p3-novel.byteimg.com/novel-pic/abc123~tplv-shrink:640:0.image"
+        );
+        assert!(normalized.headers.is_empty());
+
+        let upgraded = cover_thumbnail("http://p26-sign.douyinpic.com/img/cover.jpg")
+            .expect("trusted douyinpic cover should upgrade to https");
+        assert_eq!(upgraded.url, "https://p26-sign.douyinpic.com/img/cover.jpg");
+
+        assert!(cover_thumbnail("https://evil.example/cover.jpg").is_none());
+        assert!(cover_thumbnail("http://evil.example/cover.jpg").is_none());
+        assert!(cover_thumbnail("https://byteimg.com/bare-apex.jpg").is_none());
+        assert!(cover_thumbnail("").is_none());
     }
 
     #[test]
@@ -2174,6 +2205,13 @@ mod tests {
 
         let settings_modal = build_settings_modal(&persisted);
         assert!(is_valid_id(&settings_modal.id));
+        assert!(
+            !settings_modal
+                .widgets
+                .iter()
+                .any(|w| matches!(w, Widget::Toggle { id, .. } if id == "auto_next")),
+            "unwired auto_next toggle must not be rendered in settings modal"
+        );
         let mut ids2 = BTreeSet::new();
         let mut count2 = 0;
         let mut max_depth2 = 0;
