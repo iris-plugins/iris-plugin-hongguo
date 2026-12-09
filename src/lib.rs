@@ -486,6 +486,10 @@ impl HongguoControlPlugin {
                 if (speed - 1.0).abs() > 0.01 {
                     cmds.push(playback::set_speed(speed));
                 }
+                // Persist watch history & sticky host outside SourceResolve's request_cancel scope.
+                self.save_state(host, false);
+                // Launch auto-danmaku outside SourceResolve's request_cancel scope (deduplicated).
+                self.ensure_danmaku_for_now_playing(host, win, cmds);
                 self.push_ui_refresh(cmds);
             }
             HostEvent::StateChanged {
@@ -521,7 +525,7 @@ impl HongguoControlPlugin {
             } => {
                 win.0 = Some((media, generation));
                 win.1 = Some(window);
-                self.maybe_emit_danmaku_overlay(host, win, cmds);
+                self.ensure_danmaku_for_now_playing(host, win, cmds);
             }
             HostEvent::PresetActivated { preset_id } => {
                 self.view.active_preset = normalize_preset_id(&preset_id).map(str::to_string);
@@ -726,23 +730,7 @@ impl HongguoControlPlugin {
                 self.save_state(host, true);
                 if self.persisted.settings.danmaku_enabled {
                     cmds.push(playback::show_osd("短剧弹幕已开启"));
-                    if let Some(np) = self.view.now_playing.clone() {
-                        let cached_for_vid =
-                            self.danmaku_cache.as_ref().is_some_and(|c| c.vid == np.vid);
-                        if cached_for_vid {
-                            self.maybe_emit_danmaku_overlay(host, win, cmds);
-                        } else {
-                            self.ensure_device_or_run(
-                                host,
-                                DeviceWork::Danmaku {
-                                    series_id: np.series_id,
-                                    vid: np.vid,
-                                    duration_secs: np.duration_secs,
-                                },
-                                cmds,
-                            );
-                        }
-                    }
+                    self.ensure_danmaku_for_now_playing(host, win, cmds);
                 } else {
                     cmds.push(playback::show_osd("短剧弹幕已关闭"));
                     if let Some((media, generation)) = win.0 {
@@ -1033,23 +1021,7 @@ impl HongguoControlPlugin {
                 }
                 if prev_danmaku != self.persisted.settings.danmaku_enabled {
                     if self.persisted.settings.danmaku_enabled {
-                        if let Some(np) = self.view.now_playing.clone() {
-                            let cached_for_vid =
-                                self.danmaku_cache.as_ref().is_some_and(|c| c.vid == np.vid);
-                            if cached_for_vid {
-                                self.maybe_emit_danmaku_overlay(host, win, cmds);
-                            } else {
-                                self.ensure_device_or_run(
-                                    host,
-                                    DeviceWork::Danmaku {
-                                        series_id: np.series_id,
-                                        vid: np.vid,
-                                        duration_secs: np.duration_secs,
-                                    },
-                                    cmds,
-                                );
-                            }
-                        }
+                        self.ensure_danmaku_for_now_playing(host, win, cmds);
                     } else if let Some((media, generation)) = win.0 {
                         cmds.push(HostCommand::ClearTimedOverlay {
                             media,
@@ -2920,25 +2892,35 @@ impl HongguoControlPlugin {
                 page_idx,
                 mut accumulated,
             } => {
+                let mut should_commit = false;
                 if let Ok(done) = outcome
                     && let Ok(page) = parse_danmaku_response(&done.body)
                 {
                     accumulated.extend(page.items);
-                    if page.has_more && page_idx < 1 && accumulated.len() < 160 {
-                        if let Some(dev) = self.persisted.device.clone() {
-                            self.start_danmaku_page(
-                                host,
-                                &dev,
-                                series_id,
-                                vid,
-                                duration_secs,
-                                page.next_offset_ms,
-                                page_idx + 1,
-                                accumulated,
-                            );
-                        }
+                    if page.has_more
+                        && page_idx < 1
+                        && accumulated.len() < 160
+                        && let Some(dev) = self.persisted.device.clone()
+                    {
+                        self.start_danmaku_page(
+                            host,
+                            &dev,
+                            series_id,
+                            vid,
+                            duration_secs,
+                            page.next_offset_ms,
+                            page_idx + 1,
+                            accumulated,
+                        );
                         return;
                     }
+                    should_commit = true;
+                } else if !accumulated.is_empty() {
+                    // Preserve cues collected on earlier page(s) when a follow-up page fails.
+                    should_commit = true;
+                }
+
+                if should_commit {
                     let cues = build_danmaku_cues(&accumulated, duration_secs);
                     let count = cues.len();
                     self.danmaku_cache = Some(EpisodeDanmakuCache {
@@ -3121,7 +3103,6 @@ impl HongguoControlPlugin {
                     watched_indices: vec![ep_num],
                     updated_at_ms: now,
                 });
-                self.save_state(host, false);
 
                 cmds.push(HostCommand::ResolveStream {
                     request_id: pipeline.request_id,
@@ -3150,20 +3131,11 @@ impl HongguoControlPlugin {
                     }
                 }
 
-                if self.persisted.settings.danmaku_enabled
-                    && let Some(dev) = self.persisted.device.clone()
-                {
-                    self.start_danmaku_page(
-                        host,
-                        &dev,
-                        detail.series_id.clone(),
-                        ep.vid.clone(),
-                        duration_secs,
-                        0,
-                        0,
-                        Vec::new(),
-                    );
-                }
+                // Do NOT submit background HTTP (danmaku) or StateWrite tasks here:
+                // handle_mp4_probe_completion runs inside SourceResolve's request_cancel scope,
+                // which drops immediately once ResolveStream hands off to playback. Both watch
+                // history persistence and deduplicated auto-danmaku run in window-scoped
+                // MediaOpened / OverlayWindowChanged instead.
 
                 self.push_ui_refresh(cmds);
             }
@@ -3398,6 +3370,46 @@ impl HongguoControlPlugin {
             }),
             Err(_) => cmds.push(source_error(request_id, "构建首页页面失败")),
         }
+    }
+
+    fn has_danmaku_fetch_in_flight(&self, vid: &str) -> bool {
+        self.in_flight_http
+            .values()
+            .any(|j| matches!(&j.kind, HttpJobKind::Danmaku { vid: job_vid, .. } if job_vid == vid))
+            || self
+                .pending_after_device
+                .iter()
+                .any(|w| matches!(w, DeviceWork::Danmaku { vid: w_vid, .. } if w_vid == vid))
+    }
+
+    fn ensure_danmaku_for_now_playing<H: Host>(
+        &mut self,
+        host: &mut H,
+        win: &WindowStateTuple,
+        cmds: &mut Vec<HostCommand>,
+    ) {
+        if !self.persisted.settings.danmaku_enabled {
+            return;
+        }
+        let Some(np) = self.view.now_playing.clone() else {
+            return;
+        };
+        if self.danmaku_cache.as_ref().is_some_and(|c| c.vid == np.vid) {
+            self.maybe_emit_danmaku_overlay(host, win, cmds);
+            return;
+        }
+        if self.has_danmaku_fetch_in_flight(&np.vid) {
+            return;
+        }
+        self.ensure_device_or_run(
+            host,
+            DeviceWork::Danmaku {
+                series_id: np.series_id,
+                vid: np.vid,
+                duration_secs: np.duration_secs,
+            },
+            cmds,
+        );
     }
 
     fn maybe_emit_danmaku_overlay<H: Host>(
@@ -4502,6 +4514,81 @@ mod tests {
         assert_eq!(media.playlist[0].entry_id, "ep/7598772971283008537/7600001");
         assert_eq!(media.playlist[1].entry_id, "ep/7598772971283008537/7600002");
 
+        // ResolveStream must NOT spawn danmaku inside SourceResolve's request_cancel scope.
+        assert!(
+            !host.inner.tasks.iter().any(
+                |(_, t)| matches!(t, Task::HttpStart { url, .. } if url.contains("/comment/list/"))
+            ),
+            "danmaku must not be spawned inside handle_mp4_probe_completion (request_cancel scope)"
+        );
+
+        // Window-scoped MediaOpened + OverlayWindowChanged must trigger StateWrite and exactly one
+        // deduplicated danmaku HTTP request with business_param.book_id == series_id.
+        let _ = host.inner.take_all_tasks();
+        let _ = control_plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen0,
+                    HostEvent::MediaOpened {
+                        generation: gen0,
+                        snapshot: iris_plugin_sdk::api::v2::source::PlaybackSnapshot {
+                            media: Some(Id(700)),
+                            ..Default::default()
+                        },
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(
+            host.inner.tasks.iter().any(
+                |(_, t)| matches!(t, Task::StateWrite { key, .. } if key == STATE_STORAGE_KEY)
+            ),
+            "MediaOpened must persist watch history outside SourceResolve's request_cancel scope"
+        );
+        let _ = control_plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen0,
+                    HostEvent::OverlayWindowChanged {
+                        media: Id(700),
+                        generation: gen0,
+                        window: OverlayWindow {
+                            revision: Id(1),
+                            start_ms: WireU64(0),
+                            end_ms: WireU64(30_000),
+                        },
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        let dm_tasks: Vec<_> = host
+            .inner
+            .tasks
+            .iter()
+            .filter_map(|(_, t)| match t {
+                Task::HttpStart {
+                    url,
+                    body_handle: Some(bid),
+                    ..
+                } if url.contains("/comment/list/7600001/v1/") => Some(*bid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dm_tasks.len(),
+            1,
+            "MediaOpened + OverlayWindowChanged must deduplicate auto-danmaku to exactly 1 request"
+        );
+        let dm_body = std::str::from_utf8(host.recorded_blobs.get(&dm_tasks[0]).unwrap()).unwrap();
+        assert!(
+            dm_body.contains("\"book_id\":\"7598772971283008537\""),
+            "auto-danmaku body must set book_id to series_id: {dm_body}"
+        );
+
         let StreamSource::RandomAccess {
             size,
             context,
@@ -4604,6 +4691,132 @@ mod tests {
             decrypted_full, expected_plain_mp4,
             "end-to-end ControlStore -> StreamStore decrypted MP4 must match golden fixture byte-for-byte"
         );
+    }
+
+    #[test]
+    fn danmaku_page_two_failure_preserves_page_one_cues_and_emits_overlay() {
+        let (mut plugin, mut host, gen0) = boot_control_plugin();
+        plugin.control.persisted.device = Some(DeviceSession {
+            device_id: "3427596767620026".into(),
+            install_id: "3427596767624122".into(),
+            cdid: "00000000-0000-4000-8000-000000000002".into(),
+            cookie: "store-region=cn-bj".into(),
+            created_at_ms: 1_796_800_000_000,
+            sticky_video_tab_host: None,
+            sticky_host_until_ms: 0,
+        });
+        plugin.control.view.now_playing = Some(NowPlayingState {
+            series_id: "7777".into(),
+            drama_title: "测试弹幕剧".into(),
+            vid: "8888".into(),
+            episode_index: 1,
+            episode_count: 10,
+            vertical: true,
+            width: 1080,
+            height: 1920,
+            definition: "1080p".into(),
+            codec: "hevc".into(),
+            duration_secs: 90.0,
+            paused: false,
+        });
+
+        // OverlayWindowChanged without prior MediaOpened still launches auto-danmaku once.
+        let _ = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen0,
+                    HostEvent::OverlayWindowChanged {
+                        media: Id(701),
+                        generation: gen0,
+                        window: OverlayWindow {
+                            revision: Id(2),
+                            start_ms: WireU64(0),
+                            end_ms: WireU64(30_000),
+                        },
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        let dm1_idx = host
+            .inner
+            .tasks
+            .iter()
+            .position(|(_, t)| {
+                matches!(t, Task::HttpStart { url, .. } if url.contains("/comment/list/8888/v1/"))
+            })
+            .expect("expected page-1 danmaku request");
+        let (dm1_op, _) = host.inner.tasks.remove(dm1_idx).unwrap();
+
+        // Page 1 returns 2 items + has_more = true -> spawns page 2.
+        let page1_body = json!({
+            "code": 0,
+            "data": {
+                "common_list_info": {
+                    "has_more": true,
+                    "cursor": "{\"end_offset_time\": 30000}"
+                },
+                "data_list": [
+                    {
+                        "comment": {
+                            "common": { "status": 1, "content": { "text": "第一页弹幕A" } },
+                            "expand": { "offset_time": 2000 },
+                            "stat": { "digg_count": 12 }
+                        }
+                    },
+                    {
+                        "comment": {
+                            "common": { "status": 1, "content": { "text": "第一页弹幕B" } },
+                            "expand": { "offset_time": 5000 },
+                            "stat": { "digg_count": 7 }
+                        }
+                    }
+                ]
+            }
+        });
+        let cmds = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            dm1_op,
+            200,
+            vec![],
+            page1_body.to_string().as_bytes(),
+            true,
+        );
+        assert!(cmds.is_empty());
+
+        let dm2_idx = host
+            .inner
+            .tasks
+            .iter()
+            .position(|(_, t)| {
+                matches!(t, Task::HttpStart { url, .. } if url.contains("/comment/list/8888/v1/"))
+            })
+            .expect("expected page-2 danmaku request");
+        let (dm2_op, _) = host.inner.tasks.remove(dm2_idx).unwrap();
+
+        // Page 2 fails with HTTP 500 -> page 1 cues must still be preserved and emitted!
+        let cmds =
+            deliver_http_response(&mut plugin, &mut host, gen0, dm2_op, 500, vec![], b"", true);
+        assert_eq!(plugin.control.view_state().danmaku_count, 2);
+        let cues_blob_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                HostCommand::SetTimedOverlay {
+                    media: Id(701),
+                    track,
+                    window_revision: Id(2),
+                    cues,
+                    ..
+                } if track == DANMAKU_TRACK_ID => Some(*cues),
+                _ => None,
+            })
+            .expect("page-2 failure must still emit SetTimedOverlay with page-1 cues");
+        let cues_json: Value =
+            serde_json::from_slice(host.inner.blobs.get(&cues_blob_id).unwrap()).unwrap();
+        assert_eq!(cues_json.as_array().unwrap().len(), 2);
     }
 
     /// Encodes a 32-char hex key into a valid Hongguo `spade_a` Base64 string whose
