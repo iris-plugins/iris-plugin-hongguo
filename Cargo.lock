@@ -147,15 +147,15 @@ dependencies = [
 
 [[package]]
 name = "iris-api"
-version = "0.0.24"
-source = "git+https://github.com/Alpenl/iris?tag=v0.0.24#db92f7da82a648eedf589c31ad4cbcea146db469"
+version = "0.0.1"
+source = "git+https://github.com/Alpenl/iris?tag=v0.0.27#6cb9f635a5396487f7a22f8811d988b2d478ce47"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "iris-plugin-hongguo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "base64",
@@ -171,8 +171,8 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-sdk"
-version = "0.0.24"
-source = "git+https://github.com/Alpenl/iris?tag=v0.0.24#db92f7da82a648eedf589c31ad4cbcea146db469"
+version = "0.0.1"
+source = "git+https://github.com/Alpenl/iris?tag=v0.0.27#6cb9f635a5396487f7a22f8811d988b2d478ce47"
 dependencies = [
  "iris-api",
  "serde",

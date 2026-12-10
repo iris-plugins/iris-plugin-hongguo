@@ -691,14 +691,16 @@ impl HongguoControlPlugin {
                 win.overlay_window = Some(window);
                 self.ensure_danmaku_for_now_playing(host, win, cmds);
             }
-            HostEvent::PresetActivated { preset_id } => {
-                self.view.active_preset = normalize_preset_id(&preset_id).map(str::to_string);
+            HostEvent::PresetActivated => {
+                if self.view.active_preset.is_none() {
+                    self.view.active_preset = Some(PRESET_PORTRAIT.to_string());
+                }
                 if self.view.home_sections.is_empty() && !self.has_home_fetch_in_flight() {
                     self.start_web_home(host, None);
                 }
                 self.push_ui_refresh(cmds);
             }
-            HostEvent::PresetDeactivated { .. } => {
+            HostEvent::PresetDeactivated => {
                 self.view.active_preset = None;
                 self.push_ui_refresh(cmds);
             }
@@ -1362,7 +1364,10 @@ impl HongguoControlPlugin {
 
     fn activate_preset_cmd(&mut self, preset_id: &'static str, cmds: &mut Vec<HostCommand>) {
         self.view.active_preset = Some(preset_id.to_string());
-        cmds.push(preset::activate_preset(preset_id));
+        cmds.push(preset::set_preset(Some(presets::build_preset_spec(
+            preset_id,
+        ))));
+        cmds.push(preset::activate_preset());
         if let Some(label) = preset_short_label(preset_id) {
             cmds.push(playback::show_osd(format!("已切换至红果 · {label}")));
         }
@@ -4331,16 +4336,7 @@ mod tests {
 
         // PresetActivated updates active_preset cleanly.
         let cmds = plugin
-            .on_event(
-                scoped_event(
-                    1,
-                    gen0,
-                    HostEvent::PresetActivated {
-                        preset_id: format!("plugin:hongguo.drama:{PRESET_PORTRAIT}"),
-                    },
-                ),
-                &mut host,
-            )
+            .on_event(scoped_event(1, gen0, HostEvent::PresetActivated), &mut host)
             .unwrap();
         assert!(
             cmds.iter()
@@ -4367,8 +4363,12 @@ mod tests {
             .unwrap();
         assert!(cmds.iter().any(|c| matches!(
             c,
-            HostCommand::ActivatePreset { preset_id: Some(id) } if id == PRESET_LANDSCAPE
+            HostCommand::SetPreset { preset: Some(spec) } if spec.name == "红果横屏看剧 16:9"
         )));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, HostCommand::ActivatePreset { active: true }))
+        );
 
         // CMD_TOGGLE_IMMERSE activates binge-immerse.
         let cmds = plugin
@@ -4386,8 +4386,12 @@ mod tests {
             .unwrap();
         assert!(cmds.iter().any(|c| matches!(
             c,
-            HostCommand::ActivatePreset { preset_id: Some(id) } if id == PRESET_IMMERSE
+            HostCommand::SetPreset { preset: Some(spec) } if spec.name == "红果纯享沉浸 · 竖屏置顶"
         )));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, HostCommand::ActivatePreset { active: true }))
+        );
 
         // CMD_EXIT_PRESET deactivates back to default Iris mode.
         let cmds = plugin
@@ -4405,7 +4409,7 @@ mod tests {
             .unwrap();
         assert!(
             cmds.iter()
-                .any(|c| matches!(c, HostCommand::ActivatePreset { preset_id: None }))
+                .any(|c| matches!(c, HostCommand::ActivatePreset { active: false }))
         );
 
         // CMD_CYCLE_SPEED advances 1.0x -> 1.25x and saves state.

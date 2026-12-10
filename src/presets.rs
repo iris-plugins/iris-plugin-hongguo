@@ -145,15 +145,93 @@ pub fn format_speed_label(speed: f64) -> String {
 /// Normalizes either a bare preset ID (`"binge-portrait"`) or a canonical host preset ID
 /// (`"plugin:hongguo.drama:binge-portrait"`) to its static Hongguo preset ID.
 pub fn normalize_preset_id(raw: &str) -> Option<&'static str> {
-    let bare = raw
-        .trim()
+    let trimmed = raw.trim();
+    if trimmed == "plugin:hongguo.drama" {
+        return Some(PRESET_PORTRAIT);
+    }
+    let bare = trimmed
         .strip_prefix("plugin:hongguo.drama:")
-        .unwrap_or(raw.trim());
+        .unwrap_or(trimmed);
     match bare {
         PRESET_PORTRAIT => Some(PRESET_PORTRAIT),
         PRESET_LANDSCAPE => Some(PRESET_LANDSCAPE),
         PRESET_IMMERSE => Some(PRESET_IMMERSE),
         _ => None,
+    }
+}
+
+/// Builds the runtime [`PresetSpec`] corresponding to one of Hongguo's binge layouts
+/// (for dynamic switching via `HostCommand::SetPreset` under Plugin API `0.0.1`).
+pub fn build_preset_spec(preset_id: &str) -> iris_plugin_sdk::api::PresetSpec {
+    use iris_plugin_sdk::api::{
+        AspectMode, PresetChromeStyle, PresetFitWindow, PresetOnEof, PresetOsdAnchor, PresetSide,
+        SidebarTab,
+    };
+    use iris_plugin_sdk::preset::{PresetBuilder, PresetLayoutBuilder, PresetPlaybackBuilder};
+
+    let base_playback = PresetPlaybackBuilder::new()
+        .on_eof(PresetOnEof::Next)
+        .single_click_pause(true)
+        .seek_step(5.0)
+        .aspect(AspectMode::Original);
+
+    match normalize_preset_id(preset_id).unwrap_or(PRESET_PORTRAIT) {
+        PRESET_LANDSCAPE => PresetBuilder::new("红果横屏看剧 16:9")
+            .description("无边框暗夜横屏 16:9 追剧布局，右侧常驻红果选剧面板并自动连播")
+            .icon("filmstrip")
+            .open_source(SOURCE_ID)
+            .layout(
+                PresetLayoutBuilder::new()
+                    .self_theme()
+                    .chrome_style(PresetChromeStyle::Auto)
+                    .fit_window_to_video(PresetFitWindow::On)
+                    .window_size(1280.0, 540.0)
+                    .directory_side(PresetSide::Right)
+                    .directory_width(320.0)
+                    .directory_open(true)
+                    .sidebar_mode(SidebarTab::Plugins)
+                    .exclusive_sidebar(true)
+                    .osd_anchor(PresetOsdAnchor::TopCenter),
+            )
+            .playback(base_playback)
+            .build(),
+        PRESET_IMMERSE => PresetBuilder::new("红果纯享沉浸 · 竖屏置顶")
+            .description("无边框收起侧栏并置顶窗口，全平台持续锁定视频原始比例与底缘悬浮条")
+            .icon("pin")
+            .open_source(SOURCE_ID)
+            .layout(
+                PresetLayoutBuilder::new()
+                    .self_theme()
+                    .chrome_style(PresetChromeStyle::Auto)
+                    .fit_window_to_video(PresetFitWindow::On)
+                    .window_size(480.0, 854.0)
+                    .directory_open(false)
+                    .sidebar_mode(SidebarTab::Plugins)
+                    .exclusive_sidebar(true)
+                    .always_on_top(true)
+                    .osd_anchor(PresetOsdAnchor::TopCenter),
+            )
+            .playback(base_playback)
+            .build(),
+        _ => PresetBuilder::new("红果竖屏刷剧 9:16")
+            .description("无边框暗夜竖屏 9:16 追剧布局，右侧常驻红果选剧面板并自动连播")
+            .icon("video")
+            .open_source(SOURCE_ID)
+            .layout(
+                PresetLayoutBuilder::new()
+                    .self_theme()
+                    .chrome_style(PresetChromeStyle::Auto)
+                    .fit_window_to_video(PresetFitWindow::On)
+                    .window_size(800.0, 854.0)
+                    .directory_side(PresetSide::Right)
+                    .directory_width(320.0)
+                    .directory_open(true)
+                    .sidebar_mode(SidebarTab::Plugins)
+                    .exclusive_sidebar(true)
+                    .osd_anchor(PresetOsdAnchor::TopCenter),
+            )
+            .playback(base_playback)
+            .build(),
     }
 }
 
@@ -222,7 +300,8 @@ mod tests {
 
         assert_eq!(manifest.id, PLUGIN_ID);
         assert_eq!(manifest.name, "红果短剧");
-        assert_eq!(manifest.version, "0.1.0");
+        assert_eq!(manifest.version, "0.1.1");
+        assert_eq!(manifest.api_version.as_deref(), Some("0.0.1"));
         assert_eq!(manifest.protocol, 2);
         assert_eq!(manifest.abi, 2);
         assert_eq!(manifest.entry.as_deref(), Some("plugin.wasm"));
@@ -362,14 +441,19 @@ mod tests {
         assert_eq!(shell.floating_dock_max_width, Some(0.0));
         assert_eq!(shell.dock_margin, Some(0.0));
 
-        assert_eq!(manifest.presets.len(), 3);
-        let ids: Vec<&str> = manifest.presets.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, ALL_PRESET_IDS);
+        let manifest_preset = manifest.preset.as_ref().expect("primary preset required");
+        assert_eq!(manifest_preset.name, "红果竖屏刷剧 9:16");
+        let all_specs = [
+            manifest_preset.clone(),
+            build_preset_spec(PRESET_LANDSCAPE),
+            build_preset_spec(PRESET_IMMERSE),
+        ];
 
-        for preset in &manifest.presets {
+        for preset in &all_specs {
             assert_eq!(preset.open_source_id.as_deref(), Some(SOURCE_ID));
             assert!(preset.name.len() <= 64);
             assert!(preset.description.as_ref().is_none_or(|d| d.len() <= 160));
+            preset.validate().expect("preset spec must validate");
 
             let layout = preset.layout.as_ref().expect("preset layout required");
             assert_eq!(layout.theme, Some(PresetThemeSpec::SelfTheme));
@@ -380,6 +464,7 @@ mod tests {
             );
             assert_eq!(layout.fit_window_to_video, Some(PresetFitWindow::On));
             assert_eq!(layout.sidebar_mode, Some(SidebarTab::Plugins));
+            assert_eq!(layout.exclusive_sidebar, Some(true));
             assert_eq!(layout.osd_anchor, Some(PresetOsdAnchor::TopCenter));
             if let Some([w, h]) = layout.window_size {
                 assert!((480.0..=7680.0).contains(&w));
@@ -396,42 +481,34 @@ mod tests {
             assert_eq!(pb.aspect, Some(AspectMode::Original));
         }
 
-        let portrait = &manifest.presets[0];
+        let portrait = &all_specs[0];
         let p_layout = portrait.layout.as_ref().unwrap();
         assert_eq!(p_layout.window_size, Some([800.0, 854.0]));
         assert_eq!(p_layout.directory_side, Some(PresetSide::Right));
         assert_eq!(p_layout.directory_width, Some(320.0));
         assert_eq!(p_layout.directory_open, Some(true));
 
-        let landscape = &manifest.presets[1];
+        let landscape = &all_specs[1];
         let l_layout = landscape.layout.as_ref().unwrap();
         assert_eq!(l_layout.window_size, Some([1280.0, 540.0]));
         assert_eq!(l_layout.directory_side, Some(PresetSide::Right));
         assert_eq!(l_layout.directory_open, Some(true));
 
-        let immerse = &manifest.presets[2];
+        let immerse = &all_specs[2];
         let i_layout = immerse.layout.as_ref().unwrap();
         assert_eq!(i_layout.window_size, Some([480.0, 854.0]));
         assert_eq!(i_layout.directory_open, Some(false));
         assert_eq!(i_layout.always_on_top, Some(true));
     }
 
-    /// Every binge preset owns the sidebar (Iris v0.0.26+ `layout.exclusive_sidebar`): while it
-    /// is active the host hides Files/Sources/Queue and every other plugin. The SDK pinned here
-    /// predates the field, so it is checked on the raw JSON; older hosts ignore the key.
     #[test]
     fn binge_presets_claim_an_exclusive_sidebar() {
         let raw: serde_json::Value = serde_json::from_str(MANIFEST_JSON).unwrap();
-        let presets = raw["presets"].as_array().unwrap();
-        assert_eq!(presets.len(), ALL_PRESET_IDS.len());
-        for preset in presets {
-            assert_eq!(
-                preset["layout"]["exclusive_sidebar"],
-                serde_json::Value::Bool(true),
-                "{} must claim the sidebar",
-                preset["id"]
-            );
-        }
+        assert_eq!(
+            raw["preset"]["layout"]["exclusive_sidebar"],
+            serde_json::Value::Bool(true),
+            "primary preset must claim the sidebar"
+        );
     }
 
     #[test]

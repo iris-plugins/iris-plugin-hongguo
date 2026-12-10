@@ -1,9 +1,10 @@
 {
   "id": "hongguo.drama",
   "name": "红果短剧",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "protocol": 2,
   "abi": 2,
+  "api_version": "0.0.1",
   "author": "Community",
   "description": "红果短剧专用追剧插件：三页一体化侧栏（在看 / 发现 / 我的）一键选剧选集、扫码登录后收藏和观看记录与手机同步、竖屏 9:16 / 横屏 16:9 / 沉浸置顶三套预设、加密 MP4 边下边解与顶部定时弹幕。",
   "entry": "plugin.wasm",
@@ -263,80 +264,28 @@
       "dock_margin": 0.0
     }
   },
-  "presets": [
-    {
-      "id": "binge-portrait",
-      "name": "红果竖屏刷剧 9:16",
-      "description": "无边框暗夜竖屏 9:16 追剧布局，右侧常驻红果选剧面板并自动连播",
-      "icon": "video",
-      "open_source_id": "hongguo",
-      "layout": {
-        "theme": "self",
-        "chrome_style": "auto",
-        "fit_window_to_video": "on",
-        "window_size": [800.0, 854.0],
-        "directory_side": "right",
-        "directory_width": 320.0,
-        "directory_open": true,
-        "sidebar_mode": "plugins",
-        "exclusive_sidebar": true,
-        "osd_anchor": "top_center"
-      },
-      "playback": {
-        "on_eof": "next",
-        "single_click_pause": true,
-        "seek_step": 5.0,
-        "aspect": "original"
-      }
+  "preset": {
+    "name": "红果竖屏刷剧 9:16",
+    "description": "无边框暗夜竖屏 9:16 追剧布局，右侧常驻红果选剧面板并自动连播",
+    "icon": "video",
+    "open_source_id": "hongguo",
+    "layout": {
+      "theme": "self",
+      "chrome_style": "auto",
+      "fit_window_to_video": "on",
+      "window_size": [800.0, 854.0],
+      "directory_side": "right",
+      "directory_width": 320.0,
+      "directory_open": true,
+      "sidebar_mode": "plugins",
+      "exclusive_sidebar": true,
+      "osd_anchor": "top_center"
     },
-    {
-      "id": "binge-landscape",
-      "name": "红果横屏看剧 16:9",
-      "description": "无边框暗夜横屏 16:9 追剧布局，右侧常驻红果选剧面板并自动连播",
-      "icon": "filmstrip",
-      "open_source_id": "hongguo",
-      "layout": {
-        "theme": "self",
-        "chrome_style": "auto",
-        "fit_window_to_video": "on",
-        "window_size": [1280.0, 540.0],
-        "directory_side": "right",
-        "directory_width": 320.0,
-        "directory_open": true,
-        "sidebar_mode": "plugins",
-        "exclusive_sidebar": true,
-        "osd_anchor": "top_center"
-      },
-      "playback": {
-        "on_eof": "next",
-        "single_click_pause": true,
-        "seek_step": 5.0,
-        "aspect": "original"
-      }
-    },
-    {
-      "id": "binge-immerse",
-      "name": "红果纯享沉浸 · 竖屏置顶",
-      "description": "无边框收起侧栏并置顶窗口，全平台持续锁定视频原始比例与底缘悬浮条",
-      "icon": "pin",
-      "open_source_id": "hongguo",
-      "layout": {
-        "theme": "self",
-        "chrome_style": "auto",
-        "fit_window_to_video": "on",
-        "window_size": [480.0, 854.0],
-        "directory_open": false,
-        "sidebar_mode": "plugins",
-        "exclusive_sidebar": true,
-        "always_on_top": true,
-        "osd_anchor": "top_center"
-      },
-      "playback": {
-        "on_eof": "next",
-        "single_click_pause": true,
-        "seek_step": 5.0,
-        "aspect": "original"
-      }
+    "playback": {
+      "on_eof": "next",
+      "single_click_pause": true,
+      "seek_step": 5.0,
+      "aspect": "original"
     }
-  ]
+  }
 }
