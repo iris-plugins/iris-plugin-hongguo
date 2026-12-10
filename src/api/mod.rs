@@ -59,7 +59,7 @@ pub(crate) fn clean_escaped_url(raw: &str) -> String {
 }
 
 /// Parses an HTTP(S) URL into `(scheme_lower, authority, path_only)` without external crates.
-fn split_http_url(url: &str) -> Option<(&'static str, &str, &str)> {
+pub(crate) fn split_http_url(url: &str) -> Option<(&'static str, &str, &str)> {
     let (scheme, rest) = if let Some(rest) = url
         .strip_prefix("https://")
         .or_else(|| strip_ascii_prefix(url, "https://"))
@@ -135,7 +135,7 @@ pub(crate) fn extract_url_host(url: &str) -> Option<String> {
     Some(host)
 }
 
-fn matches_host_or_subdomain(host: &str, domain: &str) -> bool {
+pub(crate) fn matches_host_or_subdomain(host: &str, domain: &str) -> bool {
     host == domain
         || (host.len() > domain.len() + 1
             && host.ends_with(domain)
@@ -190,7 +190,7 @@ pub fn normalize_cover_url(url: &str) -> String {
     cleaned
 }
 
-fn is_safe_cookie_value(val: &str) -> bool {
+pub(crate) fn is_safe_cookie_value(val: &str) -> bool {
     !val.is_empty()
         && val
             .bytes()

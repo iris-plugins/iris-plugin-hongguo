@@ -203,11 +203,11 @@ pub fn build_root_page(persisted: &PluginPersistedState) -> Result<SourcePage, E
             .subtitle("按频道与题材标签筛选短剧")
             .badge("3 频道")
             .build(),
-        SourceEntryBuilder::folder("favorites", "追剧收藏")
+        SourceEntryBuilder::folder("favorites", "我的收藏")
             .subtitle(fav_sub)
             .badge(format!("{} 部", persisted.favorites.len()))
             .build(),
-        SourceEntryBuilder::folder("history", "观看历史")
+        SourceEntryBuilder::folder("history", "观看记录")
             .subtitle(hist_sub)
             .badge(format!("{} 条", persisted.history.len()))
             .build(),
@@ -330,11 +330,11 @@ pub fn build_favorites_page(
     persisted: &PluginPersistedState,
     offset: usize,
 ) -> Result<SourcePage, ErrorCode> {
-    let page = PageBuilder::new(SOURCE_ID, "追剧收藏")
+    let page = PageBuilder::new(SOURCE_ID, "我的收藏")
         .folder_id(Some("favorites".into()))
         .parent_id(None)
         .breadcrumb(None, "红果短剧")
-        .breadcrumb(Some("favorites".into()), "追剧收藏");
+        .breadcrumb(Some("favorites".into()), "我的收藏");
 
     let entries = persisted.favorites.iter().skip(offset).filter_map(|fav| {
         if !is_clean_id_segment(&fav.series_id) {
@@ -349,7 +349,7 @@ pub fn build_favorites_page(
         .badge(format_drama_badge(fav.episode_count, Some(fav.vertical)))
         .action(
             ENTRY_ACT_FAV_TOGGLE,
-            "取消追剧",
+            "取消收藏",
             Some("star-fill".to_string()),
         )
         .action(ENTRY_ACT_PLAY_EP1, "从第1集播放", Some("play".to_string()));
@@ -382,11 +382,11 @@ pub fn build_history_page(
     persisted: &PluginPersistedState,
     offset: usize,
 ) -> Result<SourcePage, ErrorCode> {
-    let page = PageBuilder::new(SOURCE_ID, "观看历史")
+    let page = PageBuilder::new(SOURCE_ID, "观看记录")
         .folder_id(Some("history".into()))
         .parent_id(None)
         .breadcrumb(None, "红果短剧")
-        .breadcrumb(Some("history".into()), "观看历史");
+        .breadcrumb(Some("history".into()), "观看记录");
 
     let entries = persisted.history.iter().skip(offset).filter_map(|hist| {
         if !is_clean_id_segment(&hist.series_id) {
@@ -412,11 +412,7 @@ pub fn build_history_page(
         .badge(format_drama_badge(hist.episode_count, Some(hist.vertical)))
         .action(
             ENTRY_ACT_FAV_TOGGLE,
-            if is_fav {
-                "取消追剧"
-            } else {
-                "加入追剧"
-            },
+            if is_fav { "取消收藏" } else { "收藏" },
             Some(if is_fav { "star-fill" } else { "star" }.to_string()),
         )
         .action(ENTRY_ACT_PLAY_EP1, "从第1集播放", Some("play".to_string()));
@@ -479,11 +475,7 @@ pub fn build_drama_episodes_page(
             .variants(quality_variants())
             .action(
                 ENTRY_ACT_FAV_TOGGLE,
-                if is_fav {
-                    "取消追剧"
-                } else {
-                    "加入追剧"
-                },
+                if is_fav { "取消收藏" } else { "收藏" },
                 Some(if is_fav { "star-fill" } else { "star" }.to_string()),
             );
 
@@ -687,11 +679,7 @@ fn drama_summary_to_entry(
     .badge(format_drama_badge(drama.episode_count, drama.vertical))
     .action(
         ENTRY_ACT_FAV_TOGGLE,
-        if is_fav {
-            "取消追剧"
-        } else {
-            "加入追剧"
-        },
+        if is_fav { "取消收藏" } else { "收藏" },
         Some(if is_fav { "star-fill" } else { "star" }.to_string()),
     )
     .action(ENTRY_ACT_PLAY_EP1, "从第1集播放", Some("play".to_string()));

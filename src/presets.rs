@@ -20,11 +20,13 @@ pub const PRESET_IMMERSE: &str = "binge-immerse";
 pub const ALL_PRESET_IDS: [&str; 3] = [PRESET_PORTRAIT, PRESET_LANDSCAPE, PRESET_IMMERSE];
 
 /// Modal & timed-overlay identifiers.
-pub const MODAL_SEARCH_ID: &str = "hongguo_search";
+pub const MODAL_LIBRARY_ID: &str = "hongguo_library";
+pub const MODAL_LOGIN_ID: &str = "hongguo_login";
 pub const MODAL_SETTINGS_ID: &str = "hongguo_settings";
 pub const DANMAKU_TRACK_ID: &str = "hongguo_danmaku";
 
 /// Declared command IDs (matching `plugin.json` `commands[].id`).
+pub const CMD_LIBRARY: &str = "library";
 pub const CMD_NEXT_EPISODE: &str = "next_episode";
 pub const CMD_PREV_EPISODE: &str = "prev_episode";
 pub const CMD_NEXT_DRAMA: &str = "next_drama";
@@ -38,8 +40,9 @@ pub const CMD_TOGGLE_DANMAKU: &str = "toggle_danmaku";
 pub const CMD_EXIT_PRESET: &str = "exit_preset";
 pub const CMD_SETTINGS: &str = "settings";
 
-/// All 12 declared command IDs in manifest order.
-pub const ALL_COMMAND_IDS: [&str; 12] = [
+/// All 13 declared command IDs in manifest order.
+pub const ALL_COMMAND_IDS: [&str; 13] = [
+    CMD_LIBRARY,
     CMD_NEXT_EPISODE,
     CMD_PREV_EPISODE,
     CMD_NEXT_DRAMA,
@@ -60,6 +63,7 @@ pub const ACT_PRESET_LANDSCAPE: &str = "preset_landscape";
 pub const ACT_PRESET_IMMERSE: &str = "preset_immerse";
 pub const ACT_EXIT_PRESET: &str = CMD_EXIT_PRESET;
 
+pub const ACT_LIBRARY: &str = CMD_LIBRARY;
 pub const ACT_NEXT_EPISODE: &str = CMD_NEXT_EPISODE;
 pub const ACT_PREV_EPISODE: &str = CMD_PREV_EPISODE;
 pub const ACT_NEXT_DRAMA: &str = CMD_NEXT_DRAMA;
@@ -76,15 +80,27 @@ pub const ACT_TAB_RECOMMEND: &str = "tab_recommend";
 pub const ACT_TAB_RANK: &str = "tab_rank";
 pub const ACT_TAB_CATEGORY: &str = "tab_category";
 pub const ACT_TAB_SEARCH: &str = "tab_search";
-pub const ACT_TAB_EPISODES: &str = "tab_episodes";
 pub const ACT_TAB_LIBRARY: &str = "tab_library";
+pub const ACT_MINE_FAVORITES: &str = "mine_favorites";
+pub const ACT_MINE_HISTORY: &str = "mine_history";
+pub const ACT_LIB_BACK: &str = "lib_back";
 
 pub const ACT_OPEN_EPISODES: &str = "open_episodes";
+/// Sidebar episode-page drop-down (`value` = zero-based chunk index).
+pub const ACT_EP_CHUNK_PICK: &str = "ep_chunk_pick";
 pub const ACT_REFRESH: &str = "refresh_feed";
 pub const ACT_LOAD_MORE: &str = "load_more";
 pub const ACT_SEARCH_SUBMIT: &str = "search_submit";
 pub const ACT_RESET_DEVICE: &str = "reset_device";
 pub const ACT_CLEAR_HISTORY: &str = "clear_history";
+
+/// Account (web QR login) and cloud-sync action IDs.
+pub const ACT_LOGIN: &str = "login";
+pub const ACT_LOGIN_POLL: &str = "login_poll";
+pub const ACT_LOGIN_REFRESH: &str = "login_refresh";
+pub const ACT_LOGIN_CANCEL: &str = "login_cancel";
+pub const ACT_LOGOUT: &str = "logout";
+pub const ACT_SYNC_NOW: &str = "sync_now";
 
 /// Parameterized action ID prefixes (dot-separated so every ID passes `iris_api::is_valid_id`).
 pub const ACT_PREFIX_HOME_SECTION: &str = "home_sec.";
@@ -242,6 +258,7 @@ mod tests {
             .collect();
         for required in [
             "hongguoduanju.com",
+            "*.hongguoduanju.com",
             "*.fqnovel.com",
             "*.snssdk.com",
             "*.qznovelvod.com",
@@ -452,9 +469,19 @@ mod tests {
             ACT_TAB_RANK,
             ACT_TAB_CATEGORY,
             ACT_TAB_SEARCH,
-            ACT_TAB_EPISODES,
             ACT_TAB_LIBRARY,
+            ACT_MINE_FAVORITES,
+            ACT_MINE_HISTORY,
+            ACT_LIB_BACK,
+            ACT_LIBRARY,
+            ACT_LOGIN,
+            ACT_LOGIN_POLL,
+            ACT_LOGIN_REFRESH,
+            ACT_LOGIN_CANCEL,
+            ACT_LOGOUT,
+            ACT_SYNC_NOW,
             ACT_OPEN_EPISODES,
+            ACT_EP_CHUNK_PICK,
             ACT_REFRESH,
             ACT_LOAD_MORE,
             ACT_SEARCH_SUBMIT,

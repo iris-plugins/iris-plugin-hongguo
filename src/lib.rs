@@ -6,6 +6,7 @@
 //! - `Role::Control`: managed by [`HongguoControlPlugin`] for catalog browsing, anonymous device
 //!   registration, CENC MP4 probing, binge-watching presets/commands, watch history, and danmaku.
 
+pub mod account;
 pub mod api;
 pub mod crypto;
 pub mod mp4;
@@ -15,17 +16,19 @@ pub mod state;
 pub mod stream;
 pub mod ui;
 
+mod account_flow;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use iris_plugin_sdk::{
     api::{
         SidebarTab,
         v2::{
-            ErrorCode, Generation, HostCommand, HostEvent, Id, Role,
+            ErrorCode, Generation, HostCommand, HostEvent, Id, LogLevel, Role,
             enhance::OverlayWindow,
             source::BreadcrumbItem,
-            task::Task,
-            task_result::{HttpResult, ReadResult, StoreRead},
+            task::{CredentialBucket, Task},
+            task_result::{HttpResult, ReadResult, StoreRead, StoreWrite},
         },
     },
     client::{Host, Init, completed},
@@ -36,6 +39,22 @@ use iris_plugin_sdk::{
 };
 
 use crate::{
+    account::{
+        ACCOUNT_SECRET_KEY, CookieJar, MAX_LOGIN_REDIRECT_HOPS, PASSPORT_HOME_URL,
+        QR_ATTEMPT_TTL_MS, QrPollStatus, StoredCredential, build_account_info_request,
+        build_check_qrconnect_request, build_get_qrcode_request, build_login_hop_request,
+        build_logout_request,
+        cloud::{
+            CloudError, HistoryUpload, META_BATCH, build_bookshelf_list_request,
+            build_bookshelf_update_request, build_history_list_request,
+            build_history_update_request, build_series_meta_request, parse_bookshelf_list,
+            parse_cloud_ack, parse_history_list, parse_series_meta,
+        },
+        decode_credential, encode_credential, is_login_hop_allowed, parse_account_info_response,
+        parse_check_qrconnect_response, parse_get_qrcode_response,
+        qr::png_to_qr_rows,
+        resolve_location, response_location, response_tt_token,
+    },
     api::{
         DETAIL_HOSTS, HttpRequestSpec, VIDEO_TAB_HOSTS,
         parser::{
@@ -56,17 +75,20 @@ use crate::{
     },
     mp4::{MoovProbe, ProbeStep, build_streaming_plan},
     presets::{
-        ACT_CLEAR_HISTORY, ACT_LOAD_MORE, ACT_OPEN_EPISODES, ACT_PREFIX_CATEGORY, ACT_PREFIX_CHART,
+        ACT_CLEAR_HISTORY, ACT_EP_CHUNK_PICK, ACT_LIB_BACK, ACT_LOAD_MORE, ACT_LOGIN,
+        ACT_LOGIN_CANCEL, ACT_LOGIN_POLL, ACT_LOGIN_REFRESH, ACT_LOGOUT, ACT_MINE_FAVORITES,
+        ACT_MINE_HISTORY, ACT_OPEN_EPISODES, ACT_PREFIX_CATEGORY, ACT_PREFIX_CHART,
         ACT_PREFIX_DRAMA, ACT_PREFIX_EP_CHUNK, ACT_PREFIX_FAV, ACT_PREFIX_HOME_SECTION,
         ACT_PREFIX_PLAY_DRAMA, ACT_PREFIX_PLAY_EP, ACT_PREFIX_THEME, ACT_PRESET_IMMERSE,
         ACT_PRESET_LANDSCAPE, ACT_PRESET_PORTRAIT, ACT_REFRESH, ACT_RESET_DEVICE,
-        ACT_SEARCH_SUBMIT, ACT_TAB_CATEGORY, ACT_TAB_EPISODES, ACT_TAB_LIBRARY, ACT_TAB_RANK,
-        ACT_TAB_RECOMMEND, ACT_TAB_SEARCH, CMD_CYCLE_SPEED, CMD_EXIT_PRESET, CMD_NEXT_DRAMA,
-        CMD_NEXT_EPISODE, CMD_PREV_EPISODE, CMD_SEARCH, CMD_SETTINGS, CMD_TOGGLE_DANMAKU,
-        CMD_TOGGLE_DRAWER, CMD_TOGGLE_FAVORITE, CMD_TOGGLE_IMMERSE, CMD_TOGGLE_ORIENTATION,
-        DANMAKU_TRACK_ID, MODAL_SEARCH_ID, MODAL_SETTINGS_ID, PRESET_IMMERSE, PRESET_LANDSCAPE,
-        PRESET_PORTRAIT, SOURCE_ID, format_speed_label, next_orientation_preset, next_speed,
-        normalize_preset_id, preset_short_label, recommended_preset_for_orientation,
+        ACT_SEARCH_SUBMIT, ACT_SYNC_NOW, ACT_TAB_CATEGORY, ACT_TAB_LIBRARY, ACT_TAB_RANK,
+        ACT_TAB_RECOMMEND, ACT_TAB_SEARCH, CMD_CYCLE_SPEED, CMD_EXIT_PRESET, CMD_LIBRARY,
+        CMD_NEXT_DRAMA, CMD_NEXT_EPISODE, CMD_PREV_EPISODE, CMD_SEARCH, CMD_SETTINGS,
+        CMD_TOGGLE_DANMAKU, CMD_TOGGLE_DRAWER, CMD_TOGGLE_FAVORITE, CMD_TOGGLE_IMMERSE,
+        CMD_TOGGLE_ORIENTATION, DANMAKU_TRACK_ID, MODAL_LIBRARY_ID, MODAL_LOGIN_ID,
+        MODAL_SETTINGS_ID, PRESET_IMMERSE, PRESET_LANDSCAPE, PRESET_PORTRAIT, SOURCE_ID,
+        format_speed_label, next_orientation_preset, next_speed, normalize_preset_id,
+        preset_short_label, recommended_preset_for_orientation,
     },
     source::{
         ENTRY_ACT_FAV_TOGGLE, ENTRY_ACT_PLAY_EP1, FILTER_THEME_ID, FolderPath, LazyFallbackInfo,
@@ -76,14 +98,16 @@ use crate::{
         drama_entry_id, episode_entry_id, parse_entry_id, parse_folder_id,
     },
     state::{
-        CategorySlug, ChartSlug, DeviceSession, DramaDetail, DramaSummary, EpisodeInfo,
-        FavoriteEntry, FeedCursor, HistoryEntry, NavTab, NowPlayingState, PluginPersistedState,
-        QualityPref, STATE_STORAGE_KEY, UiViewState,
+        AccountProfile, CategorySlug, ChartSlug, CloudView, DeviceSession, DramaDetail,
+        DramaSummary, EpisodeInfo, FavoriteEntry, FeedCursor, HistoryEntry, LoginStage, LoginView,
+        MineSub, NavTab, NowPlayingState, PluginPersistedState, QualityPref, STATE_STORAGE_KEY,
+        UiViewState,
     },
     stream::HongguoStreamState,
     ui::{
-        EPISODE_CHUNK_SIZE, TimedCue, build_danmaku_cues, build_search_modal, build_settings_modal,
-        build_sidebar, build_statuses, build_toolbar, slice_danmaku_cues_for_window,
+        EPISODE_CHUNK_SIZE, TimedCue, build_danmaku_cues, build_library_modal, build_login_modal,
+        build_settings_modal, build_sidebar, build_statuses, build_toolbar,
+        slice_danmaku_cues_for_window,
     },
 };
 
@@ -116,6 +140,21 @@ const MAX_DETAIL_CACHE: usize = 24;
 
 /// Fallback epoch ms used when `host.clock(false)` returns 0 (e.g. unconfigured `MockHost`).
 const FALLBACK_EPOCH_MS: u64 = 1_796_800_000_000;
+
+/// Longest search query sent to the catalog APIs (characters).
+const MAX_SEARCH_QUERY_CHARS: usize = 64;
+
+/// Cap on metadata batches fetched for imported favorites per sync round.
+const MAX_META_BATCHES: usize = 10;
+
+/// Shown on the account line when the stored login no longer works.
+const RELOGIN_MESSAGE: &str = "登录已失效，请重新扫码登录";
+
+/// Login modal note while a status poll failed and the timer keeps retrying.
+const LOGIN_RETRY_MESSAGE: &str = "网络不太稳定，正在重试…";
+
+/// Detail page line when a drama's episode catalog could not be fetched.
+const DETAIL_FAILED_MESSAGE: &str = "剧集目录没有拉取成功，请稍后重试";
 
 /// Dual-role root plugin exported via `export_typed_plugin!`.
 #[derive(Default)]
@@ -293,6 +332,89 @@ enum HttpJobKind {
         page_idx: u8,
         accumulated: Vec<crate::state::DanmakuItem>,
     },
+    LoginQr {
+        attempt: u64,
+    },
+    LoginPoll {
+        attempt: u64,
+    },
+    LoginHop {
+        attempt: u64,
+        url: String,
+    },
+    AccountInfo {
+        attempt: u64,
+    },
+    Logout,
+    Cloud {
+        call: CloudCall,
+        round: Option<u64>,
+    },
+}
+
+impl HttpJobKind {
+    /// Login hops are followed by hand so every hop's `Set-Cookie` is kept; the 3xx is the answer.
+    fn manual_redirects(&self) -> bool {
+        matches!(self, Self::LoginHop { .. } | Self::Logout)
+    }
+
+    fn is_login(&self) -> bool {
+        matches!(
+            self,
+            Self::LoginQr { .. }
+                | Self::LoginPoll { .. }
+                | Self::LoginHop { .. }
+                | Self::AccountInfo { .. }
+        )
+    }
+}
+
+/// One signed call to the logged-in account's cloud bookshelf or watch history.
+enum CloudCall {
+    FavoritesList,
+    /// `(series_id, add)` pairs; `false` removes the series from the bookshelf.
+    FavoritesUpdate {
+        ops: Vec<(String, bool)>,
+    },
+    HistoryList,
+    HistoryUpdate(HistoryUpload),
+    SeriesMeta {
+        ids: Vec<String>,
+    },
+}
+
+/// Plugin modal the host is showing for us. Refreshes re-send the library and login modals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ModalKind {
+    #[default]
+    None,
+    Library,
+    Login,
+    Settings,
+}
+
+/// In-flight web QR login. The poll token and cookies stay in memory only.
+struct LoginAttempt {
+    attempt: u64,
+    token: String,
+    jar: CookieJar,
+    tt_token: Option<String>,
+    started_ms: u64,
+    hops: u8,
+    /// Modal shown again when the attempt ends.
+    return_to: ModalKind,
+}
+
+/// Secret-store writes waiting for the host.
+enum SecretWrite {
+    /// A finished login, committed once the host has stored the credential.
+    Login {
+        attempt: u64,
+        profile: AccountProfile,
+        credential: StoredCredential,
+    },
+    /// Logout, or a login that was cancelled while its credential was being stored.
+    Clear,
 }
 
 enum DeviceWork {
@@ -326,6 +448,10 @@ enum DeviceWork {
         vid: String,
         duration_secs: f64,
     },
+    Cloud {
+        call: CloudCall,
+        round: Option<u64>,
+    },
 }
 
 /// Complete `ControlStore` plugin state machine.
@@ -347,6 +473,19 @@ pub struct HongguoControlPlugin {
     device_reg_cooldown_until_ms: u64,
     pending_after_device: Vec<DeviceWork>,
     rng_fallback_state: u64,
+    modal: ModalKind,
+    /// Series whose catalog the library detail page is waiting for.
+    detail_pending: Option<String>,
+    /// Account credential from the host secret store; never written to plugin state.
+    credential: Option<StoredCredential>,
+    secret_read_op: Option<Id>,
+    secret_write_ops: BTreeMap<Id, SecretWrite>,
+    login: Option<LoginAttempt>,
+    login_seq: u64,
+    /// Current sync round; calls tagged with an older round no longer count toward it.
+    cloud_round: u64,
+    cloud_round_pending: usize,
+    cloud_round_error: Option<String>,
 }
 
 impl HongguoControlPlugin {
@@ -381,6 +520,12 @@ impl HongguoControlPlugin {
         self.device_reg_in_flight = false;
         self.windows.clear();
         self.active_window = None;
+        self.modal = ModalKind::None;
+        self.login = None;
+        self.view.login = None;
+        self.cloud_round = self.cloud_round.wrapping_add(1);
+        self.cloud_round_pending = 0;
+        self.view.cloud.syncing = false;
     }
 
     pub fn handle_event<H: Host>(
@@ -482,6 +627,7 @@ impl HongguoControlPlugin {
                 }
                 // Persist watch history & sticky host outside SourceResolve's request_cancel scope.
                 self.save_state(host, false);
+                self.upload_watch_progress(host, cmds);
                 // Launch auto-danmaku outside SourceResolve's request_cancel scope (deduplicated).
                 self.ensure_danmaku_for_now_playing(host, win, cmds);
                 self.push_ui_refresh(cmds);
@@ -560,6 +706,9 @@ impl HongguoControlPlugin {
             }
             HostEvent::ModalSubmit { id, values } => {
                 self.handle_modal_submit(host, win, &id, &values, cmds);
+            }
+            HostEvent::ModalCancel { id } => {
+                self.handle_modal_cancel(host, &id, cmds);
             }
             HostEvent::SourceBrowse {
                 request_id,
@@ -678,14 +827,17 @@ impl HongguoControlPlugin {
                 ));
             }
             ACT_OPEN_EPISODES => {
-                self.view.active_tab = NavTab::Episodes;
-                win.sidebar_open = true;
-                win.sidebar_mode = Some(SidebarTab::Plugins);
-                cmds.push(playback::focus_sidebar(
-                    Some(true),
-                    Some(SidebarTab::Plugins),
-                ));
-                self.push_ui_refresh(cmds);
+                // The full episode list of what is playing lives on its library detail page.
+                match self
+                    .view
+                    .now_playing
+                    .as_ref()
+                    .map(|np| np.series_id.clone())
+                    .filter(|sid| !sid.is_empty())
+                {
+                    Some(sid) => self.open_drama_detail(host, &sid, cmds),
+                    None => self.show_library(host, cmds),
+                }
             }
             CMD_NEXT_EPISODE => {
                 self.step_episode(1, cmds);
@@ -709,14 +861,7 @@ impl HongguoControlPlugin {
             }
             CMD_TOGGLE_FAVORITE => {
                 if let Some(entry) = self.current_favorite_candidate(host) {
-                    let added = self.persisted.toggle_favorite(entry);
-                    self.save_state(host, true);
-                    cmds.push(playback::show_osd(if added {
-                        "已加入我的追剧"
-                    } else {
-                        "已移出我的追剧"
-                    }));
-                    self.push_ui_refresh(cmds);
+                    self.toggle_favorite_entry(host, entry, cmds);
                 } else {
                     cmds.push(playback::show_osd("当前没有可收藏的短剧"));
                 }
@@ -739,91 +884,83 @@ impl HongguoControlPlugin {
                 }
                 self.push_ui_refresh(cmds);
             }
+            CMD_LIBRARY => {
+                self.view.detail_open = false;
+                self.detail_pending = None;
+                self.ensure_tab_loaded(host, cmds);
+                self.show_library(host, cmds);
+            }
             CMD_SEARCH => {
-                cmds.push(HostCommand::OpenModal {
-                    modal: Box::new(build_search_modal(&self.view.search_query)),
-                });
+                self.view.active_tab = NavTab::Search;
+                self.view.detail_open = false;
+                self.detail_pending = None;
+                self.view.error_banner = None;
+                self.show_library(host, cmds);
             }
             CMD_SETTINGS => {
-                cmds.push(HostCommand::OpenModal {
-                    modal: Box::new(build_settings_modal(&self.persisted)),
-                });
+                self.open_settings(host, cmds);
             }
-            ACT_TAB_RECOMMEND => {
-                self.view.active_tab = NavTab::Recommend;
-                self.view.error_banner = None;
-                if self.view.home_sections.is_empty() {
-                    self.start_web_home(host, None);
-                }
-                self.push_ui_refresh(cmds);
+            ACT_TAB_RECOMMEND => self.switch_tab(host, NavTab::Recommend, cmds),
+            ACT_TAB_RANK => self.switch_tab(host, NavTab::Rank, cmds),
+            ACT_TAB_CATEGORY => self.switch_tab(host, NavTab::Category, cmds),
+            ACT_TAB_SEARCH => self.switch_tab(host, NavTab::Search, cmds),
+            ACT_TAB_LIBRARY => self.switch_tab(host, NavTab::Library, cmds),
+            ACT_MINE_FAVORITES => {
+                self.view.mine_sub = MineSub::Favorites;
+                self.switch_tab(host, NavTab::Library, cmds);
             }
-            ACT_TAB_RANK => {
-                self.view.active_tab = NavTab::Rank;
-                self.view.error_banner = None;
-                if self.view.rank_items.is_empty() {
-                    self.start_rank_fetch(
-                        host,
-                        self.view.chart,
-                        FeedCursor::default(),
-                        FeedTarget::Sidebar { append: false },
-                        cmds,
-                    );
-                }
-                self.push_ui_refresh(cmds);
+            ACT_MINE_HISTORY => {
+                self.view.mine_sub = MineSub::History;
+                self.switch_tab(host, NavTab::Library, cmds);
             }
-            ACT_TAB_CATEGORY => {
-                self.view.active_tab = NavTab::Category;
-                self.view.error_banner = None;
-                if self.view.category_items.is_empty() {
-                    self.start_category_fetch(
-                        host,
-                        self.view.category,
-                        self.view.selected_theme.clone(),
-                        FeedCursor::default(),
-                        FeedTarget::Sidebar { append: false },
-                        cmds,
-                    );
-                }
-                self.push_ui_refresh(cmds);
-            }
-            ACT_TAB_SEARCH => {
-                self.view.active_tab = NavTab::Search;
-                self.view.error_banner = None;
-                self.push_ui_refresh(cmds);
-            }
-            ACT_TAB_EPISODES => {
-                self.view.active_tab = NavTab::Episodes;
-                self.view.error_banner = None;
-                self.push_ui_refresh(cmds);
-            }
-            ACT_TAB_LIBRARY => {
-                self.view.active_tab = NavTab::Library;
+            ACT_LIB_BACK => {
+                self.view.detail_open = false;
+                self.detail_pending = None;
                 self.view.error_banner = None;
                 self.push_ui_refresh(cmds);
             }
             ACT_REFRESH => {
-                self.refresh_active_tab(host, cmds);
+                if self.modal == ModalKind::Library && self.view.detail_open {
+                    self.refresh_detail(host, cmds);
+                } else {
+                    self.refresh_active_tab(host, cmds);
+                }
             }
             ACT_LOAD_MORE => {
                 self.load_more_active_tab(host, cmds);
             }
             ACT_SEARCH_SUBMIT => {
-                if let Some(q) = value {
-                    self.view.search_query = q.trim().to_string();
-                }
-                let q = self.view.search_query.trim().to_string();
-                if !q.is_empty() {
-                    self.view.active_tab = NavTab::Search;
-                    self.view.search_items.clear();
-                    self.view.search_cursor = FeedCursor::default();
-                    self.start_search_fetch(host, q, 1, FeedTarget::Sidebar { append: false });
+                let raw = value.map_or_else(|| self.view.search_query.clone(), str::to_string);
+                self.submit_search(host, &raw, cmds);
+            }
+            ACT_EP_CHUNK_PICK => {
+                if let Some(chunk) = value.and_then(|v| v.trim().parse::<usize>().ok()) {
+                    self.view.episode_chunk = chunk;
                     self.push_ui_refresh(cmds);
+                }
+            }
+            ACT_LOGIN | ACT_LOGIN_REFRESH => self.begin_login(host, cmds),
+            ACT_LOGIN_POLL => self.poll_login(host, cmds),
+            ACT_LOGIN_CANCEL => {
+                let return_to = self.cancel_login(host);
+                self.return_from_login(host, return_to, cmds);
+                self.push_ui_refresh(cmds);
+            }
+            ACT_LOGOUT => self.logout(host, cmds),
+            ACT_SYNC_NOW => {
+                if self.credential.is_some() {
+                    self.start_sync(host, cmds);
+                } else if self.persisted.account.is_some() {
+                    self.begin_login(host, cmds);
                 }
             }
             ACT_RESET_DEVICE => {
                 self.persisted.device = None;
                 self.device_reg_cooldown_until_ms = 0;
                 self.save_state(host, true);
+                if self.modal == ModalKind::Settings {
+                    self.modal = ModalKind::None;
+                }
                 cmds.push(HostCommand::CloseModal {
                     id: Some(MODAL_SETTINGS_ID.to_string()),
                 });
@@ -833,7 +970,7 @@ impl HongguoControlPlugin {
             ACT_CLEAR_HISTORY => {
                 self.persisted.history.clear();
                 self.save_state(host, true);
-                cmds.push(playback::show_osd("已清空观看历史"));
+                cmds.push(playback::show_osd("已清空观看记录"));
                 self.push_ui_refresh(cmds);
             }
             other => {
@@ -906,23 +1043,9 @@ impl HongguoControlPlugin {
             );
             self.push_ui_refresh(cmds);
         } else if let Some(series_id) = action_id.strip_prefix(ACT_PREFIX_DRAMA) {
-            self.view.active_tab = NavTab::Episodes;
-            self.view.episode_chunk = 0;
-            if let Some(cached) = self.get_cached_detail(series_id) {
-                self.view.selected_drama = Some(cached);
-                self.view.loading_label = None;
-            } else {
-                self.view.loading_label = Some("加载选集目录".into());
-                self.ensure_device_or_run(
-                    host,
-                    DeviceWork::DetailForSidebar {
-                        series_id: series_id.to_string(),
-                    },
-                    cmds,
-                );
-            }
-            self.push_ui_refresh(cmds);
+            self.open_drama_detail(host, series_id, cmds);
         } else if let Some(series_id) = action_id.strip_prefix(ACT_PREFIX_PLAY_DRAMA) {
+            self.close_library(cmds);
             let title = self.find_drama_title(series_id);
             cmds.push(playback::open_source_entry(
                 SOURCE_ID,
@@ -932,6 +1055,7 @@ impl HongguoControlPlugin {
             ));
         } else if let Some(rest) = action_id.strip_prefix(ACT_PREFIX_PLAY_EP) {
             if let Some((series_id, vid)) = rest.split_once('.') {
+                self.close_library(cmds);
                 let title = self.find_drama_title(series_id);
                 cmds.push(playback::open_source_entry(
                     SOURCE_ID,
@@ -942,19 +1066,16 @@ impl HongguoControlPlugin {
             }
         } else if let Some(chunk_str) = action_id.strip_prefix(ACT_PREFIX_EP_CHUNK) {
             if let Ok(chunk) = chunk_str.parse::<usize>() {
-                self.view.episode_chunk = chunk;
+                if self.modal == ModalKind::Library && self.view.detail_open {
+                    self.view.detail_chunk = chunk;
+                } else {
+                    self.view.episode_chunk = chunk;
+                }
                 self.push_ui_refresh(cmds);
             }
         } else if let Some(series_id) = action_id.strip_prefix(ACT_PREFIX_FAV) {
             let entry = self.build_favorite_entry_for_series(host, series_id);
-            let added = self.persisted.toggle_favorite(entry);
-            self.save_state(host, true);
-            cmds.push(playback::show_osd(if added {
-                "已加入我的追剧"
-            } else {
-                "已移出我的追剧"
-            }));
-            self.push_ui_refresh(cmds);
+            self.toggle_favorite_entry(host, entry, cmds);
         }
     }
 
@@ -967,27 +1088,14 @@ impl HongguoControlPlugin {
         cmds: &mut Vec<HostCommand>,
     ) {
         match modal_id {
-            MODAL_SEARCH_ID => {
-                let query = values
-                    .get("query")
-                    .map(|s| s.trim())
-                    .unwrap_or("")
-                    .to_string();
+            MODAL_LIBRARY_ID => {
+                let query = clean_query(values.get("q").map_or("", String::as_str));
                 if query.is_empty() {
+                    // Shown inline under the search box; it also unlocks the form.
+                    cmds.push(toast("请输入要搜索的剧名"));
                     return;
                 }
-                self.view.search_query = query.clone();
-                self.view.active_tab = NavTab::Search;
-                self.view.search_items.clear();
-                self.view.search_cursor = FeedCursor::default();
-                win.sidebar_open = true;
-                win.sidebar_mode = Some(SidebarTab::Plugins);
-                cmds.push(playback::focus_sidebar(
-                    Some(true),
-                    Some(SidebarTab::Plugins),
-                ));
-                self.start_search_fetch(host, query, 1, FeedTarget::Sidebar { append: false });
-                self.push_ui_refresh(cmds);
+                self.submit_search(host, &query, cmds);
             }
             MODAL_SETTINGS_ID => {
                 if let Some(q) = values.get("quality") {
@@ -1008,7 +1116,20 @@ impl HongguoControlPlugin {
                 if let Some(dp) = values.get("default_portrait") {
                     self.persisted.settings.default_portrait = parse_bool_str(dp);
                 }
+                let prev_cloud_sync = self.persisted.settings.cloud_sync;
+                if let Some(cs) = values.get("cloud_sync") {
+                    self.persisted.settings.cloud_sync = parse_bool_str(cs);
+                }
                 self.save_state(host, true);
+                if self.modal == ModalKind::Settings {
+                    self.modal = ModalKind::None;
+                }
+                cmds.push(HostCommand::CloseModal {
+                    id: Some(MODAL_SETTINGS_ID.to_string()),
+                });
+                if !prev_cloud_sync && self.persisted.settings.cloud_sync {
+                    self.start_sync(host, cmds);
+                }
 
                 if self.persisted.settings.speed_index != prev_speed {
                     cmds.push(playback::set_speed(
@@ -1033,6 +1154,195 @@ impl HongguoControlPlugin {
         }
     }
 
+    /// Esc, the scrim, × or the footer cancel dismissed one of our modals.
+    fn handle_modal_cancel<H: Host>(
+        &mut self,
+        host: &mut H,
+        modal_id: &str,
+        cmds: &mut Vec<HostCommand>,
+    ) {
+        let kind = match modal_id {
+            MODAL_LIBRARY_ID => ModalKind::Library,
+            MODAL_LOGIN_ID => ModalKind::Login,
+            MODAL_SETTINGS_ID => ModalKind::Settings,
+            _ => return,
+        };
+        let showing = self.modal == kind;
+        if showing {
+            self.modal = ModalKind::None;
+        }
+        match kind {
+            ModalKind::Library => {
+                self.view.detail_open = false;
+                self.detail_pending = None;
+            }
+            ModalKind::Login => {
+                // Like the 取消 button: back to the library or settings it was opened from.
+                let return_to = self.cancel_login(host);
+                if showing && matches!(return_to, ModalKind::Library | ModalKind::Settings) {
+                    self.modal = return_to;
+                }
+            }
+            ModalKind::Settings | ModalKind::None => {}
+        }
+        self.push_ui_refresh(cmds);
+    }
+
+    // -----------------------------------------------------------------------
+    // Library & modal navigation
+    // -----------------------------------------------------------------------
+
+    /// Records which modal is up; leaving the login modal ends its attempt.
+    fn set_modal<H: Host>(&mut self, host: &mut H, kind: ModalKind) {
+        if self.modal == ModalKind::Login && kind != ModalKind::Login {
+            self.cancel_login(host);
+        }
+        self.modal = kind;
+    }
+
+    fn show_library<H: Host>(&mut self, host: &mut H, cmds: &mut Vec<HostCommand>) {
+        self.set_modal(host, ModalKind::Library);
+        self.push_ui_refresh(cmds);
+    }
+
+    fn open_settings<H: Host>(&mut self, host: &mut H, cmds: &mut Vec<HostCommand>) {
+        self.set_modal(host, ModalKind::Settings);
+        self.push_ui_refresh(cmds);
+    }
+
+    /// Closes the library before playback starts, so the video is not hidden behind it.
+    fn close_library(&mut self, cmds: &mut Vec<HostCommand>) {
+        if self.modal == ModalKind::Library {
+            self.modal = ModalKind::None;
+            cmds.push(HostCommand::CloseModal {
+                id: Some(MODAL_LIBRARY_ID.to_string()),
+            });
+        }
+        self.view.detail_open = false;
+        self.detail_pending = None;
+    }
+
+    fn switch_tab<H: Host>(&mut self, host: &mut H, tab: NavTab, cmds: &mut Vec<HostCommand>) {
+        self.view.active_tab = tab;
+        self.view.detail_open = false;
+        self.detail_pending = None;
+        self.view.error_banner = None;
+        self.ensure_tab_loaded(host, cmds);
+        self.show_library(host, cmds);
+    }
+
+    /// Starts the first page of the active tab's feed when it has none yet.
+    fn ensure_tab_loaded<H: Host>(&mut self, host: &mut H, cmds: &mut Vec<HostCommand>) {
+        match self.view.active_tab {
+            NavTab::Recommend => {
+                if self.view.home_sections.is_empty() && !self.has_home_fetch_in_flight() {
+                    self.start_web_home(host, None);
+                }
+            }
+            NavTab::Rank => {
+                if self.view.rank_items.is_empty() {
+                    self.start_rank_fetch(
+                        host,
+                        self.view.chart,
+                        FeedCursor::default(),
+                        FeedTarget::Sidebar { append: false },
+                        cmds,
+                    );
+                }
+            }
+            NavTab::Category => {
+                if self.view.category_items.is_empty() {
+                    self.start_category_fetch(
+                        host,
+                        self.view.category,
+                        self.view.selected_theme.clone(),
+                        FeedCursor::default(),
+                        FeedTarget::Sidebar { append: false },
+                        cmds,
+                    );
+                }
+            }
+            NavTab::Search | NavTab::Library => {}
+        }
+    }
+
+    /// Shows a drama's detail page (cover, actions, every episode) in the library.
+    fn open_drama_detail<H: Host>(
+        &mut self,
+        host: &mut H,
+        series_id: &str,
+        cmds: &mut Vec<HostCommand>,
+    ) {
+        self.view.detail_open = true;
+        self.view.error_banner = None;
+        if let Some(cached) = self.get_cached_detail(series_id) {
+            self.view.detail_chunk = self.default_detail_chunk(&cached);
+            self.view.selected_drama = Some(cached);
+            self.detail_pending = None;
+        } else {
+            self.view.selected_drama = None;
+            self.view.detail_chunk = 0;
+            self.detail_pending = Some(series_id.to_string());
+            self.ensure_device_or_run(
+                host,
+                DeviceWork::DetailForSidebar {
+                    series_id: series_id.to_string(),
+                },
+                cmds,
+            );
+        }
+        self.show_library(host, cmds);
+    }
+
+    /// Re-fetches the catalog shown (or awaited) by the library detail page.
+    fn refresh_detail<H: Host>(&mut self, host: &mut H, cmds: &mut Vec<HostCommand>) {
+        let series_id = self.detail_pending.clone().or_else(|| {
+            self.view
+                .selected_drama
+                .as_ref()
+                .map(|d| d.series_id.clone())
+        });
+        self.view.error_banner = None;
+        if let Some(series_id) = series_id {
+            self.detail_pending = Some(series_id.clone());
+            self.ensure_device_or_run(host, DeviceWork::DetailForSidebar { series_id }, cmds);
+        }
+        self.push_ui_refresh(cmds);
+    }
+
+    /// Episode page holding what is playing, else the last watched episode.
+    fn default_detail_chunk(&self, detail: &DramaDetail) -> usize {
+        let vid = self
+            .view
+            .now_playing
+            .as_ref()
+            .filter(|np| np.series_id == detail.series_id)
+            .map(|np| np.vid.as_str())
+            .or_else(|| {
+                self.persisted
+                    .history_for(&detail.series_id)
+                    .map(|h| h.last_vid.as_str())
+            });
+        vid.and_then(|vid| detail.episodes.iter().position(|e| e.vid == vid))
+            .map_or(0, |pos| pos / EPISODE_CHUNK_SIZE)
+    }
+
+    /// Runs a search and shows its results on the library's search tab.
+    fn submit_search<H: Host>(&mut self, host: &mut H, raw: &str, cmds: &mut Vec<HostCommand>) {
+        let query = clean_query(raw);
+        self.view.active_tab = NavTab::Search;
+        self.view.detail_open = false;
+        self.detail_pending = None;
+        self.view.error_banner = None;
+        self.view.search_query = query.clone();
+        if !query.is_empty() {
+            self.view.search_items.clear();
+            self.view.search_cursor = FeedCursor::default();
+            self.start_search_fetch(host, query, 1, FeedTarget::Sidebar { append: false });
+        }
+        self.show_library(host, cmds);
+    }
+
     fn handle_source_entry_action<H: Host>(
         &mut self,
         host: &mut H,
@@ -1055,17 +1365,10 @@ impl HongguoControlPlugin {
         match action_id {
             ENTRY_ACT_FAV_TOGGLE => {
                 let entry = self.build_favorite_entry_for_series(host, series_id);
-                let added = self.persisted.toggle_favorite(entry);
-                self.save_state(host, true);
-                cmds.push(playback::show_osd(if added {
-                    "已加入我的追剧"
-                } else {
-                    "已移出我的追剧"
-                }));
+                self.toggle_favorite_entry(host, entry, cmds);
                 cmds.push(HostCommand::RefreshSource {
                     source_id: SOURCE_ID.to_string(),
                 });
-                self.push_ui_refresh(cmds);
             }
             ENTRY_ACT_PLAY_EP1 => {
                 let title = self.find_drama_title(series_id);
@@ -1102,16 +1405,7 @@ impl HongguoControlPlugin {
 
     fn step_episode(&mut self, delta: i32, cmds: &mut Vec<HostCommand>) {
         if let Some(np) = self.view.now_playing.as_ref()
-            && let Some(detail) = self
-                .view
-                .selected_drama
-                .as_ref()
-                .filter(|d| d.series_id == np.series_id)
-                .or_else(|| {
-                    self.detail_cache
-                        .iter()
-                        .find(|d| d.series_id == np.series_id)
-                })
+            && let Some(detail) = self.playing_detail()
             && let Some(adj) = detail.adjacent_episode(&np.vid, delta)
         {
             let title = format!("{} · 第 {} 集", detail.title, adj.index.max(1));
@@ -1188,7 +1482,6 @@ impl HongguoControlPlugin {
                 .iter()
                 .map(|f| (f.series_id.clone(), f.title.clone()))
                 .collect(),
-            NavTab::Episodes => Vec::new(),
         };
         if !primary.is_empty() {
             return primary;
@@ -1650,6 +1943,9 @@ impl HongguoControlPlugin {
                     Vec::new(),
                 );
             }
+            DeviceWork::Cloud { call, round } => {
+                self.start_cloud_call(host, device, call, round, cmds);
+            }
         }
     }
 
@@ -1685,10 +1981,11 @@ impl HongguoControlPlugin {
                     cmds.push(source_error(request_id, "红果搜索服务暂时不可用"));
                 }
             },
-            DeviceWork::DetailForSidebar { .. } => {
-                self.view.loading_label = None;
-                self.view.error_banner =
-                    Some("匿名设备注册失败，无法拉取剧集目录，请稍后重试".into());
+            DeviceWork::DetailForSidebar { series_id } => {
+                if self.detail_pending.as_deref() == Some(series_id.as_str()) {
+                    self.view.error_banner =
+                        Some("暂时连不上红果服务，剧集目录没有拉取成功，请稍后重试".into());
+                }
                 self.push_ui_refresh(cmds);
             }
             DeviceWork::DetailForBrowse { request_id, .. } => {
@@ -1704,6 +2001,15 @@ impl HongguoControlPlugin {
                 ));
             }
             DeviceWork::Danmaku { .. } => {}
+            DeviceWork::Cloud { round, .. } => {
+                log_warn(cmds, "hongguo cloud: anonymous device session unavailable");
+                self.cloud_call_done(
+                    host,
+                    round,
+                    Some(CloudError::Other("device session unavailable".into())),
+                    cmds,
+                );
+            }
         }
     }
 
@@ -1738,6 +2044,7 @@ impl HongguoControlPlugin {
         binary_raw: bool,
         cancel_request_id: Option<Id>,
     ) -> Result<Id, ErrorCode> {
+        let follow_redirects = !kind.manual_redirects();
         let op_id = if let Some(body) = spec.body {
             let mut blob = host.scoped_blob(&body)?;
             let body_id = blob.id();
@@ -1747,7 +2054,7 @@ impl HongguoControlPlugin {
                 headers: spec.headers,
                 body_handle: Some(body_id),
                 stream_body: false,
-                follow_redirects: true,
+                follow_redirects,
                 timeout_ms: Some(CONTROL_HTTP_TIMEOUT_MS),
                 origin_grant: None,
             })?
@@ -1758,7 +2065,7 @@ impl HongguoControlPlugin {
                 headers: spec.headers,
                 body_handle: None,
                 stream_body: false,
-                follow_redirects: true,
+                follow_redirects,
                 timeout_ms: Some(CONTROL_HTTP_TIMEOUT_MS),
                 origin_grant: None,
             })?
@@ -1782,13 +2089,20 @@ impl HongguoControlPlugin {
     }
 
     fn cancel_request<H: Host>(&mut self, host: &mut H, request_id: Id) {
-        let to_remove: Vec<Id> = self
+        self.close_jobs(host, |job| job.cancel_request_id == Some(request_id));
+        self.pending_after_device
+            .retain(|w| device_work_request_id(w) != Some(request_id));
+    }
+
+    /// Drops in-flight HTTP jobs (and their streams) that match `pred`.
+    fn close_jobs<H: Host>(&mut self, host: &mut H, pred: impl Fn(&PendingHttp) -> bool) {
+        let ops: Vec<Id> = self
             .in_flight_http
             .iter()
-            .filter(|(_, job)| job.cancel_request_id == Some(request_id))
+            .filter(|(_, job)| pred(job))
             .map(|(op, _)| *op)
             .collect();
-        for op in to_remove {
+        for op in ops {
             if let Some(job) = self.in_flight_http.remove(&op) {
                 if let Some(handle) = job.handle {
                     host.close(handle);
@@ -1796,8 +2110,6 @@ impl HongguoControlPlugin {
                 host.close(op);
             }
         }
-        self.pending_after_device
-            .retain(|w| device_work_request_id(w) != Some(request_id));
     }
 
     // -----------------------------------------------------------------------
@@ -1938,33 +2250,33 @@ impl HongguoControlPlugin {
         series_id: String,
         host_idx: usize,
     ) {
+        let awaited = self.detail_pending.as_deref() == Some(series_id.as_str());
         let Some(&api_host) = DETAIL_HOSTS.get(host_idx) else {
-            self.view.loading_label = None;
-            self.view.error_banner = Some("拉取剧集列表失败，请稍后重试".into());
+            if awaited {
+                self.view.error_banner = Some(DETAIL_FAILED_MESSAGE.into());
+            }
             return;
         };
         let now = self.now_ms(host);
         let built = self.with_rng(host, |rng| {
             build_detail_preload_request(device, api_host, &series_id, now, rng)
         });
-        match built {
-            Ok(spec) => {
-                let _ = self.start_http(
-                    host,
-                    spec,
-                    HttpJobKind::DetailForSidebar {
-                        series_id,
-                        host_idx,
-                    },
-                    MAX_API_BODY_BYTES,
-                    false,
-                    None,
-                );
-            }
-            Err(_) => {
-                self.view.loading_label = None;
-                self.view.error_banner = Some("无效的短剧 ID".into());
-            }
+        let started = built.is_ok_and(|spec| {
+            self.start_http(
+                host,
+                spec,
+                HttpJobKind::DetailForSidebar {
+                    series_id,
+                    host_idx,
+                },
+                MAX_API_BODY_BYTES,
+                false,
+                None,
+            )
+            .is_ok()
+        });
+        if !started && awaited {
+            self.view.error_banner = Some(DETAIL_FAILED_MESSAGE.into());
         }
     }
 
@@ -2275,21 +2587,6 @@ impl HongguoControlPlugin {
                     self.start_search_fetch(host, q, 1, FeedTarget::Sidebar { append: false });
                 }
             }
-            NavTab::Episodes => {
-                if let Some(sid) = self
-                    .view
-                    .selected_drama
-                    .as_ref()
-                    .map(|d| d.series_id.clone())
-                {
-                    self.view.loading_label = Some("刷新选集目录".into());
-                    self.ensure_device_or_run(
-                        host,
-                        DeviceWork::DetailForSidebar { series_id: sid },
-                        cmds,
-                    );
-                }
-            }
             NavTab::Library => {}
         }
         self.push_ui_refresh(cmds);
@@ -2371,11 +2668,26 @@ impl HongguoControlPlugin {
                     self.state_load_failed = true;
                 }
             }
+            if self.state_loaded {
+                self.load_credential(host);
+            }
             self.push_ui_refresh(cmds);
             return;
         }
 
         if self.state_write_ops.remove(&operation_id) {
+            return;
+        }
+
+        if let Some(write) = self.secret_write_ops.remove(&operation_id) {
+            let stored = completed::<StoreWrite>(result).is_ok_and(|w| w.stored);
+            self.on_secret_written(host, write, stored, cmds);
+            return;
+        }
+
+        if self.secret_read_op == Some(operation_id) {
+            self.secret_read_op = None;
+            self.on_credential_read(host, result, cmds);
             return;
         }
 
@@ -2391,6 +2703,22 @@ impl HongguoControlPlugin {
                     headers,
                     ..
                 }) => {
+                    if job.kind.manual_redirects() {
+                        // Only the status, `Location` and `Set-Cookie` matter for a login hop.
+                        host.close(stream_handle);
+                        self.on_http_finished(
+                            host,
+                            win,
+                            job.kind,
+                            Ok(HttpDone {
+                                status,
+                                headers,
+                                body: Vec::new(),
+                            }),
+                            cmds,
+                        );
+                        return;
+                    }
                     if !(200..=299).contains(&status) {
                         host.close(stream_handle);
                         self.on_http_finished(
@@ -2593,10 +2921,12 @@ impl HongguoControlPlugin {
                         }
                     }
                     Err(err) => {
+                        log_warn(cmds, format!("hongguo home: {err}"));
                         if let Some(rid) = source_request_id {
-                            cmds.push(source_error(rid, format!("加载红果首页失败：{err}")));
+                            cmds.push(source_error(rid, "红果首页没有加载出来，请稍后重试"));
                         } else {
-                            self.view.error_banner = Some(format!("拉取推荐失败：{err}"));
+                            self.view.error_banner =
+                                Some("推荐没有加载出来，请检查网络后重试".into());
                         }
                     }
                 }
@@ -2632,7 +2962,8 @@ impl HongguoControlPlugin {
                 match parsed {
                     Ok(feed) => self.deliver_rank_feed(chart, feed, target, cmds),
                     Err(err) => {
-                        self.deliver_feed_error(target, &format!("榜单加载失败：{err}"), cmds)
+                        log_warn(cmds, format!("hongguo rank: {err}"));
+                        self.deliver_feed_error(target, "榜单没有加载出来，请稍后重试", cmds)
                     }
                 }
             }
@@ -2675,7 +3006,8 @@ impl HongguoControlPlugin {
                 match parsed {
                     Ok(feed) => self.deliver_category_feed(category, None, feed, target, cmds),
                     Err(err) => {
-                        self.deliver_feed_error(target, &format!("分类加载失败：{err}"), cmds)
+                        log_warn(cmds, format!("hongguo category: {err}"));
+                        self.deliver_feed_error(target, "分类没有加载出来，请稍后重试", cmds)
                     }
                 }
             }
@@ -2716,7 +3048,14 @@ impl HongguoControlPlugin {
                 let parsed = outcome.and_then(|done| parse_app_search_response(&done.body));
                 match parsed {
                     Ok(feed) => self.deliver_search_feed(&query, feed, target, cmds),
-                    Err(err) => self.deliver_feed_error(target, &format!("搜索失败：{err}"), cmds),
+                    Err(err) => {
+                        log_warn(cmds, format!("hongguo search: {err}"));
+                        self.deliver_feed_error(
+                            target,
+                            "搜索没有完成，请稍后重试或换个关键词",
+                            cmds,
+                        )
+                    }
                 }
             }
             HttpJobKind::DetailForSidebar {
@@ -2728,10 +3067,19 @@ impl HongguoControlPlugin {
                 match parsed {
                     Ok(detail) => {
                         self.cache_detail(detail.clone());
-                        self.view.selected_drama = Some(detail);
-                        self.view.episode_chunk = 0;
-                        self.view.loading_label = None;
-                        self.view.error_banner = None;
+                        if self.detail_pending.as_deref() == Some(series_id.as_str()) {
+                            self.detail_pending = None;
+                            let same = self
+                                .view
+                                .selected_drama
+                                .as_ref()
+                                .is_some_and(|d| d.series_id == series_id);
+                            if !same {
+                                self.view.detail_chunk = self.default_detail_chunk(&detail);
+                            }
+                            self.view.selected_drama = Some(detail);
+                            self.view.error_banner = None;
+                        }
                         self.push_ui_refresh(cmds);
                     }
                     Err(err) => {
@@ -2740,10 +3088,12 @@ impl HongguoControlPlugin {
                         {
                             self.start_detail_for_sidebar(host, &dev, series_id, host_idx + 1);
                         } else {
-                            self.view.loading_label = None;
-                            self.view.error_banner = Some(format!("拉取选集失败：{err}"));
-                            self.push_ui_refresh(cmds);
+                            log_warn(cmds, format!("hongguo detail: {err}"));
+                            if self.detail_pending.as_deref() == Some(series_id.as_str()) {
+                                self.view.error_banner = Some(DETAIL_FAILED_MESSAGE.into());
+                            }
                         }
+                        self.push_ui_refresh(cmds);
                     }
                 }
             }
@@ -2780,7 +3130,8 @@ impl HongguoControlPlugin {
                                 cmds,
                             );
                         } else {
-                            cmds.push(source_error(request_id, format!("加载剧集目录失败：{err}")));
+                            log_warn(cmds, format!("hongguo detail: {err}"));
+                            cmds.push(source_error(request_id, DETAIL_FAILED_MESSAGE));
                         }
                     }
                 }
@@ -2871,10 +3222,14 @@ impl HongguoControlPlugin {
                         }
                     }
                     Err(err) => {
-                        cmds.push(source_error(
-                            pipeline.request_id,
-                            format!("解析备用播放地址失败：{err}"),
-                        ));
+                        // Some episodes are published only in ByteDance's bytevc2 codec, which
+                        // the resolver skips; say so in plain words instead of the parser's.
+                        let message = if err.contains("bytevc2") {
+                            "这一集只有暂不支持的 bytevc2 编码，可以先看其他集".to_string()
+                        } else {
+                            format!("解析备用播放地址失败：{err}")
+                        };
+                        cmds.push(source_error(pipeline.request_id, message));
                     }
                 }
             }
@@ -2934,6 +3289,17 @@ impl HongguoControlPlugin {
                         self.push_ui_refresh(cmds);
                     }
                 }
+            }
+            kind @ (HttpJobKind::LoginQr { .. }
+            | HttpJobKind::LoginPoll { .. }
+            | HttpJobKind::LoginHop { .. }
+            | HttpJobKind::AccountInfo { .. }) => {
+                self.on_login_http(host, kind, outcome, cmds);
+            }
+            // Best effort; the local logout already happened.
+            HttpJobKind::Logout => {}
+            HttpJobKind::Cloud { call, round } => {
+                self.on_cloud_finished(host, call, round, outcome, cmds);
             }
         }
     }
@@ -3081,7 +3447,16 @@ impl HongguoControlPlugin {
                     duration_secs,
                     paused: false,
                 });
-                self.view.selected_drama = Some(detail.clone());
+                // The sidebar's episode grid reads the playing catalog from the cache.
+                self.cache_detail(detail.clone());
+                if self
+                    .view
+                    .selected_drama
+                    .as_ref()
+                    .is_some_and(|d| d.series_id == detail.series_id)
+                {
+                    self.view.selected_drama = Some(detail.clone());
+                }
                 if let Some(pos) = detail.episodes.iter().position(|e| e.vid == ep.vid) {
                     self.view.episode_chunk = pos / EPISODE_CHUNK_SIZE;
                 }
@@ -3444,12 +3819,44 @@ impl HongguoControlPlugin {
         }
     }
 
+    /// Re-sends the sidebar, badges, toolbar and the open modal. The host ignores a modal whose
+    /// content did not change, and keeps what the user typed or toggled in one that did.
     fn push_ui_refresh(&self, cmds: &mut Vec<HostCommand>) {
         cmds.push(HostCommand::SetSidebar {
-            panel: Some(Box::new(build_sidebar(&self.persisted, &self.view))),
+            panel: Some(Box::new(build_sidebar(
+                &self.persisted,
+                &self.view,
+                self.playing_detail(),
+            ))),
         });
         cmds.push(set_statuses(build_statuses(&self.persisted, &self.view)));
         cmds.push(set_toolbar(build_toolbar(&self.persisted, &self.view)));
+        let modal = match self.modal {
+            ModalKind::Library => Some(build_library_modal(&self.persisted, &self.view)),
+            ModalKind::Login => self.view.login.as_ref().map(build_login_modal),
+            ModalKind::Settings => Some(build_settings_modal(&self.persisted, &self.view)),
+            ModalKind::None => None,
+        };
+        if let Some(modal) = modal {
+            cmds.push(HostCommand::OpenModal {
+                modal: Box::new(modal),
+            });
+        }
+    }
+
+    /// Catalog of the drama that is playing (cover and episode grid in the sidebar).
+    fn playing_detail(&self) -> Option<&DramaDetail> {
+        let sid = self.view.now_playing.as_ref()?.series_id.as_str();
+        self.detail_cache
+            .iter()
+            .rev()
+            .find(|d| d.series_id == sid)
+            .or_else(|| {
+                self.view
+                    .selected_drama
+                    .as_ref()
+                    .filter(|d| d.series_id == sid)
+            })
     }
 
     fn record_now_playing_watched<H: Host>(&mut self, host: &mut H) {
@@ -3558,6 +3965,7 @@ impl HongguoControlPlugin {
                 vertical: d.vertical,
                 episode_count: d.total_episodes(),
                 added_at_ms: now,
+                synced: false,
             };
         }
         if let Some(np) = self
@@ -3573,6 +3981,7 @@ impl HongguoControlPlugin {
                 vertical: np.vertical,
                 episode_count: np.episode_count,
                 added_at_ms: now,
+                synced: false,
             };
         }
         for summary in self
@@ -3592,6 +4001,7 @@ impl HongguoControlPlugin {
                     vertical: summary.vertical.unwrap_or(true),
                     episode_count: summary.episode_count,
                     added_at_ms: now,
+                    synced: false,
                 };
             }
         }
@@ -3603,6 +4013,7 @@ impl HongguoControlPlugin {
                 vertical: h.vertical,
                 episode_count: h.episode_count,
                 added_at_ms: now,
+                synced: false,
             };
         }
         FavoriteEntry {
@@ -3612,6 +4023,7 @@ impl HongguoControlPlugin {
             vertical: true,
             episode_count: 0,
             added_at_ms: now,
+            synced: false,
         }
     }
 }
@@ -3619,6 +4031,28 @@ impl HongguoControlPlugin {
 // ---------------------------------------------------------------------------
 // Module-private helpers
 // ---------------------------------------------------------------------------
+
+/// Sends a diagnostic line to the host log (redacted and rate-limited there). Never pass
+/// cookies, tokens or other credentials.
+fn log_warn(cmds: &mut Vec<HostCommand>, message: impl Into<String>) {
+    cmds.push(HostCommand::Log {
+        level: LogLevel::Warn,
+        message: message.into(),
+    });
+}
+
+/// Search box text as sent to the catalog: one trimmed line of at most 64 characters.
+fn clean_query(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_SEARCH_QUERY_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
 
 fn source_error(request_id: Id, message: impl Into<String>) -> HostCommand {
     HostCommand::SourceError {
@@ -3641,7 +4075,9 @@ fn device_work_request_id(work: &DeviceWork) -> Option<Id> {
         | DeviceWork::AppSearch { target, .. } => target_request_id(target),
         DeviceWork::DetailForBrowse { request_id, .. } => Some(*request_id),
         DeviceWork::Resolve(pipeline) => Some(pipeline.request_id),
-        DeviceWork::DetailForSidebar { .. } | DeviceWork::Danmaku { .. } => None,
+        DeviceWork::DetailForSidebar { .. }
+        | DeviceWork::Danmaku { .. }
+        | DeviceWork::Cloud { .. } => None,
     }
 }
 
@@ -4010,7 +4446,7 @@ mod tests {
             .unwrap();
         assert!(cmds.iter().any(|c| matches!(
             c,
-            HostCommand::OpenModal { modal } if modal.id == MODAL_SEARCH_ID
+            HostCommand::OpenModal { modal } if modal.id == MODAL_LIBRARY_ID
         )));
 
         let cmds = plugin
@@ -5081,5 +5517,723 @@ mod tests {
         raw.push(raw0);
         raw.extend_from_slice(&enc);
         STANDARD.encode(raw)
+    }
+    // -----------------------------------------------------------------------
+    // Library navigation, QR login and cloud favorites
+    // -----------------------------------------------------------------------
+
+    const SESSION_COOKIE: &str = "sess-7Hq2Lx9";
+    const CSRF_COOKIE: &str = "csrf-K3v8Pz1";
+    const QR_TOKEN: &str = "qrtok-5Rw1";
+
+    struct HttpCall {
+        op: Id,
+        url: String,
+        headers: Vec<(String, String)>,
+        follow_redirects: bool,
+        body: Option<String>,
+    }
+
+    fn send(
+        plugin: &mut HongguoPlugin,
+        host: &mut DualTestHost,
+        gen0: Generation,
+        event: HostEvent<Value>,
+    ) -> Vec<HostCommand> {
+        plugin.on_event(scoped_event(1, gen0, event), host).unwrap()
+    }
+
+    fn action(id: &str) -> HostEvent<Value> {
+        HostEvent::Action {
+            id: id.into(),
+            value: None,
+            snapshot: None,
+        }
+    }
+
+    fn command(id: &str) -> HostEvent<Value> {
+        HostEvent::Command {
+            id: id.into(),
+            snapshot: None,
+        }
+    }
+
+    fn submit(id: &str, pairs: &[(&str, &str)]) -> HostEvent<Value> {
+        HostEvent::ModalSubmit {
+            id: id.into(),
+            values: pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        }
+    }
+
+    fn opens_modal(cmds: &[HostCommand], id: &str) -> bool {
+        cmds.iter()
+            .any(|c| matches!(c, HostCommand::OpenModal { modal } if modal.id == id))
+    }
+
+    fn closes_modal(cmds: &[HostCommand], id: &str) -> bool {
+        cmds.iter()
+            .any(|c| matches!(c, HostCommand::CloseModal { id: Some(closed) } if closed == id))
+    }
+
+    fn toasts(cmds: &[HostCommand]) -> Vec<String> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                HostCommand::ShowToast { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn count_http(host: &DualTestHost, needle: &str) -> usize {
+        host.inner
+            .tasks
+            .iter()
+            .filter(|(_, t)| matches!(t, Task::HttpStart { url, .. } if url.contains(needle)))
+            .count()
+    }
+
+    /// Takes the queued `HttpStart` whose URL contains `needle`.
+    fn take_http(host: &mut DualTestHost, needle: &str) -> HttpCall {
+        let idx = host
+            .inner
+            .tasks
+            .iter()
+            .position(|(_, t)| matches!(t, Task::HttpStart { url, .. } if url.contains(needle)))
+            .unwrap_or_else(|| panic!("no HttpStart for {needle}"));
+        let Some((
+            op,
+            Task::HttpStart {
+                url,
+                headers,
+                follow_redirects,
+                body_handle,
+                ..
+            },
+        )) = host.inner.tasks.remove(idx)
+        else {
+            unreachable!()
+        };
+        let body = body_handle
+            .and_then(|h| host.recorded_blobs.get(&h))
+            .map(|b| String::from_utf8_lossy(b).into_owned());
+        HttpCall {
+            op,
+            url,
+            headers,
+            follow_redirects,
+            body,
+        }
+    }
+
+    fn cookie_header(call: &HttpCall) -> &str {
+        call.headers
+            .iter()
+            .find(|(k, _)| k == "Cookie")
+            .map_or("", |(_, v)| v.as_str())
+    }
+
+    /// Delivers only a response head: login hops never read a body.
+    fn deliver_http_head(
+        plugin: &mut HongguoPlugin,
+        host: &mut DualTestHost,
+        gen0: Generation,
+        op_id: Id,
+        status: u16,
+        headers: Vec<(String, String)>,
+    ) -> Vec<HostCommand> {
+        let event = completed_ok(
+            op_id,
+            json!({
+                "state": "response",
+                "stream_handle": Id(8000 + op_id.0),
+                "status": status,
+                "url": "https://hongguoduanju.com/",
+                "headers": headers,
+                "written": null
+            }),
+        );
+        send(plugin, host, gen0, event)
+    }
+
+    fn take_secret_write(host: &mut DualTestHost) -> (Id, Option<String>) {
+        let idx = host
+            .inner
+            .tasks
+            .iter()
+            .position(|(_, t)| matches!(t, Task::SecretWrite { .. }))
+            .expect("expected SecretWrite");
+        let Some((op, Task::SecretWrite { bucket, key, value })) = host.inner.tasks.remove(idx)
+        else {
+            unreachable!()
+        };
+        assert!(matches!(bucket, CredentialBucket::Plugin));
+        assert_eq!(key, ACCOUNT_SECRET_KEY);
+        (op, value)
+    }
+
+    fn login_stage(plugin: &HongguoPlugin) -> LoginStage {
+        plugin
+            .control
+            .view
+            .login
+            .as_ref()
+            .expect("login view")
+            .stage
+    }
+
+    fn test_device() -> DeviceSession {
+        DeviceSession {
+            device_id: "3427596767620026".into(),
+            install_id: "3427596767624122".into(),
+            cdid: "00000000-0000-4000-8000-000000000001".into(),
+            cookie: "store-region=cn-bj".into(),
+            created_at_ms: 1_796_800_000_000,
+            sticky_video_tab_host: None,
+            sticky_host_until_ms: 0,
+        }
+    }
+
+    fn logged_in_plugin() -> (HongguoPlugin, DualTestHost, Generation) {
+        let (mut plugin, mut host, gen0) = boot_control_plugin();
+        plugin.control.persisted.device = Some(test_device());
+        plugin.control.persisted.account = Some(AccountProfile {
+            uid: "42".into(),
+            name: "小红".into(),
+            logged_in_at_ms: 1,
+        });
+        plugin.control.credential = Some(StoredCredential {
+            uid: "42".into(),
+            cookie: format!("sessionid={SESSION_COOKIE}"),
+            token: None,
+        });
+        plugin.control.view.cloud.ready = true;
+        let _ = host.inner.take_all_tasks();
+        (plugin, host, gen0)
+    }
+
+    /// Runs a QR login from the 扫码登录 button up to the secret-store write of the credential.
+    fn login_until_secret_write(
+        plugin: &mut HongguoPlugin,
+        host: &mut DualTestHost,
+        gen0: Generation,
+        seen: &mut Vec<HostCommand>,
+    ) -> Id {
+        let cmds = send(plugin, host, gen0, action(ACT_LOGIN));
+        assert!(opens_modal(&cmds, MODAL_LOGIN_ID));
+        seen.extend(cmds);
+        let qr = take_http(host, "/passport/web/get_qrcode/");
+        assert!(cookie_header(&qr).is_empty());
+        let png = STANDARD.encode(crate::account::qr::tests::sample_qr_png());
+        let body = format!(
+            r#"{{"data":{{"token":"{QR_TOKEN}","qrcode":"data:image/png;base64,{png}","error_code":0}},"message":"success"}}"#
+        );
+        seen.extend(deliver_http_response(
+            plugin,
+            host,
+            gen0,
+            qr.op,
+            200,
+            vec![(
+                "set-cookie".into(),
+                format!("passport_csrf_token={CSRF_COOKIE}; Path=/"),
+            )],
+            body.as_bytes(),
+            true,
+        ));
+        assert_eq!(login_stage(plugin), LoginStage::Waiting);
+        assert_eq!(
+            plugin.control.view.login.as_ref().unwrap().qr_rows.len(),
+            21
+        );
+
+        // The modal timer polls with the token and the jar; ticks never stack polls.
+        seen.extend(send(plugin, host, gen0, action(ACT_LOGIN_POLL)));
+        seen.extend(send(plugin, host, gen0, action(ACT_LOGIN_POLL)));
+        assert_eq!(count_http(host, "check_qrconnect"), 1);
+        let poll = take_http(host, "check_qrconnect");
+        assert!(poll.url.contains(&format!("token={QR_TOKEN}")));
+        assert!(cookie_header(&poll).contains(CSRF_COOKIE));
+        seen.extend(deliver_http_response(
+            plugin,
+            host,
+            gen0,
+            poll.op,
+            200,
+            vec![],
+            br#"{"data":{"status":"2"},"message":"success"}"#,
+            true,
+        ));
+        assert_eq!(login_stage(plugin), LoginStage::Scanned);
+
+        seen.extend(send(plugin, host, gen0, action(ACT_LOGIN_POLL)));
+        let poll = take_http(host, "check_qrconnect");
+        seen.extend(deliver_http_response(
+            plugin,
+            host,
+            gen0,
+            poll.op,
+            200,
+            vec![],
+            br#"{"data":{"status":"3","redirect_url":"https://hongguoduanju.com/passport/sso/cb/?ticket=t9"},"message":"success"}"#,
+            true,
+        ));
+        assert_eq!(login_stage(plugin), LoginStage::Confirming);
+
+        // Redirects are followed by hand, so every hop's Set-Cookie lands in the jar.
+        let hop = take_http(host, "/passport/sso/cb/?ticket=t9");
+        assert!(!hop.follow_redirects);
+        seen.extend(deliver_http_head(
+            plugin,
+            host,
+            gen0,
+            hop.op,
+            302,
+            vec![
+                (
+                    "set-cookie".into(),
+                    format!("sessionid={SESSION_COOKIE}; Path=/; Domain=.hongguoduanju.com"),
+                ),
+                ("location".into(), "/".into()),
+            ],
+        ));
+        let hop = take_http(host, "https://hongguoduanju.com/");
+        assert_eq!(hop.url, "https://hongguoduanju.com/");
+        assert!(!hop.follow_redirects);
+        assert!(cookie_header(&hop).contains(SESSION_COOKIE));
+        seen.extend(deliver_http_head(plugin, host, gen0, hop.op, 200, vec![]));
+
+        let info = take_http(host, "/passport/account/info/v2/");
+        assert!(cookie_header(&info).contains(SESSION_COOKIE));
+        seen.extend(deliver_http_response(
+            plugin,
+            host,
+            gen0,
+            info.op,
+            200,
+            vec![],
+            r#"{"data":{"user_id_str":"42","name":"小红"},"message":"success"}"#.as_bytes(),
+            true,
+        ));
+
+        // The credential goes to the secret store; nothing is committed before the host stored it.
+        let (op, value) = take_secret_write(host);
+        assert!(value.as_deref().is_some_and(|v| v.contains(SESSION_COOKIE)));
+        assert!(plugin.control.persisted.account.is_none());
+        assert!(plugin.control.credential.is_none());
+        op
+    }
+
+    #[test]
+    fn qr_login_follows_redirects_and_keeps_the_credential_out_of_plugin_state() {
+        let (mut plugin, mut host, gen0) = boot_control_plugin();
+        plugin.control.persisted.settings.cloud_sync = false;
+        let mut seen = send(&mut plugin, &mut host, gen0, command(CMD_LIBRARY));
+        assert!(opens_modal(&seen, MODAL_LIBRARY_ID));
+        let _ = host.inner.take_all_tasks();
+
+        let op = login_until_secret_write(&mut plugin, &mut host, gen0, &mut seen);
+        let cmds = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            completed_ok(op, json!({ "stored": true, "revision": "2" })),
+        );
+        assert!(opens_modal(&cmds, MODAL_LIBRARY_ID), "back to the library");
+        assert_eq!(toasts(&cmds), vec!["已登录红果账号".to_string()]);
+        seen.extend(cmds);
+        assert_eq!(plugin.control.modal, ModalKind::Library);
+        assert!(plugin.control.view.login.is_none());
+        assert!(plugin.control.credential.is_some());
+        assert_eq!(
+            plugin
+                .control
+                .persisted
+                .account
+                .as_ref()
+                .map(|a| a.uid.as_str()),
+            Some("42")
+        );
+
+        // Plugin state keeps the profile only; no state write or command carries a secret.
+        let writes: Vec<String> = host
+            .inner
+            .tasks
+            .iter()
+            .filter_map(|(_, t)| match t {
+                Task::StateWrite { value: Some(v), .. } => Some(v.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(writes.iter().any(|v| v.contains("小红")));
+        let leaks = |s: &str| {
+            [SESSION_COOKIE, CSRF_COOKIE, QR_TOKEN]
+                .iter()
+                .any(|x| s.contains(x))
+        };
+        assert!(!writes.iter().any(|v| leaks(v)));
+        assert!(!seen.iter().any(|c| leaks(&format!("{c:?}"))));
+
+        // Logout keeps local data, clears the secret and ends the web session best-effort.
+        let cmds = send(&mut plugin, &mut host, gen0, action(ACT_LOGOUT));
+        assert_eq!(
+            toasts(&cmds),
+            vec!["已退出红果账号，本机的收藏和观看记录都还在".to_string()]
+        );
+        assert!(plugin.control.persisted.account.is_none());
+        assert!(plugin.control.credential.is_none());
+        assert_eq!(take_secret_write(&mut host).1, None);
+        assert!(!take_http(&mut host, "/passport/web/logout/").follow_redirects);
+    }
+
+    #[test]
+    fn login_cancelled_while_saving_removes_the_stored_credential() {
+        let (mut plugin, mut host, gen0) = boot_control_plugin();
+        plugin.control.persisted.settings.cloud_sync = false;
+        let op = login_until_secret_write(&mut plugin, &mut host, gen0, &mut Vec::new());
+
+        let _ = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            HostEvent::ModalCancel {
+                id: MODAL_LOGIN_ID.into(),
+            },
+        );
+        assert_eq!(plugin.control.modal, ModalKind::None);
+        assert!(plugin.control.view.login.is_none());
+        let _ = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            completed_ok(op, json!({ "stored": true, "revision": "2" })),
+        );
+        assert!(plugin.control.persisted.account.is_none());
+        assert!(plugin.control.credential.is_none());
+        assert_eq!(
+            take_secret_write(&mut host).1,
+            None,
+            "the orphan is removed"
+        );
+    }
+
+    #[test]
+    fn login_cancel_returns_to_the_modal_it_was_opened_from() {
+        let (mut plugin, mut host, gen0) = boot_control_plugin();
+        let _ = send(&mut plugin, &mut host, gen0, command(CMD_SETTINGS));
+        let cmds = send(&mut plugin, &mut host, gen0, action(ACT_LOGIN));
+        assert!(opens_modal(&cmds, MODAL_LOGIN_ID));
+        assert_eq!(count_http(&host, "/passport/web/get_qrcode/"), 1);
+
+        // Esc on the QR modal goes back to settings and drops the attempt's requests.
+        let cmds = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            HostEvent::ModalCancel {
+                id: MODAL_LOGIN_ID.into(),
+            },
+        );
+        assert!(opens_modal(&cmds, MODAL_SETTINGS_ID));
+        assert_eq!(plugin.control.modal, ModalKind::Settings);
+        assert!(plugin.control.login.is_none());
+        assert!(
+            plugin
+                .control
+                .in_flight_http
+                .values()
+                .all(|j| !j.kind.is_login())
+        );
+
+        // The 取消 button from a login opened without a modal just closes it.
+        let _ = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            HostEvent::ModalCancel {
+                id: MODAL_SETTINGS_ID.into(),
+            },
+        );
+        let _ = send(&mut plugin, &mut host, gen0, action(ACT_LOGIN));
+        let cmds = send(&mut plugin, &mut host, gen0, action(ACT_LOGIN_CANCEL));
+        assert!(closes_modal(&cmds, MODAL_LOGIN_ID));
+        assert_eq!(plugin.control.modal, ModalKind::None);
+    }
+
+    #[test]
+    fn favorites_mirror_to_the_bookshelf_until_the_login_expires() {
+        let (mut plugin, mut host, gen0) = logged_in_plugin();
+        let fav = format!("{ACT_PREFIX_FAV}7001");
+        let ack = br#"{"code":0,"message":"success","data":{}}"#;
+
+        let cmds = send(&mut plugin, &mut host, gen0, action(&fav));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, HostCommand::ShowOsd { message } if message == "已收藏"))
+        );
+        let call = take_http(&mut host, "/bookshelf/video/update/");
+        assert!(cookie_header(&call).contains(SESSION_COOKIE));
+        let body = call.body.unwrap_or_default();
+        assert!(body.contains(r#""book_id":"7001""#));
+        assert!(body.contains(r#""video_shelf_operate_type":0"#));
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            call.op,
+            200,
+            vec![],
+            ack,
+            true,
+        );
+        assert!(
+            plugin
+                .control
+                .persisted
+                .favorites
+                .iter()
+                .any(|f| f.series_id == "7001" && f.synced)
+        );
+
+        // Removing a synced favorite removes it from the bookshelf too.
+        let _ = send(&mut plugin, &mut host, gen0, action(&fav));
+        assert_eq!(
+            plugin.control.persisted.pending_unfavorites,
+            vec!["7001".to_string()]
+        );
+        let call = take_http(&mut host, "/bookshelf/video/update/");
+        assert!(
+            call.body
+                .unwrap_or_default()
+                .contains(r#""video_shelf_operate_type":1"#)
+        );
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            call.op,
+            200,
+            vec![],
+            ack,
+            true,
+        );
+        assert!(plugin.control.persisted.pending_unfavorites.is_empty());
+
+        // An expired login asks for a new scan and pauses uploads; local favorites stay.
+        let _ = send(&mut plugin, &mut host, gen0, action(&fav));
+        let call = take_http(&mut host, "/bookshelf/video/update/");
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            call.op,
+            200,
+            vec![],
+            br#"{"code":101144,"message":"need login"}"#,
+            true,
+        );
+        assert!(plugin.control.view.cloud.relogin);
+        assert_eq!(
+            plugin.control.view.cloud.error.as_deref(),
+            Some(RELOGIN_MESSAGE)
+        );
+        assert!(plugin.control.persisted.is_favorite("7001"));
+        let _ = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            action(&format!("{ACT_PREFIX_FAV}7002")),
+        );
+        assert!(plugin.control.persisted.is_favorite("7002"));
+        assert_eq!(count_http(&host, "/bookshelf/"), 0);
+    }
+
+    #[test]
+    fn sync_round_merges_cloud_lists_then_uploads_local_favorites() {
+        let (mut plugin, mut host, gen0) = logged_in_plugin();
+        plugin.control.persisted.toggle_favorite(FavoriteEntry {
+            series_id: "1001".into(),
+            title: "本机收藏".into(),
+            cover: "https://p3-novel.byteimg.com/novel-pic/local.image".into(),
+            ..Default::default()
+        });
+
+        let _ = send(&mut plugin, &mut host, gen0, action(ACT_SYNC_NOW));
+        assert!(plugin.control.view.cloud.syncing);
+        let shelf = take_http(&mut host, "/bookshelf/video/list/");
+        let history = take_http(&mut host, "/read_history/list/");
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            history.op,
+            200,
+            vec![],
+            r#"{"code":0,"data":{"has_more":false,"data_list":[{"book_id_str":"3003","book_name":"云端在看","episode_cnt":40,"vid":"3003901","vid_index":5,"read_timestamp_ms":1796800000000,"is_delete":false}]}}"#.as_bytes(),
+            true,
+        );
+        assert!(plugin.control.persisted.history_for("3003").is_some());
+        assert!(
+            plugin.control.view.cloud.syncing,
+            "the bookshelf is still loading"
+        );
+
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            shelf.op,
+            200,
+            vec![],
+            br#"{"code":0,"message":"success","data":{"video_shelf_info":[{"series_id":"2002","collect_time":1796800000}]}}"#,
+            true,
+        );
+        assert!(plugin.control.persisted.is_favorite("2002"));
+        assert!(
+            plugin.control.view.cloud.syncing,
+            "uploads and metadata still run"
+        );
+        let upload = take_http(&mut host, "/bookshelf/video/update/");
+        assert!(
+            upload
+                .body
+                .unwrap_or_default()
+                .contains(r#""book_id":"1001""#)
+        );
+        let meta = take_http(&mut host, "/multi_video_detail/preload/");
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            upload.op,
+            200,
+            vec![],
+            br#"{"code":0,"data":{}}"#,
+            true,
+        );
+        assert!(plugin.control.persisted.favorites.iter().all(|f| f.synced));
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            meta.op,
+            200,
+            vec![],
+            r#"{"code":0,"data":{"2002":{"video_data":{"series_title":"云端剧","series_cover":"https://p3-novel.byteimg.com/novel-pic/c.image","episode_cnt":80,"vertical":true}}}}"#.as_bytes(),
+            true,
+        );
+        let imported = plugin
+            .control
+            .persisted
+            .favorites
+            .iter()
+            .find(|f| f.series_id == "2002")
+            .unwrap();
+        assert_eq!(imported.title, "云端剧");
+        assert!(
+            !plugin.control.view.cloud.syncing,
+            "the round ends with its last call"
+        );
+        assert!(plugin.control.view.cloud.error.is_none());
+        assert!(plugin.control.persisted.last_cloud_sync_ms > 0);
+    }
+
+    #[test]
+    fn library_search_detail_play_and_dismissal() {
+        let (mut plugin, mut host, gen0) = boot_control_plugin();
+        plugin.control.persisted.device = Some(test_device());
+
+        let cmds = send(&mut plugin, &mut host, gen0, command(CMD_SEARCH));
+        assert!(opens_modal(&cmds, MODAL_LIBRARY_ID));
+        assert_eq!(plugin.control.view.active_tab, NavTab::Search);
+        let _ = host.inner.take_all_tasks();
+
+        // An empty query is answered inline under the box and starts nothing.
+        let cmds = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            submit(MODAL_LIBRARY_ID, &[("q", "  \n ")]),
+        );
+        assert_eq!(toasts(&cmds), vec!["请输入要搜索的剧名".to_string()]);
+        assert!(host.inner.tasks.is_empty());
+
+        // A query is cleaned to one line and searched on the search tab.
+        let cmds = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            submit(MODAL_LIBRARY_ID, &[("q", "  霸道\t总裁  ")]),
+        );
+        assert!(opens_modal(&cmds, MODAL_LIBRARY_ID));
+        assert_eq!(plugin.control.view.search_query, "霸道 总裁");
+        assert!(
+            host.inner
+                .tasks
+                .iter()
+                .any(|(_, t)| matches!(t, Task::HttpStart { .. }))
+        );
+        let _ = host.inner.take_all_tasks();
+
+        // A drama opens its detail page in the library and waits for its catalog.
+        let cmds = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            action(&format!("{ACT_PREFIX_DRAMA}7001")),
+        );
+        assert!(opens_modal(&cmds, MODAL_LIBRARY_ID));
+        assert!(plugin.control.view.detail_open);
+        assert_eq!(plugin.control.detail_pending.as_deref(), Some("7001"));
+        assert!(
+            host.inner
+                .tasks
+                .iter()
+                .any(|(_, t)| matches!(t, Task::HttpStart { .. }))
+        );
+
+        // Playing an episode closes the library so the video is visible.
+        let cmds = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            action(&format!("{ACT_PREFIX_PLAY_EP}7001.8001")),
+        );
+        assert!(closes_modal(&cmds, MODAL_LIBRARY_ID));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, HostCommand::OpenSourceEntry { .. }))
+        );
+        assert_eq!(plugin.control.modal, ModalKind::None);
+        assert!(plugin.control.detail_pending.is_none());
+
+        // Esc closes the library.
+        let _ = send(&mut plugin, &mut host, gen0, command(CMD_LIBRARY));
+        let cmds = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            HostEvent::ModalCancel {
+                id: MODAL_LIBRARY_ID.into(),
+            },
+        );
+        assert!(!opens_modal(&cmds, MODAL_LIBRARY_ID));
+        assert_eq!(plugin.control.modal, ModalKind::None);
+
+        // Settings close themselves after saving.
+        let cmds = send(&mut plugin, &mut host, gen0, command(CMD_SETTINGS));
+        assert!(opens_modal(&cmds, MODAL_SETTINGS_ID));
+        let cmds = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            submit(MODAL_SETTINGS_ID, &[("cloud_sync", "false")]),
+        );
+        assert!(closes_modal(&cmds, MODAL_SETTINGS_ID));
+        assert!(!opens_modal(&cmds, MODAL_SETTINGS_ID));
+        assert_eq!(plugin.control.modal, ModalKind::None);
+        assert!(!plugin.control.persisted.settings.cloud_sync);
     }
 }

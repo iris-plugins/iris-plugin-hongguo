@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::presets::{
-    ACT_TAB_CATEGORY, ACT_TAB_EPISODES, ACT_TAB_LIBRARY, ACT_TAB_RANK, ACT_TAB_RECOMMEND,
-    ACT_TAB_SEARCH, SPEED_STEPS, speed_at,
+    ACT_TAB_CATEGORY, ACT_TAB_LIBRARY, ACT_TAB_RANK, ACT_TAB_RECOMMEND, ACT_TAB_SEARCH,
+    SPEED_STEPS, speed_at,
 };
 
 /// Current persisted state schema version.
@@ -22,6 +22,9 @@ pub const MAX_HISTORY_ENTRIES: usize = 60;
 
 /// Maximum favorited dramas retained in persistent storage.
 pub const MAX_FAVORITE_ENTRIES: usize = 100;
+
+/// Maximum pending cloud favorite removals remembered while offline / logged out.
+pub const MAX_PENDING_UNFAVORITES: usize = 100;
 
 /// Maximum watched episode indices stored per history item.
 pub const MAX_WATCHED_INDICES_PER_HISTORY: usize = 120;
@@ -100,7 +103,7 @@ impl QualityPref {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Auto => "自动最高画质（推荐）",
+            Self::Auto => "自动画质",
             Self::P1080 => "1080p 超清",
             Self::P720 => "720p 高清",
             Self::P540 => "540p 标清",
@@ -207,7 +210,7 @@ impl CategorySlug {
     }
 }
 
-/// Active tab inside the Hongguo sidebar workbench.
+/// Active tab inside the Hongguo library modal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NavTab {
@@ -216,17 +219,15 @@ pub enum NavTab {
     Rank,
     Category,
     Search,
-    Episodes,
     Library,
 }
 
 impl NavTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Recommend,
         Self::Rank,
         Self::Category,
         Self::Search,
-        Self::Episodes,
         Self::Library,
     ];
 
@@ -236,8 +237,7 @@ impl NavTab {
             Self::Rank => "榜单",
             Self::Category => "分类",
             Self::Search => "搜索",
-            Self::Episodes => "选集",
-            Self::Library => "追剧",
+            Self::Library => "我的",
         }
     }
 
@@ -247,10 +247,18 @@ impl NavTab {
             Self::Rank => ACT_TAB_RANK,
             Self::Category => ACT_TAB_CATEGORY,
             Self::Search => ACT_TAB_SEARCH,
-            Self::Episodes => ACT_TAB_EPISODES,
             Self::Library => ACT_TAB_LIBRARY,
         }
     }
+}
+
+/// Sub-list shown inside the library modal's 「我的」 tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MineSub {
+    #[default]
+    Favorites,
+    History,
 }
 
 /// Compact drama card returned by home sections, rankings, categories, and search.
@@ -388,6 +396,8 @@ pub struct FavoriteEntry {
     pub vertical: bool,
     pub episode_count: u32,
     pub added_at_ms: u64,
+    /// `true` once this favorite is known to exist on the logged-in account's cloud bookshelf.
+    pub synced: bool,
 }
 
 impl FavoriteEntry {
@@ -395,6 +405,32 @@ impl FavoriteEntry {
         self.title = truncate_utf8(&self.title, MAX_STORED_TITLE_BYTES);
         self.cover = truncate_utf8(&self.cover, MAX_STORED_COVER_BYTES);
     }
+}
+
+/// Non-secret profile of the logged-in Hongguo account (cookies live in the host secret store).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccountProfile {
+    pub uid: String,
+    pub name: String,
+    pub logged_in_at_ms: u64,
+}
+
+impl AccountProfile {
+    fn normalize(&mut self) {
+        self.name = truncate_utf8(&self.name, 96);
+        self.uid = truncate_utf8(&self.uid, 32);
+    }
+}
+
+/// Cloud bookshelf metadata used to fill in favorites imported from the account.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeriesMeta {
+    pub series_id: String,
+    pub title: String,
+    pub cover: String,
+    pub episode_count: u32,
+    pub vertical: Option<bool>,
 }
 
 /// User-configurable plugin settings persisted across sessions.
@@ -406,6 +442,8 @@ pub struct PluginSettings {
     pub speed_index: usize,
     pub default_portrait: bool,
     pub auto_next: bool,
+    /// Upload watch progress to the logged-in Hongguo account.
+    pub cloud_sync: bool,
 }
 
 impl Default for PluginSettings {
@@ -416,6 +454,7 @@ impl Default for PluginSettings {
             speed_index: 0,
             default_portrait: true,
             auto_next: true,
+            cloud_sync: true,
         }
     }
 }
@@ -443,6 +482,10 @@ pub struct PluginPersistedState {
     pub settings: PluginSettings,
     pub favorites: Vec<FavoriteEntry>,
     pub history: Vec<HistoryEntry>,
+    pub account: Option<AccountProfile>,
+    /// Favorites removed locally that may still exist on the cloud bookshelf.
+    pub pending_unfavorites: Vec<String>,
+    pub last_cloud_sync_ms: u64,
 }
 
 impl Default for PluginPersistedState {
@@ -453,6 +496,9 @@ impl Default for PluginPersistedState {
             settings: PluginSettings::default(),
             favorites: Vec::new(),
             history: Vec::new(),
+            account: None,
+            pending_unfavorites: Vec::new(),
+            last_cloud_sync_ms: 0,
         }
     }
 }
@@ -464,6 +510,9 @@ impl PluginPersistedState {
     }
 
     /// Toggles `entry.series_id` in favorites, returning `true` if now favorited.
+    ///
+    /// Removing a favorite that is known to be on the cloud bookshelf remembers it in
+    /// [`Self::pending_unfavorites`] so a later cloud merge cannot bring it back.
     pub fn toggle_favorite(&mut self, mut entry: FavoriteEntry) -> bool {
         if entry.series_id.trim().is_empty() {
             return false;
@@ -473,13 +522,166 @@ impl PluginPersistedState {
             .iter()
             .position(|f| f.series_id == entry.series_id)
         {
-            self.favorites.remove(pos);
+            let removed = self.favorites.remove(pos);
+            if removed.synced {
+                self.remember_unfavorite(&removed.series_id);
+            }
             false
         } else {
+            entry.synced = false;
             entry.normalize();
+            self.pending_unfavorites
+                .retain(|sid| *sid != entry.series_id);
             self.favorites.insert(0, entry);
             self.prune();
             true
+        }
+    }
+
+    /// Queues a bookshelf removal for the next sync (bounded; oldest dropped first).
+    pub fn remember_unfavorite(&mut self, series_id: &str) {
+        if !self.pending_unfavorites.iter().any(|s| s == series_id) {
+            self.pending_unfavorites.push(series_id.to_string());
+        }
+        if self.pending_unfavorites.len() > MAX_PENDING_UNFAVORITES {
+            let drop = self.pending_unfavorites.len() - MAX_PENDING_UNFAVORITES;
+            self.pending_unfavorites.drain(..drop);
+        }
+    }
+
+    /// Marks the given favorites as present on the cloud bookshelf.
+    pub fn mark_favorites_synced(&mut self, series_ids: &[String]) {
+        for fav in &mut self.favorites {
+            if series_ids.contains(&fav.series_id) {
+                fav.synced = true;
+            }
+        }
+    }
+
+    /// Forgets pending cloud removals that the server has acknowledged.
+    pub fn clear_pending_unfavorites(&mut self, series_ids: &[String]) {
+        self.pending_unfavorites
+            .retain(|sid| !series_ids.iter().any(|done| done == sid));
+    }
+
+    /// Unions the cloud bookshelf into local favorites without ever dropping local entries.
+    ///
+    /// `cloud` holds `(series_id, collect_time_ms)` newest first. Cloud-only ids are imported
+    /// as placeholders (title/cover filled later by [`Self::apply_series_meta`]) only while there
+    /// is free room under [`MAX_FAVORITE_ENTRIES`], so an import never evicts local favorites.
+    /// Returns the imported ids.
+    pub fn merge_cloud_favorites(&mut self, cloud: &[(String, u64)]) -> Vec<String> {
+        let mut imported = Vec::new();
+        for (sid, collected_ms) in cloud {
+            if sid.trim().is_empty() || self.pending_unfavorites.iter().any(|p| p == sid) {
+                continue;
+            }
+            if let Some(local) = self.favorites.iter_mut().find(|f| f.series_id == *sid) {
+                local.synced = true;
+                continue;
+            }
+            if self.favorites.len() >= MAX_FAVORITE_ENTRIES {
+                continue;
+            }
+            self.favorites.push(FavoriteEntry {
+                series_id: sid.clone(),
+                vertical: true,
+                added_at_ms: *collected_ms,
+                synced: true,
+                ..Default::default()
+            });
+            imported.push(sid.clone());
+        }
+        self.prune();
+        imported
+    }
+
+    /// Fills missing title / cover / episode count on favorites and history from cloud metadata.
+    pub fn apply_series_meta(&mut self, metas: &[SeriesMeta]) {
+        for meta in metas {
+            if let Some(fav) = self
+                .favorites
+                .iter_mut()
+                .find(|f| f.series_id == meta.series_id)
+            {
+                if fav.title.trim().is_empty() && !meta.title.trim().is_empty() {
+                    fav.title = meta.title.clone();
+                }
+                if fav.cover.trim().is_empty() && !meta.cover.trim().is_empty() {
+                    fav.cover = meta.cover.clone();
+                }
+                if fav.episode_count == 0 {
+                    fav.episode_count = meta.episode_count;
+                }
+                if let Some(vertical) = meta.vertical {
+                    fav.vertical = vertical;
+                }
+                fav.normalize();
+            }
+        }
+    }
+
+    /// Series ids of favorites still missing a title or cover.
+    pub fn favorites_missing_meta(&self) -> Vec<String> {
+        self.favorites
+            .iter()
+            .filter(|f| f.title.trim().is_empty() || f.cover.trim().is_empty())
+            .map(|f| f.series_id.clone())
+            .collect()
+    }
+
+    /// Series ids of local favorites not yet uploaded to the cloud bookshelf.
+    pub fn unsynced_favorites(&self) -> Vec<String> {
+        self.favorites
+            .iter()
+            .filter(|f| !f.synced)
+            .map(|f| f.series_id.clone())
+            .collect()
+    }
+
+    /// Merges cloud watch history (newer progress wins; watched episodes are unioned).
+    pub fn merge_cloud_history(&mut self, rows: Vec<HistoryEntry>) {
+        for row in rows {
+            if row.series_id.trim().is_empty() {
+                continue;
+            }
+            match self
+                .history
+                .iter_mut()
+                .find(|h| h.series_id == row.series_id)
+            {
+                Some(local) => {
+                    local
+                        .watched_indices
+                        .extend(row.watched_indices.iter().copied());
+                    if row.updated_at_ms > local.updated_at_ms && !row.last_vid.is_empty() {
+                        local.last_vid = row.last_vid.clone();
+                        local.last_episode_index = row.last_episode_index;
+                        local.updated_at_ms = row.updated_at_ms;
+                    }
+                    if local.title.trim().is_empty() {
+                        local.title = row.title.clone();
+                    }
+                    if local.cover.trim().is_empty() {
+                        local.cover = row.cover.clone();
+                    }
+                    if local.episode_count == 0 {
+                        local.episode_count = row.episode_count;
+                    }
+                }
+                None => self.history.push(row),
+            }
+        }
+        self.prune();
+    }
+
+    /// Clears the account profile and per-account sync markers (local favorites are kept).
+    pub fn forget_account(&mut self) {
+        self.account = None;
+        self.pending_unfavorites.clear();
+        self.last_cloud_sync_ms = 0;
+        for fav in &mut self.favorites {
+            fav.synced = false;
         }
     }
 
@@ -541,6 +743,17 @@ impl PluginPersistedState {
         self.favorites.truncate(MAX_FAVORITE_ENTRIES);
         for item in &mut self.favorites {
             item.normalize();
+        }
+
+        let mut seen_pending = BTreeSet::new();
+        self.pending_unfavorites
+            .retain(|sid| !sid.trim().is_empty() && seen_pending.insert(sid.clone()));
+        if self.pending_unfavorites.len() > MAX_PENDING_UNFAVORITES {
+            let drop = self.pending_unfavorites.len() - MAX_PENDING_UNFAVORITES;
+            self.pending_unfavorites.drain(..drop);
+        }
+        if let Some(account) = self.account.as_mut() {
+            account.normalize();
         }
     }
 
@@ -613,12 +826,51 @@ pub struct FeedCursor {
     pub has_more: bool,
 }
 
+/// Progress of an in-flight web QR login, rendered by the login modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginStage {
+    #[default]
+    Loading,
+    Waiting,
+    Scanned,
+    Confirming,
+    Expired,
+    Failed,
+}
+
+/// Login modal view model (never holds the QR token or cookies).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoginView {
+    pub stage: LoginStage,
+    pub qr_rows: Vec<String>,
+    pub message: Option<String>,
+}
+
+/// Cloud sync status shown next to the account line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudView {
+    /// `true` once the stored credential has been loaded for the persisted profile.
+    pub ready: bool,
+    pub syncing: bool,
+    pub error: Option<String>,
+    /// The server rejected the stored login; the account line offers to scan again.
+    pub relogin: bool,
+}
+
 /// Ephemeral in-memory UI state rendered by `crate::ui`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiViewState {
     pub active_preset: Option<String>,
     pub active_tab: NavTab,
+    pub mine_sub: MineSub,
+    /// Library modal shows the detail page of [`Self::selected_drama`].
+    pub detail_open: bool,
+    pub login: Option<LoginView>,
+    pub cloud: CloudView,
     pub home_section_idx: usize,
     pub home_sections: Vec<(String, Vec<DramaSummary>)>,
     pub chart: ChartSlug,
@@ -633,7 +885,10 @@ pub struct UiViewState {
     pub search_items: Vec<DramaSummary>,
     pub search_cursor: FeedCursor,
     pub selected_drama: Option<DramaDetail>,
+    /// Episode page of the sidebar's now-playing grid.
     pub episode_chunk: usize,
+    /// Episode page of the library detail page (kept apart from the sidebar's page).
+    pub detail_chunk: usize,
     pub now_playing: Option<NowPlayingState>,
     pub loading_label: Option<String>,
     pub error_banner: Option<String>,
@@ -675,9 +930,13 @@ mod tests {
                 speed_index: 2,
                 default_portrait: true,
                 auto_next: true,
+                cloud_sync: true,
             },
             favorites: Vec::new(),
             history: Vec::new(),
+            account: None,
+            pending_unfavorites: Vec::new(),
+            last_cloud_sync_ms: 0,
         };
 
         assert!(state.toggle_favorite(FavoriteEntry {
@@ -687,6 +946,7 @@ mod tests {
             vertical: true,
             episode_count: 78,
             added_at_ms: 100,
+            synced: false,
         }));
         assert!(state.is_favorite("7710503618658454553"));
 
@@ -768,6 +1028,7 @@ mod tests {
                 vertical: true,
                 episode_count: 80,
                 added_at_ms: i * 1000,
+                synced: false,
             });
         }
 
@@ -795,6 +1056,62 @@ mod tests {
             json.len(),
             MAX_PERSISTED_STATE_BYTES
         );
+    }
+
+    #[test]
+    fn cloud_favorite_merge_never_drops_local_and_respects_pending_removals() {
+        let mut state = PluginPersistedState::default();
+        assert!(state.toggle_favorite(FavoriteEntry {
+            series_id: "1001".into(),
+            title: "本机收藏".into(),
+            cover: "https://p3-novel.byteimg.com/novel-pic/local.image".into(),
+            added_at_ms: 10,
+            ..Default::default()
+        }));
+        assert_eq!(state.unsynced_favorites(), vec!["1001".to_string()]);
+
+        let imported = state.merge_cloud_favorites(&[
+            ("1001".into(), 5),
+            ("2002".into(), 20),
+            ("3003".into(), 30),
+        ]);
+        assert_eq!(imported, vec!["2002".to_string(), "3003".to_string()]);
+        assert!(state.favorites.iter().all(|f| f.synced));
+        assert_eq!(state.favorites_missing_meta().len(), 2);
+
+        // Removing a synced favorite remembers it so the next merge cannot resurrect it.
+        assert!(!state.toggle_favorite(FavoriteEntry {
+            series_id: "2002".into(),
+            ..Default::default()
+        }));
+        assert_eq!(state.pending_unfavorites, vec!["2002".to_string()]);
+        assert!(
+            state
+                .merge_cloud_favorites(&[("2002".into(), 20)])
+                .is_empty()
+        );
+        assert!(!state.is_favorite("2002"));
+        state.clear_pending_unfavorites(&["2002".to_string()]);
+        assert!(state.pending_unfavorites.is_empty());
+
+        state.apply_series_meta(&[SeriesMeta {
+            series_id: "3003".into(),
+            title: "云端剧".into(),
+            cover: "https://p3-novel.byteimg.com/novel-pic/x.image".into(),
+            episode_count: 80,
+            vertical: Some(true),
+        }]);
+        assert!(state.favorites_missing_meta().is_empty());
+
+        state.account = Some(AccountProfile {
+            uid: "42".into(),
+            name: "红果用户".into(),
+            logged_in_at_ms: 1,
+        });
+        state.forget_account();
+        assert!(state.account.is_none());
+        assert_eq!(state.favorites.len(), 2, "logout keeps local favorites");
+        assert!(state.favorites.iter().all(|f| !f.synced));
     }
 
     #[test]

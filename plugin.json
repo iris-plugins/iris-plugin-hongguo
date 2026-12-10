@@ -5,7 +5,7 @@
   "protocol": 2,
   "abi": 2,
   "author": "Community",
-  "description": "红果短剧专用追剧插件：极简无边框暗夜主题、竖屏 9:16 / 横屏 16:9 / 沉浸置顶三套工作区预设、加密 MP4 边下边解与顶部定时弹幕。",
+  "description": "红果短剧专用追剧插件：海报片库与一键选集、扫码登录后收藏和观看记录与手机同步、竖屏 9:16 / 横屏 16:9 / 沉浸置顶三套预设、加密 MP4 边下边解与顶部定时弹幕。",
   "entry": "plugin.wasm",
   "permissions": [
     "net_http",
@@ -25,6 +25,11 @@
     "net_hosts": [
       {
         "host": "hongguoduanju.com",
+        "schemes": ["https"],
+        "ports": [443]
+      },
+      {
+        "host": "*.hongguoduanju.com",
         "schemes": ["https"],
         "ports": [443]
       },
@@ -82,7 +87,22 @@
     "x-gorgon",
     "x-argus",
     "x-helios",
-    "x-ladon"
+    "x-ladon",
+    "x-tt-token",
+    "sessionid",
+    "sessionid_ss",
+    "sid_tt",
+    "sid_guard",
+    "uid_tt",
+    "uid_tt_ss",
+    "sid_ucp_v1",
+    "ssid_ucp_v1",
+    "odin_tt",
+    "passport_csrf_token",
+    "passport_csrf_token_default",
+    "session_tlb_tag",
+    "token",
+    "ticket"
   ],
   "sources": [
     {
@@ -105,6 +125,13 @@
   ],
   "settings_command_id": "settings",
   "commands": [
+    {
+      "id": "library",
+      "title": "打开红果片库",
+      "subtitle": "浏览推荐、榜单、分类、搜索与我的收藏",
+      "shortcut_hint": "B",
+      "context_menu": true
+    },
     {
       "id": "next_episode",
       "title": "下一集",
@@ -143,14 +170,14 @@
     {
       "id": "toggle_drawer",
       "title": "展开/收起红果侧栏",
-      "subtitle": "显示或隐藏红果短剧选剧与选集面板",
+      "subtitle": "显示或隐藏红果短剧正在播放与选集面板",
       "shortcut_hint": "E",
       "context_menu": true
     },
     {
       "id": "search",
       "title": "搜索红果短剧",
-      "subtitle": "打开红果短剧快速搜索弹窗",
+      "subtitle": "打开片库并定位到搜索",
       "shortcut_hint": "/",
       "context_menu": true
     },
@@ -163,8 +190,8 @@
     },
     {
       "id": "toggle_favorite",
-      "title": "追剧收藏开关",
-      "subtitle": "收藏当前短剧或从追剧列表中移除",
+      "title": "收藏当前短剧",
+      "subtitle": "收藏或取消收藏正在看的短剧，登录后同步到红果账号",
       "shortcut_hint": "S",
       "context_menu": true
     },
@@ -185,7 +212,7 @@
     {
       "id": "settings",
       "title": "红果短剧设置",
-      "subtitle": "调整画质、倍速、弹幕、方向预设与匿名设备",
+      "subtitle": "调整画质、倍速、弹幕、账号登录与云同步",
       "shortcut_hint": "Alt+,",
       "context_menu": true
     }
