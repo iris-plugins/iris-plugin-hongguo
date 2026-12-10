@@ -4,8 +4,29 @@
 /// Plugin identifier declared in `plugin.json`.
 pub const PLUGIN_ID: &str = "hongguo.drama";
 
-/// Media source identifier declared in `plugin.json`.
+/// Primary media source (「推荐」) declared in `plugin.json`. Episodes, playlists and resolves
+/// always use this id; the other sources only open a different top-level folder.
 pub const SOURCE_ID: &str = "hongguo";
+
+/// The other sources, shown by Iris as tabs next to 「推荐」.
+pub const SOURCE_RANK: &str = "hongguo_rank";
+pub const SOURCE_CATEGORY: &str = "hongguo_category";
+pub const SOURCE_FAVORITES: &str = "hongguo_favorites";
+pub const SOURCE_HISTORY: &str = "hongguo_history";
+
+/// Every declared source id in manifest order (Iris shows the tabs in this order).
+pub const ALL_SOURCE_IDS: [&str; 5] = [
+    SOURCE_ID,
+    SOURCE_RANK,
+    SOURCE_CATEGORY,
+    SOURCE_FAVORITES,
+    SOURCE_HISTORY,
+];
+
+/// Whether `id` is one of this plugin's sources.
+pub fn is_own_source(id: &str) -> bool {
+    ALL_SOURCE_IDS.contains(&id)
+}
 
 /// Portrait 9:16 binge-watching workspace preset ID.
 pub const PRESET_PORTRAIT: &str = "binge-portrait";
@@ -39,19 +60,23 @@ pub const CMD_TOGGLE_DANMAKU: &str = "toggle_danmaku";
 pub const CMD_EXIT_PRESET: &str = "exit_preset";
 pub const CMD_SETTINGS: &str = "settings";
 
+/// The first [`CONTEXT_COMMAND_COUNT`] commands act on the playing drama; Iris shows them as
+/// buttons under the playlist title and in the right-click menu.
+pub const CONTEXT_COMMAND_COUNT: usize = 4;
+
 /// All 13 declared command IDs in manifest order.
 pub const ALL_COMMAND_IDS: [&str; 13] = [
+    CMD_TOGGLE_FAVORITE,
+    CMD_TOGGLE_DANMAKU,
+    CMD_CYCLE_SPEED,
+    CMD_TOGGLE_ORIENTATION,
     CMD_LIBRARY,
     CMD_NEXT_EPISODE,
     CMD_PREV_EPISODE,
     CMD_NEXT_DRAMA,
-    CMD_TOGGLE_ORIENTATION,
     CMD_TOGGLE_IMMERSE,
     CMD_TOGGLE_DRAWER,
     CMD_SEARCH,
-    CMD_CYCLE_SPEED,
-    CMD_TOGGLE_FAVORITE,
-    CMD_TOGGLE_DANMAKU,
     CMD_EXIT_PRESET,
     CMD_SETTINGS,
 ];
@@ -300,7 +325,7 @@ mod tests {
 
         assert_eq!(manifest.id, PLUGIN_ID);
         assert_eq!(manifest.name, "红果短剧");
-        assert_eq!(manifest.version, "0.1.1");
+        assert_eq!(manifest.version, "0.2.0");
         assert_eq!(manifest.api_version.as_deref(), Some("0.0.1"));
         assert_eq!(manifest.protocol, 2);
         assert_eq!(manifest.abi, 2);
@@ -356,15 +381,24 @@ mod tests {
             assert_eq!(rule.ports, vec![443]);
         }
 
-        assert_eq!(manifest.sources.len(), 1);
-        let src = &manifest.sources[0];
-        assert_eq!(src.id, SOURCE_ID);
-        assert_eq!(src.icon.as_deref(), Some("video"));
-        assert_eq!(src.badge.as_deref(), Some("红果"));
-        assert!(src.supports_search);
-        assert!(!src.requires_auth);
-        assert!(src.configurable);
-        assert!(!src.removable);
+        assert_eq!(manifest.sources.len(), ALL_SOURCE_IDS.len());
+        for ((src, expected_id), tab) in manifest
+            .sources
+            .iter()
+            .zip(ALL_SOURCE_IDS)
+            .zip(["推荐", "榜单", "分类", "收藏", "历史"])
+        {
+            assert_eq!(src.id, expected_id);
+            // Iris uses the text after the last 「 · 」 as the tab label.
+            assert_eq!(src.name, format!("{} · {tab}", manifest.name));
+            assert_eq!(src.icon.as_deref(), Some("video"));
+            assert_eq!(src.badge.as_deref(), Some("红果"));
+            // Remote search only; favorites/history have no search yet.
+            assert_eq!(src.supports_search, !matches!(tab, "收藏" | "历史"));
+            assert!(!src.requires_auth);
+            assert!(src.configurable);
+            assert!(!src.removable);
+        }
 
         assert_eq!(
             manifest.subscribe_events,
@@ -376,9 +410,20 @@ mod tests {
             manifest.commands.iter().filter(|c| c.context_menu).count() <= 16,
             "context_menu command count must not exceed 16"
         );
-        for (cmd, expected_id) in manifest.commands.iter().zip(ALL_COMMAND_IDS.iter()) {
+        for (idx, (cmd, expected_id)) in manifest
+            .commands
+            .iter()
+            .zip(ALL_COMMAND_IDS.iter())
+            .enumerate()
+        {
             assert_eq!(cmd.id, *expected_id);
-            assert!(cmd.context_menu);
+            let in_action_row = idx < CONTEXT_COMMAND_COUNT;
+            assert_eq!(cmd.context_menu, in_action_row, "command {}", cmd.id);
+            if in_action_row {
+                // Iris drops the 「插件名：」 prefix for the button text.
+                let prefix = format!("{}：", manifest.name);
+                assert!(cmd.title.starts_with(&prefix), "command {}", cmd.id);
+            }
             assert!(
                 cmd.shortcut_hint.as_deref().is_some_and(|s| !s.is_empty()),
                 "command {} missing shortcut_hint",

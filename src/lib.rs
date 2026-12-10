@@ -86,7 +86,8 @@ use crate::{
         CMD_NEXT_DRAMA, CMD_NEXT_EPISODE, CMD_PREV_EPISODE, CMD_SEARCH, CMD_SETTINGS,
         CMD_TOGGLE_DANMAKU, CMD_TOGGLE_DRAWER, CMD_TOGGLE_FAVORITE, CMD_TOGGLE_IMMERSE,
         CMD_TOGGLE_ORIENTATION, DANMAKU_TRACK_ID, MODAL_LOGIN_ID, MODAL_SETTINGS_ID,
-        PRESET_IMMERSE, PRESET_LANDSCAPE, PRESET_PORTRAIT, SOURCE_ID, format_speed_label,
+        PRESET_IMMERSE, PRESET_LANDSCAPE, PRESET_PORTRAIT, SOURCE_CATEGORY, SOURCE_FAVORITES,
+        SOURCE_HISTORY, SOURCE_ID, SOURCE_RANK, format_speed_label, is_own_source,
         next_orientation_preset, next_speed, normalize_preset_id, preset_short_label,
         recommended_preset_for_orientation,
     },
@@ -94,8 +95,8 @@ use crate::{
         ENTRY_ACT_FAV_TOGGLE, ENTRY_ACT_PLAY_EP1, FILTER_THEME_ID, FolderPath, LazyFallbackInfo,
         ResolveTarget, build_category_root_page, build_drama_episodes_page, build_drama_list_page,
         build_favorites_page, build_history_page, build_rank_root_page, build_resolved_media,
-        build_root_page, build_theme_source_filter, decode_feed_cursor, decode_offset_cursor,
-        drama_entry_id, episode_entry_id, parse_entry_id, parse_folder_id,
+        build_theme_source_filter, decode_feed_cursor, decode_offset_cursor, drama_entry_id,
+        episode_entry_id, parse_entry_id, parse_folder_id,
     },
     state::{
         AccountProfile, CategorySlug, ChartSlug, CloudView, DeviceSession, DramaDetail,
@@ -495,7 +496,13 @@ pub struct HongguoControlPlugin {
     last_history_fetch_ms: u64,
     /// Resolves parked until the in-flight history download lands.
     history_waiters: Vec<ResolvePipeline>,
+    /// Browse requests for a source other than [`SOURCE_ID`]: their pages are built with
+    /// `SOURCE_ID` and get this id written back on the way out (Iris checks it).
+    browse_sources: BTreeMap<Id, &'static str>,
 }
+
+/// Most browse requests remembered in `browse_sources`; Iris answers or cancels each one.
+const MAX_BROWSE_SOURCES: usize = 64;
 
 impl HongguoControlPlugin {
     pub fn persisted_state(&self) -> &PluginPersistedState {
@@ -574,6 +581,7 @@ impl HongguoControlPlugin {
 
                 let mut cmds = Vec::new();
                 self.handle_control_body(host, generation, &mut ctx, *body, &mut cmds);
+                self.retarget_source_pages(&mut cmds);
 
                 // Write updated window context back into WindowMap.
                 let _ = self.windows.route(
@@ -596,6 +604,7 @@ impl HongguoControlPlugin {
                     unwrapped,
                     &mut cmds,
                 );
+                self.retarget_source_pages(&mut cmds);
                 Ok(cmds)
             }
         }
@@ -1319,7 +1328,7 @@ impl HongguoControlPlugin {
         action_id: &str,
         cmds: &mut Vec<HostCommand>,
     ) {
-        if source_id != SOURCE_ID {
+        if !is_own_source(source_id) {
             return;
         }
         let Some(target) = parse_entry_id(entry_id) else {
@@ -1334,9 +1343,12 @@ impl HongguoControlPlugin {
             ENTRY_ACT_FAV_TOGGLE => {
                 let entry = self.build_favorite_entry_for_series(host, series_id);
                 self.toggle_favorite_entry(host, entry, cmds);
-                cmds.push(HostCommand::RefreshSource {
-                    source_id: SOURCE_ID.to_string(),
-                });
+                // The star shows on every tab, and 收藏 lists the result.
+                for source_id in [SOURCE_ID, SOURCE_FAVORITES, SOURCE_HISTORY] {
+                    cmds.push(HostCommand::RefreshSource {
+                        source_id: source_id.to_string(),
+                    });
+                }
             }
             ENTRY_ACT_PLAY_EP1 => {
                 let title = self.find_drama_title(series_id);
@@ -1493,10 +1505,28 @@ impl HongguoControlPlugin {
         filters: &BTreeMap<String, String>,
         cmds: &mut Vec<HostCommand>,
     ) {
+        let (source_id, root_folder) = match source_id {
+            SOURCE_ID => (SOURCE_ID, None),
+            SOURCE_RANK => (SOURCE_RANK, Some("rank")),
+            SOURCE_CATEGORY => (SOURCE_CATEGORY, Some("category")),
+            SOURCE_FAVORITES => (SOURCE_FAVORITES, Some("favorites")),
+            SOURCE_HISTORY => (SOURCE_HISTORY, Some("history")),
+            _ => {
+                cmds.push(source_error(request_id, "未知的红果短剧数据源"));
+                return;
+            }
+        };
         if source_id != SOURCE_ID {
-            cmds.push(source_error(request_id, "未知的红果短剧数据源"));
-            return;
+            if self.browse_sources.len() >= MAX_BROWSE_SOURCES {
+                self.browse_sources.pop_first();
+            }
+            self.browse_sources.insert(request_id, source_id);
         }
+        // Each tab opens at its own folder; Iris accepts a root page that names its folder.
+        let folder_id = folder_id
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .or(root_folder);
 
         if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
             let cur = decode_feed_cursor(page);
@@ -1516,13 +1546,6 @@ impl HongguoControlPlugin {
         };
 
         match path {
-            FolderPath::Root => match build_root_page(&self.persisted) {
-                Ok(p) => cmds.push(HostCommand::ProvideSourcePage {
-                    request_id,
-                    page: Box::new(p),
-                }),
-                Err(_) => cmds.push(source_error(request_id, "构建红果根目录失败")),
-            },
             FolderPath::RankRoot => match build_rank_root_page() {
                 Ok(p) => cmds.push(HostCommand::ProvideSourcePage {
                     request_id,
@@ -1557,7 +1580,8 @@ impl HongguoControlPlugin {
                     Err(_) => cmds.push(source_error(request_id, "构建历史列表失败")),
                 }
             }
-            FolderPath::Home => {
+            // 「推荐」 opens straight at the home feed.
+            FolderPath::Root | FolderPath::Home => {
                 if !self.view.home_sections.is_empty() {
                     let items = flatten_home_sections(&self.view.home_sections);
                     self.emit_home_browse_page(request_id, &items, cmds);
@@ -1625,7 +1649,7 @@ impl HongguoControlPlugin {
         variant: Option<&str>,
         cmds: &mut Vec<HostCommand>,
     ) {
-        if source_id != SOURCE_ID {
+        if !is_own_source(source_id) {
             cmds.push(source_error(request_id, "未知的红果短剧数据源"));
             return;
         }
@@ -1673,6 +1697,26 @@ impl HongguoControlPlugin {
     // -----------------------------------------------------------------------
     // Async Orchestration & Single-Flight Device Registration
     // -----------------------------------------------------------------------
+
+    /// Writes the requested source id into pages answered for [`Self::browse_sources`].
+    fn retarget_source_pages(&mut self, cmds: &mut [HostCommand]) {
+        if self.browse_sources.is_empty() {
+            return;
+        }
+        for cmd in cmds {
+            match cmd {
+                HostCommand::ProvideSourcePage { request_id, page } => {
+                    if let Some(source_id) = self.browse_sources.remove(request_id) {
+                        page.source_id = source_id.to_string();
+                    }
+                }
+                HostCommand::SourceError { request_id, .. } => {
+                    self.browse_sources.remove(request_id);
+                }
+                _ => {}
+            }
+        }
+    }
 
     fn now_ms<H: Host>(&self, host: &mut H) -> u64 {
         let ms = host.clock(false).map(|id| id.0).unwrap_or(0);
@@ -2062,6 +2106,7 @@ impl HongguoControlPlugin {
     }
 
     fn cancel_request<H: Host>(&mut self, host: &mut H, request_id: Id) {
+        self.browse_sources.remove(&request_id);
         self.close_jobs(host, |job| job.cancel_request_id == Some(request_id));
         self.pending_after_device
             .retain(|w| device_work_request_id(w) != Some(request_id));
@@ -4609,15 +4654,50 @@ mod tests {
     fn source_browse_search_entry_action_and_media_ended_history() {
         let (mut plugin, mut host, gen0) = boot_control_plugin();
 
-        // 1. SourceBrowse root returns 5 virtual folders synchronously.
+        // 1. Each tab source opens at its own folder; pages carry the requested source id.
+        for (rid, source_id, folder, entries) in [
+            (101, SOURCE_RANK, "rank", 4),
+            (103, SOURCE_CATEGORY, "category", 3),
+            (104, SOURCE_FAVORITES, "favorites", 0),
+        ] {
+            let cmds = plugin
+                .on_event(
+                    scoped_event(
+                        1,
+                        gen0,
+                        HostEvent::SourceBrowse {
+                            request_id: Id(rid),
+                            source_id: source_id.into(),
+                            folder_id: None,
+                            page: None,
+                            query: None,
+                            filters: BTreeMap::new(),
+                        },
+                    ),
+                    &mut host,
+                )
+                .unwrap();
+            assert!(
+                cmds.iter().any(|c| matches!(
+                    c,
+                    HostCommand::ProvideSourcePage { request_id, page }
+                        if *request_id == Id(rid)
+                            && page.source_id == source_id
+                            && page.folder_id.as_deref() == Some(folder)
+                            && page.entries.len() == entries
+                )),
+                "{source_id}"
+            );
+        }
+        assert!(plugin.control.browse_sources.is_empty());
         let cmds = plugin
             .on_event(
                 scoped_event(
                     1,
                     gen0,
                     HostEvent::SourceBrowse {
-                        request_id: Id(101),
-                        source_id: SOURCE_ID.into(),
+                        request_id: Id(105),
+                        source_id: "hongguo_unknown".into(),
                         folder_id: None,
                         page: None,
                         query: None,
@@ -4629,7 +4709,10 @@ mod tests {
             .unwrap();
         assert!(cmds.iter().any(|c| matches!(
             c,
-            HostCommand::ProvideSourcePage { request_id: Id(101), page } if page.entries.len() == 5
+            HostCommand::SourceError {
+                request_id: Id(105),
+                ..
+            }
         )));
 
         // 2. SourceBrowse with search query triggers web search and delivers filtered page.
