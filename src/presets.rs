@@ -414,6 +414,24 @@ mod tests {
         assert_eq!(i_layout.always_on_top, Some(true));
     }
 
+    /// Every binge preset owns the sidebar (Iris v0.0.26+ `layout.exclusive_sidebar`): while it
+    /// is active the host hides Files/Sources/Queue and every other plugin. The SDK pinned here
+    /// predates the field, so it is checked on the raw JSON; older hosts ignore the key.
+    #[test]
+    fn binge_presets_claim_an_exclusive_sidebar() {
+        let raw: serde_json::Value = serde_json::from_str(MANIFEST_JSON).unwrap();
+        let presets = raw["presets"].as_array().unwrap();
+        assert_eq!(presets.len(), ALL_PRESET_IDS.len());
+        for preset in presets {
+            assert_eq!(
+                preset["layout"]["exclusive_sidebar"],
+                serde_json::Value::Bool(true),
+                "{} must claim the sidebar",
+                preset["id"]
+            );
+        }
+    }
+
     #[test]
     fn preset_and_speed_helpers_behave_consistently() {
         assert_eq!(next_speed(0), (1, 1.25));

@@ -279,6 +279,7 @@
         "directory_width": 320.0,
         "directory_open": true,
         "sidebar_mode": "plugins",
+        "exclusive_sidebar": true,
         "osd_anchor": "top_center"
       },
       "playback": {
@@ -303,6 +304,7 @@
         "directory_width": 320.0,
         "directory_open": true,
         "sidebar_mode": "plugins",
+        "exclusive_sidebar": true,
         "osd_anchor": "top_center"
       },
       "playback": {
@@ -325,6 +327,7 @@
         "window_size": [480.0, 854.0],
         "directory_open": false,
         "sidebar_mode": "plugins",
+        "exclusive_sidebar": true,
         "always_on_top": true,
         "osd_anchor": "top_center"
       },
