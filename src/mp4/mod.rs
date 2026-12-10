@@ -1,7 +1,7 @@
 //! CENC-AES-CTR MP4 box parser, faststart `moov` rewriter, and streaming Range decryptor.
 
 mod box_io;
-mod cenc;
+pub(crate) mod cenc;
 
 use serde::{Deserialize, Serialize};
 
@@ -369,6 +369,17 @@ impl Mp4StreamingPlan {
         key: &[u8; 16],
     ) -> Vec<u8> {
         cenc::decrypt_remote_slice(&self.samples, remote_start, ciphertext, key)
+    }
+
+    /// Like [`Self::decrypt_remote_slice`], in place, with the AES-128-CTR keystream applied by
+    /// `ctr(iv, skip, data)` (see [`cenc::decrypt_remote_slice_in_place_with`]).
+    pub fn decrypt_remote_slice_in_place_with(
+        &self,
+        remote_start: u64,
+        buf: &mut [u8],
+        ctr: impl FnMut(&[u8; 16], usize, &mut [u8]),
+    ) {
+        cenc::decrypt_remote_slice_in_place_with(&self.samples, remote_start, buf, ctr);
     }
 
     /// Serializes this streaming plan into a compact little-endian binary format (`HGMP` v1)

@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 try:
@@ -251,7 +252,98 @@ def _resolve_cargo_target_dir(plugin_dir: Path) -> Path:
     return plugin_dir / "target"
 
 
-def _build_or_find_wasm(plugin_dir: Path, *, release: bool, no_build: bool) -> bytes:
+def _cargo_package_version(plugin_dir: Path) -> str:
+    cargo_toml = plugin_dir / "Cargo.toml"
+    if cargo_toml.is_symlink() or not cargo_toml.is_file():
+        raise FileNotFoundError(f"missing Cargo.toml in {plugin_dir}")
+    text = cargo_toml.read_text(encoding="utf-8")
+    if tomllib is not None:
+        ver = tomllib.loads(text).get("package", {}).get("version")
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    in_pkg = False
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line.startswith("[") and line.endswith("]"):
+            in_pkg = line == "[package]"
+            continue
+        if in_pkg:
+            m = re.match(r'^version\s*=\s*"([^"]+)"\s*$', line)
+            if m:
+                return m.group(1).strip()
+    raise ValueError(f"{cargo_toml} missing [package].version")
+
+
+def _build_remap_rustflags(plugin_dir: Path, env: dict[str, str]) -> str:
+    mappings: list[tuple[Path, str]] = [(plugin_dir.resolve(), "/plugin")]
+    cargo_home = Path(env.get("CARGO_HOME", str(Path.home() / ".cargo"))).resolve()
+    mappings.append((cargo_home, "/cargo"))
+    reg_src = cargo_home / "registry" / "src"
+    if reg_src.is_dir():
+        for child in sorted(reg_src.iterdir()):
+            if child.is_dir():
+                mappings.append((child, "/cargo/deps"))
+    git_checkouts = cargo_home / "git" / "checkouts"
+    if git_checkouts.is_dir():
+        mappings.append((git_checkouts, "/cargo/git"))
+    rustup_home = Path(env.get("RUSTUP_HOME", str(Path.home() / ".rustup"))).resolve()
+    mappings.append((rustup_home, "/rustup"))
+    try:
+        sysroot = subprocess.check_output(
+            ["rustc", "--print", "sysroot"],
+            cwd=plugin_dir,
+            env=env,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        if sysroot:
+            mappings.append((Path(sysroot).resolve(), "/rustc"))
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    seen: set[str] = set()
+    flags: list[str] = []
+    for src_path, dst_path in mappings:
+        key = str(src_path)
+        if key in seen:
+            continue
+        seen.add(key)
+        flags.append(f"--remap-path-prefix={key}={dst_path}")
+    existing = env.get("RUSTFLAGS", "").strip()
+    return (existing + " " + " ".join(flags)).strip()
+
+
+def _compile_wasm_to_dir(
+    plugin_dir: Path,
+    target_dir: Path,
+    *,
+    release: bool,
+    locked: bool,
+) -> bytes:
+    profile_dir = "release" if release else "debug"
+    lib_name = _cargo_lib_name(plugin_dir)
+    env = os.environ.copy()
+    env["CARGO_TARGET_DIR"] = str(target_dir)
+    env["RUSTFLAGS"] = _build_remap_rustflags(plugin_dir, env)
+    cmd = ["cargo", "build", "--target", "wasm32-unknown-unknown"]
+    if release:
+        cmd.append("--release")
+    if locked:
+        cmd.append("--locked")
+    subprocess.run(cmd, cwd=plugin_dir, env=env, check=True)
+    candidate = target_dir / "wasm32-unknown-unknown" / profile_dir / f"{lib_name}.wasm"
+    if candidate.is_symlink() or not candidate.is_file():
+        raise FileNotFoundError(f"expected compiled Wasm at {candidate}")
+    return candidate.read_bytes()
+
+
+def _build_or_find_wasm(
+    plugin_dir: Path,
+    *,
+    release: bool,
+    no_build: bool,
+    locked: bool = False,
+    verify_reproducible: bool = False,
+) -> bytes:
     profile_dir = "release" if release else "debug"
     direct_wasm = plugin_dir / "plugin.wasm"
     if no_build:
@@ -272,20 +364,29 @@ def _build_or_find_wasm(plugin_dir: Path, *, release: bool, no_build: bool) -> b
             raise FileNotFoundError(f"built Wasm not found at {direct_wasm} or {candidate}")
         return candidate.read_bytes()
 
-    lib_name = _cargo_lib_name(plugin_dir)
-    cmd = ["cargo", "build", "--target", "wasm32-unknown-unknown"]
-    if release:
-        cmd.append("--release")
-    subprocess.run(cmd, cwd=plugin_dir, check=True)
-    candidate = (
-        _resolve_cargo_target_dir(plugin_dir)
-        / "wasm32-unknown-unknown"
-        / profile_dir
-        / f"{lib_name}.wasm"
+    if verify_reproducible:
+        with tempfile.TemporaryDirectory(prefix="irisplugin-repro-") as tmp_root:
+            tmp = Path(tmp_root)
+            wasm_a = _compile_wasm_to_dir(
+                plugin_dir, tmp / "target-a", release=release, locked=locked
+            )
+            wasm_b = _compile_wasm_to_dir(
+                plugin_dir, tmp / "target-b", release=release, locked=locked
+            )
+            digest_a = hashlib.sha256(wasm_a).hexdigest()
+            digest_b = hashlib.sha256(wasm_b).hexdigest()
+            if digest_a != digest_b:
+                raise RuntimeError(
+                    f"non-reproducible Wasm build detected: {digest_a} != {digest_b}"
+                )
+            return wasm_a
+
+    return _compile_wasm_to_dir(
+        plugin_dir,
+        _resolve_cargo_target_dir(plugin_dir),
+        release=release,
+        locked=locked,
     )
-    if candidate.is_symlink() or not candidate.is_file():
-        raise FileNotFoundError(f"expected compiled Wasm at {candidate}")
-    return candidate.read_bytes()
 
 
 def _check_prefix_collisions(names: list[str]) -> None:
@@ -334,6 +435,10 @@ def pack(
     release: bool,
     no_build: bool,
     dev_dir: Path | None,
+    locked: bool = False,
+    verify_reproducible: bool = False,
+    unversioned_copy: bool = False,
+    manifest_only_check: bool = False,
 ) -> dict:
     if plugin_dir.is_symlink():
         raise ValueError(f"plugin directory {plugin_dir} must not be a symlink")
@@ -350,6 +455,18 @@ def pack(
         raise ValueError(f"plugin.json exceeds MESSAGE_LIMIT ({MESSAGE_LIMIT} bytes)")
     manifest = json.loads(raw_manifest.decode("utf-8"))
     validate_manifest(manifest)
+    if (plugin_dir / "Cargo.toml").is_file():
+        cargo_ver = _cargo_package_version(plugin_dir)
+        if manifest["version"] != cargo_ver:
+            raise ValueError(
+                f"version mismatch: plugin.json has {manifest['version']!r}, Cargo.toml has {cargo_ver!r}"
+            )
+    if manifest_only_check:
+        return {
+            "id": manifest["id"],
+            "version": manifest["version"],
+            "manifest_only_check": True,
+        }
 
     manifest_bytes = canonical_manifest_bytes(manifest)
     parts: dict[str, bytes] = {"plugin.json": manifest_bytes}
@@ -358,7 +475,13 @@ def pack(
     entry_count = 1
 
     if manifest.get("entry") == "plugin.wasm":
-        wasm_bytes = _build_or_find_wasm(plugin_dir, release=release, no_build=no_build)
+        wasm_bytes = _build_or_find_wasm(
+            plugin_dir,
+            release=release,
+            no_build=no_build,
+            locked=locked,
+            verify_reproducible=verify_reproducible,
+        )
         if not wasm_bytes.startswith(WASM_MAGIC):
             raise ValueError("plugin.wasm does not start with valid Wasm v1 magic header")
         if len(wasm_bytes) > WASM_LIMIT:
@@ -398,7 +521,14 @@ def pack(
         raise ValueError(f"archive exceeds PACKAGE_LIMIT ({PACKAGE_LIMIT} bytes)")
 
     archive_sha256 = hashlib.sha256(archive_bytes).hexdigest()
-    sums_path = _write_sha256sums(target_out, archive_name, archive_sha256)
+    emitted = [(archive_name, archive_sha256)]
+    if unversioned_copy:
+        unversioned_name = f"{manifest['id']}.irisplugin"
+        shutil.copyfile(archive_path, target_out / unversioned_name)
+        emitted.append((unversioned_name, archive_sha256))
+    sums_path = target_out / "SHA256SUMS"
+    sums_text = "".join(f"{digest}  {name}\n" for name, digest in sorted(emitted, key=lambda x: x[0]))
+    sums_path.write_bytes(sums_text.encode("utf-8"))
 
     if dev_dir is not None:
         _stage_dev_dir(dev_dir, parts)
@@ -437,6 +567,26 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Also stage unpacked files for Iris dev hot-reload",
     )
+    parser.add_argument(
+        "--locked",
+        action="store_true",
+        help="Require Cargo.lock to remain unchanged (--locked)",
+    )
+    parser.add_argument(
+        "--verify-reproducible",
+        action="store_true",
+        help="Compile twice in clean target directories and assert identical Wasm SHA-256",
+    )
+    parser.add_argument(
+        "--unversioned-copy",
+        action="store_true",
+        help="Also emit <id>.irisplugin alongside <id>-v<version>.irisplugin in SHA256SUMS",
+    )
+    parser.add_argument(
+        "--manifest-only-check",
+        action="store_true",
+        help="Validate plugin.json and Cargo.toml alignment without compiling Wasm",
+    )
     return parser
 
 
@@ -449,6 +599,10 @@ def main(argv: list[str] | None = None) -> int:
             release=not args.debug,
             no_build=args.no_build,
             dev_dir=args.dev_dir,
+            locked=args.locked,
+            verify_reproducible=args.verify_reproducible,
+            unversioned_copy=args.unversioned_copy,
+            manifest_only_check=args.manifest_only_check,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except (ValueError, FileNotFoundError, FileExistsError, RuntimeError, OSError, subprocess.CalledProcessError) as err:

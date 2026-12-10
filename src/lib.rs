@@ -75,20 +75,20 @@ use crate::{
     },
     mp4::{MoovProbe, ProbeStep, build_streaming_plan},
     presets::{
-        ACT_CLEAR_HISTORY, ACT_EP_CHUNK_PICK, ACT_LIB_BACK, ACT_LOAD_MORE, ACT_LOGIN,
-        ACT_LOGIN_CANCEL, ACT_LOGIN_POLL, ACT_LOGIN_REFRESH, ACT_LOGOUT, ACT_MINE_FAVORITES,
-        ACT_MINE_HISTORY, ACT_OPEN_EPISODES, ACT_PREFIX_CATEGORY, ACT_PREFIX_CHART,
-        ACT_PREFIX_DRAMA, ACT_PREFIX_EP_CHUNK, ACT_PREFIX_FAV, ACT_PREFIX_HOME_SECTION,
-        ACT_PREFIX_PLAY_DRAMA, ACT_PREFIX_PLAY_EP, ACT_PREFIX_THEME, ACT_PRESET_IMMERSE,
-        ACT_PRESET_LANDSCAPE, ACT_PRESET_PORTRAIT, ACT_REFRESH, ACT_RESET_DEVICE,
-        ACT_SEARCH_SUBMIT, ACT_SYNC_NOW, ACT_TAB_CATEGORY, ACT_TAB_LIBRARY, ACT_TAB_RANK,
-        ACT_TAB_RECOMMEND, ACT_TAB_SEARCH, CMD_CYCLE_SPEED, CMD_EXIT_PRESET, CMD_LIBRARY,
+        ACT_CLEAR_HISTORY, ACT_EP_CHUNK_PICK, ACT_LOAD_MORE, ACT_LOGIN, ACT_LOGIN_CANCEL,
+        ACT_LOGIN_POLL, ACT_LOGIN_REFRESH, ACT_LOGOUT, ACT_MINE_FAVORITES, ACT_MINE_HISTORY,
+        ACT_OPEN_EPISODES, ACT_PAGE_DISCOVER, ACT_PAGE_MINE, ACT_PAGE_WATCHING,
+        ACT_PREFIX_CATEGORY, ACT_PREFIX_CHART, ACT_PREFIX_EP_CHUNK, ACT_PREFIX_FAV,
+        ACT_PREFIX_HOME_SECTION, ACT_PREFIX_PLAY_DRAMA, ACT_PREFIX_PLAY_EP, ACT_PRESET_IMMERSE,
+        ACT_PRESET_LANDSCAPE, ACT_PRESET_PORTRAIT, ACT_REFRESH, ACT_RESET_DEVICE, ACT_SEARCH_CLEAR,
+        ACT_SEARCH_SUBMIT, ACT_SYNC_NOW, ACT_TAB_CATEGORY, ACT_TAB_RANK, ACT_TAB_RECOMMEND,
+        ACT_TAB_SEARCH, ACT_THEME_PICK, CMD_CYCLE_SPEED, CMD_EXIT_PRESET, CMD_LIBRARY,
         CMD_NEXT_DRAMA, CMD_NEXT_EPISODE, CMD_PREV_EPISODE, CMD_SEARCH, CMD_SETTINGS,
         CMD_TOGGLE_DANMAKU, CMD_TOGGLE_DRAWER, CMD_TOGGLE_FAVORITE, CMD_TOGGLE_IMMERSE,
-        CMD_TOGGLE_ORIENTATION, DANMAKU_TRACK_ID, MODAL_LIBRARY_ID, MODAL_LOGIN_ID,
-        MODAL_SETTINGS_ID, PRESET_IMMERSE, PRESET_LANDSCAPE, PRESET_PORTRAIT, SOURCE_ID,
-        format_speed_label, next_orientation_preset, next_speed, normalize_preset_id,
-        preset_short_label, recommended_preset_for_orientation,
+        CMD_TOGGLE_ORIENTATION, DANMAKU_TRACK_ID, MODAL_LOGIN_ID, MODAL_SETTINGS_ID,
+        PRESET_IMMERSE, PRESET_LANDSCAPE, PRESET_PORTRAIT, SOURCE_ID, format_speed_label,
+        next_orientation_preset, next_speed, normalize_preset_id, preset_short_label,
+        recommended_preset_for_orientation,
     },
     source::{
         ENTRY_ACT_FAV_TOGGLE, ENTRY_ACT_PLAY_EP1, FILTER_THEME_ID, FolderPath, LazyFallbackInfo,
@@ -101,13 +101,12 @@ use crate::{
         AccountProfile, CategorySlug, ChartSlug, CloudView, DeviceSession, DramaDetail,
         DramaSummary, EpisodeInfo, FavoriteEntry, FeedCursor, HistoryEntry, LoginStage, LoginView,
         MineSub, NavTab, NowPlayingState, PluginPersistedState, QualityPref, STATE_STORAGE_KEY,
-        UiViewState,
+        SidebarPage, UiViewState,
     },
     stream::HongguoStreamState,
     ui::{
-        EPISODE_CHUNK_SIZE, TimedCue, build_danmaku_cues, build_library_modal, build_login_modal,
-        build_settings_modal, build_sidebar, build_statuses, build_toolbar,
-        slice_danmaku_cues_for_window,
+        EPISODE_CHUNK_SIZE, TimedCue, build_danmaku_cues, build_login_modal, build_settings_modal,
+        build_sidebar, build_statuses, build_toolbar, slice_danmaku_cues_for_window,
     },
 };
 
@@ -117,8 +116,19 @@ const MAX_API_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum bytes accepted per `MoovProbe` Range GET response (4 MiB + 64 KiB headroom).
 const MAX_PROBE_BODY_BYTES: usize = 4 * 1024 * 1024 + 64 * 1024;
 
-/// Initial MP4 prefix window fetched by `MoovProbe` (64 KiB).
-const INITIAL_MP4_PROBE_END: u64 = 65_535;
+/// Initial MP4 prefix window fetched by `MoovProbe` (512 KiB). Faststart episodes keep
+/// `ftyp` + `moov` (typically 150–300 KiB) at the front, so one request usually covers them.
+/// Saved progress below this restarts the episode from the beginning.
+const RESUME_MIN_SECS: f64 = 5.0;
+/// Progress this close to the end counts as finished.
+const RESUME_END_MARGIN_SECS: f64 = 3.0;
+/// Playback progress is saved after this much movement (and on pause, episode change, close).
+const PROGRESS_SAVE_STEP_SECS: f64 = 15.0;
+/// Watch history older than this is downloaded again before a series starts playing.
+const HISTORY_MAX_AGE_ON_PLAY_MS: u64 = 15_000;
+/// Watch history older than this is downloaded again when the sidebar opens.
+const HISTORY_MAX_AGE_ON_SIDEBAR_MS: u64 = 60_000;
+const INITIAL_MP4_PROBE_END: u64 = 512 * 1024 - 1;
 
 /// Safety cap on iterative `MoovProbe` HTTP range hops per episode resolution.
 const MAX_MP4_PROBE_STEPS: usize = 16;
@@ -274,6 +284,10 @@ struct ResolvePipeline {
     probe_step_count: usize,
     probe_range_start: u64,
     probe_range_end: u64,
+    /// Where playback starts in the chosen episode (resume point), in seconds.
+    start_secs: f64,
+    /// Already waited once for a watch-history download.
+    history_waited: bool,
 }
 
 enum HttpJobKind {
@@ -310,10 +324,6 @@ enum HttpJobKind {
     AppSearch {
         query: String,
         target: FeedTarget,
-    },
-    DetailForSidebar {
-        series_id: String,
-        host_idx: usize,
     },
     DetailForBrowse {
         request_id: Id,
@@ -383,12 +393,11 @@ enum CloudCall {
     },
 }
 
-/// Plugin modal the host is showing for us. Refreshes re-send the library and login modals.
+/// Plugin modal the host is showing for us. Refreshes re-send the login and settings modals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ModalKind {
     #[default]
     None,
-    Library,
     Login,
     Settings,
 }
@@ -434,9 +443,6 @@ enum DeviceWork {
         cursor: FeedCursor,
         target: FeedTarget,
     },
-    DetailForSidebar {
-        series_id: String,
-    },
     DetailForBrowse {
         request_id: Id,
         series_id: String,
@@ -474,8 +480,6 @@ pub struct HongguoControlPlugin {
     pending_after_device: Vec<DeviceWork>,
     rng_fallback_state: u64,
     modal: ModalKind,
-    /// Series whose catalog the library detail page is waiting for.
-    detail_pending: Option<String>,
     /// Account credential from the host secret store; never written to plugin state.
     credential: Option<StoredCredential>,
     secret_read_op: Option<Id>,
@@ -486,6 +490,11 @@ pub struct HongguoControlPlugin {
     cloud_round: u64,
     cloud_round_pending: usize,
     cloud_round_error: Option<String>,
+    /// A watch-history download is in flight; resolves wait for it to pick the episode.
+    history_fetch_in_flight: bool,
+    last_history_fetch_ms: u64,
+    /// Resolves parked until the in-flight history download lands.
+    history_waiters: Vec<ResolvePipeline>,
 }
 
 impl HongguoControlPlugin {
@@ -620,6 +629,10 @@ impl HongguoControlPlugin {
                 win.overlay_window = None;
                 if let Some(np) = self.view.now_playing.as_mut() {
                     np.paused = snapshot.paused;
+                    np.opened = true;
+                    if snapshot.position.is_finite() && snapshot.position > 0.0 {
+                        np.position_secs = snapshot.position;
+                    }
                 }
                 let speed = self.persisted.settings.playback_speed();
                 if (speed - 1.0).abs() > 0.01 {
@@ -627,7 +640,7 @@ impl HongguoControlPlugin {
                 }
                 // Persist watch history & sticky host outside SourceResolve's request_cancel scope.
                 self.save_state(host, false);
-                self.upload_watch_progress(host, cmds);
+                self.save_progress(host, cmds);
                 // Launch auto-danmaku outside SourceResolve's request_cancel scope (deduplicated).
                 self.ensure_danmaku_for_now_playing(host, win, cmds);
                 self.push_ui_refresh(cmds);
@@ -646,12 +659,21 @@ impl HongguoControlPlugin {
                     self.push_ui_refresh(cmds);
                 }
             }
+            HostEvent::Tick {
+                position, paused, ..
+            } => self.on_progress_tick(host, position, paused, cmds),
             HostEvent::MediaEnded { .. } => {
-                self.record_now_playing_watched(host);
+                // Finished: the next play of this series starts at the following episode.
+                if let Some(np) = self.view.now_playing.as_mut()
+                    && np.duration_secs > 0.0
+                {
+                    np.position_secs = np.duration_secs;
+                }
+                self.save_progress(host, cmds);
                 self.push_ui_refresh(cmds);
             }
             HostEvent::MediaClosed { .. } => {
-                self.record_now_playing_watched(host);
+                self.save_progress(host, cmds);
                 win.current_media = None;
                 win.overlay_generation = None;
                 win.overlay_window = None;
@@ -685,6 +707,10 @@ impl HongguoControlPlugin {
                 sidebar_mode,
                 ..
             } => {
+                if sidebar_open && !win.sidebar_open {
+                    // Show what was watched on the phone meanwhile.
+                    self.refresh_history_if_stale(host, HISTORY_MAX_AGE_ON_SIDEBAR_MS, cmds);
+                }
                 win.sidebar_open = sidebar_open;
                 win.sidebar_mode = Some(sidebar_mode);
             }
@@ -827,17 +853,14 @@ impl HongguoControlPlugin {
                 ));
             }
             ACT_OPEN_EPISODES => {
-                // The full episode list of what is playing lives on its library detail page.
-                match self
-                    .view
-                    .now_playing
-                    .as_ref()
-                    .map(|np| np.series_id.clone())
-                    .filter(|sid| !sid.is_empty())
-                {
-                    Some(sid) => self.open_drama_detail(host, &sid, cmds),
-                    None => self.show_library(host, cmds),
+                if self.view.now_playing.is_some() {
+                    self.view.page = SidebarPage::Watching;
+                } else {
+                    self.view.page = SidebarPage::Discover;
+                    self.ensure_tab_loaded(host, cmds);
                 }
+                self.focus_plugin_sidebar(win, cmds);
+                self.push_ui_refresh(cmds);
             }
             CMD_NEXT_EPISODE => {
                 self.step_episode(1, cmds);
@@ -885,59 +908,102 @@ impl HongguoControlPlugin {
                 self.push_ui_refresh(cmds);
             }
             CMD_LIBRARY => {
-                self.view.detail_open = false;
-                self.detail_pending = None;
+                self.view.page = SidebarPage::Discover;
+                self.view.error_banner = None;
                 self.ensure_tab_loaded(host, cmds);
-                self.show_library(host, cmds);
+                self.focus_plugin_sidebar(win, cmds);
+                self.push_ui_refresh(cmds);
             }
             CMD_SEARCH => {
+                self.view.page = SidebarPage::Discover;
                 self.view.active_tab = NavTab::Search;
-                self.view.detail_open = false;
-                self.detail_pending = None;
                 self.view.error_banner = None;
-                self.show_library(host, cmds);
+                self.focus_plugin_sidebar(win, cmds);
+                self.push_ui_refresh(cmds);
             }
             CMD_SETTINGS => {
                 self.open_settings(host, cmds);
+            }
+            ACT_PAGE_WATCHING => {
+                self.view.page = SidebarPage::Watching;
+                self.view.error_banner = None;
+                self.push_ui_refresh(cmds);
+            }
+            ACT_PAGE_DISCOVER => {
+                self.view.page = SidebarPage::Discover;
+                self.view.error_banner = None;
+                self.ensure_tab_loaded(host, cmds);
+                self.push_ui_refresh(cmds);
+            }
+            ACT_PAGE_MINE => {
+                self.view.page = SidebarPage::Mine;
+                self.view.error_banner = None;
+                self.refresh_history_if_stale(host, HISTORY_MAX_AGE_ON_SIDEBAR_MS, cmds);
+                self.push_ui_refresh(cmds);
             }
             ACT_TAB_RECOMMEND => self.switch_tab(host, NavTab::Recommend, cmds),
             ACT_TAB_RANK => self.switch_tab(host, NavTab::Rank, cmds),
             ACT_TAB_CATEGORY => self.switch_tab(host, NavTab::Category, cmds),
             ACT_TAB_SEARCH => self.switch_tab(host, NavTab::Search, cmds),
-            ACT_TAB_LIBRARY => self.switch_tab(host, NavTab::Library, cmds),
             ACT_MINE_FAVORITES => {
+                self.view.page = SidebarPage::Mine;
                 self.view.mine_sub = MineSub::Favorites;
-                self.switch_tab(host, NavTab::Library, cmds);
-            }
-            ACT_MINE_HISTORY => {
-                self.view.mine_sub = MineSub::History;
-                self.switch_tab(host, NavTab::Library, cmds);
-            }
-            ACT_LIB_BACK => {
-                self.view.detail_open = false;
-                self.detail_pending = None;
                 self.view.error_banner = None;
                 self.push_ui_refresh(cmds);
             }
+            ACT_MINE_HISTORY => {
+                self.view.page = SidebarPage::Mine;
+                self.view.mine_sub = MineSub::History;
+                self.view.error_banner = None;
+                self.refresh_history_if_stale(host, HISTORY_MAX_AGE_ON_SIDEBAR_MS, cmds);
+                self.push_ui_refresh(cmds);
+            }
             ACT_REFRESH => {
-                if self.modal == ModalKind::Library && self.view.detail_open {
-                    self.refresh_detail(host, cmds);
-                } else {
-                    self.refresh_active_tab(host, cmds);
-                }
+                self.refresh_active_tab(host, cmds);
             }
             ACT_LOAD_MORE => {
                 self.load_more_active_tab(host, cmds);
             }
             ACT_SEARCH_SUBMIT => {
                 let raw = value.map_or_else(|| self.view.search_query.clone(), str::to_string);
-                self.submit_search(host, &raw, cmds);
+                self.submit_search(host, win, &raw, cmds);
+            }
+            ACT_SEARCH_CLEAR => {
+                self.view.search_query.clear();
+                self.view.search_items.clear();
+                self.view.search_cursor = FeedCursor::default();
+                self.view.page = SidebarPage::Discover;
+                self.view.active_tab = NavTab::Recommend;
+                self.view.error_banner = None;
+                self.ensure_tab_loaded(host, cmds);
+                self.push_ui_refresh(cmds);
             }
             ACT_EP_CHUNK_PICK => {
                 if let Some(chunk) = value.and_then(|v| v.trim().parse::<usize>().ok()) {
                     self.view.episode_chunk = chunk;
                     self.push_ui_refresh(cmds);
                 }
+            }
+            ACT_THEME_PICK => {
+                let theme_raw = value.unwrap_or("all").trim();
+                self.view.page = SidebarPage::Discover;
+                self.view.active_tab = NavTab::Category;
+                self.view.selected_theme = if theme_raw.is_empty() || theme_raw == "all" {
+                    None
+                } else {
+                    Some(theme_raw.to_string())
+                };
+                self.view.category_items.clear();
+                self.view.category_cursor = FeedCursor::default();
+                self.start_category_fetch(
+                    host,
+                    self.view.category,
+                    self.view.selected_theme.clone(),
+                    FeedCursor::default(),
+                    FeedTarget::Sidebar { append: false },
+                    cmds,
+                );
+                self.push_ui_refresh(cmds);
             }
             ACT_LOGIN | ACT_LOGIN_REFRESH => self.begin_login(host, cmds),
             ACT_LOGIN_POLL => self.poll_login(host, cmds),
@@ -1025,27 +1091,8 @@ impl HongguoControlPlugin {
                 );
                 self.push_ui_refresh(cmds);
             }
-        } else if let Some(theme_raw) = action_id.strip_prefix(ACT_PREFIX_THEME) {
-            self.view.selected_theme = if theme_raw == "all" {
-                None
-            } else {
-                Some(theme_raw.to_string())
-            };
-            self.view.category_items.clear();
-            self.view.category_cursor = FeedCursor::default();
-            self.start_category_fetch(
-                host,
-                self.view.category,
-                self.view.selected_theme.clone(),
-                FeedCursor::default(),
-                FeedTarget::Sidebar { append: false },
-                cmds,
-            );
-            self.push_ui_refresh(cmds);
-        } else if let Some(series_id) = action_id.strip_prefix(ACT_PREFIX_DRAMA) {
-            self.open_drama_detail(host, series_id, cmds);
         } else if let Some(series_id) = action_id.strip_prefix(ACT_PREFIX_PLAY_DRAMA) {
-            self.close_library(cmds);
+            self.view.page = SidebarPage::Watching;
             let title = self.find_drama_title(series_id);
             cmds.push(playback::open_source_entry(
                 SOURCE_ID,
@@ -1053,9 +1100,10 @@ impl HongguoControlPlugin {
                 None,
                 title,
             ));
+            self.push_ui_refresh(cmds);
         } else if let Some(rest) = action_id.strip_prefix(ACT_PREFIX_PLAY_EP) {
             if let Some((series_id, vid)) = rest.split_once('.') {
-                self.close_library(cmds);
+                self.view.page = SidebarPage::Watching;
                 let title = self.find_drama_title(series_id);
                 cmds.push(playback::open_source_entry(
                     SOURCE_ID,
@@ -1063,14 +1111,11 @@ impl HongguoControlPlugin {
                     None,
                     title,
                 ));
+                self.push_ui_refresh(cmds);
             }
         } else if let Some(chunk_str) = action_id.strip_prefix(ACT_PREFIX_EP_CHUNK) {
             if let Ok(chunk) = chunk_str.parse::<usize>() {
-                if self.modal == ModalKind::Library && self.view.detail_open {
-                    self.view.detail_chunk = chunk;
-                } else {
-                    self.view.episode_chunk = chunk;
-                }
+                self.view.episode_chunk = chunk;
                 self.push_ui_refresh(cmds);
             }
         } else if let Some(series_id) = action_id.strip_prefix(ACT_PREFIX_FAV) {
@@ -1087,70 +1132,58 @@ impl HongguoControlPlugin {
         values: &BTreeMap<String, String>,
         cmds: &mut Vec<HostCommand>,
     ) {
-        match modal_id {
-            MODAL_LIBRARY_ID => {
-                let query = clean_query(values.get("q").map_or("", String::as_str));
-                if query.is_empty() {
-                    // Shown inline under the search box; it also unlocks the form.
-                    cmds.push(toast("请输入要搜索的剧名"));
-                    return;
-                }
-                self.submit_search(host, &query, cmds);
+        if modal_id == MODAL_SETTINGS_ID {
+            if let Some(q) = values.get("quality") {
+                self.persisted.settings.quality = QualityPref::from_str_lossy(q);
             }
-            MODAL_SETTINGS_ID => {
-                if let Some(q) = values.get("quality") {
-                    self.persisted.settings.quality = QualityPref::from_str_lossy(q);
-                }
-                let prev_speed = self.persisted.settings.speed_index;
-                if let Some(si) = values
-                    .get("speed_index")
-                    .and_then(|v| v.parse::<usize>().ok())
-                {
-                    self.persisted.settings.speed_index = si;
-                    self.persisted.settings.normalize();
-                }
-                let prev_danmaku = self.persisted.settings.danmaku_enabled;
-                if let Some(dm) = values.get("danmaku_enabled") {
-                    self.persisted.settings.danmaku_enabled = parse_bool_str(dm);
-                }
-                if let Some(dp) = values.get("default_portrait") {
-                    self.persisted.settings.default_portrait = parse_bool_str(dp);
-                }
-                let prev_cloud_sync = self.persisted.settings.cloud_sync;
-                if let Some(cs) = values.get("cloud_sync") {
-                    self.persisted.settings.cloud_sync = parse_bool_str(cs);
-                }
-                self.save_state(host, true);
-                if self.modal == ModalKind::Settings {
-                    self.modal = ModalKind::None;
-                }
-                cmds.push(HostCommand::CloseModal {
-                    id: Some(MODAL_SETTINGS_ID.to_string()),
-                });
-                if !prev_cloud_sync && self.persisted.settings.cloud_sync {
-                    self.start_sync(host, cmds);
-                }
+            let prev_speed = self.persisted.settings.speed_index;
+            if let Some(si) = values
+                .get("speed_index")
+                .and_then(|v| v.parse::<usize>().ok())
+            {
+                self.persisted.settings.speed_index = si;
+                self.persisted.settings.normalize();
+            }
+            let prev_danmaku = self.persisted.settings.danmaku_enabled;
+            if let Some(dm) = values.get("danmaku_enabled") {
+                self.persisted.settings.danmaku_enabled = parse_bool_str(dm);
+            }
+            if let Some(dp) = values.get("default_portrait") {
+                self.persisted.settings.default_portrait = parse_bool_str(dp);
+            }
+            let prev_cloud_sync = self.persisted.settings.cloud_sync;
+            if let Some(cs) = values.get("cloud_sync") {
+                self.persisted.settings.cloud_sync = parse_bool_str(cs);
+            }
+            self.save_state(host, true);
+            if self.modal == ModalKind::Settings {
+                self.modal = ModalKind::None;
+            }
+            cmds.push(HostCommand::CloseModal {
+                id: Some(MODAL_SETTINGS_ID.to_string()),
+            });
+            if !prev_cloud_sync && self.persisted.settings.cloud_sync {
+                self.start_sync(host, cmds);
+            }
 
-                if self.persisted.settings.speed_index != prev_speed {
-                    cmds.push(playback::set_speed(
-                        self.persisted.settings.playback_speed(),
-                    ));
-                }
-                if prev_danmaku != self.persisted.settings.danmaku_enabled {
-                    if self.persisted.settings.danmaku_enabled {
-                        self.ensure_danmaku_for_now_playing(host, win, cmds);
-                    } else if let Some((media, generation)) = win.overlay_target() {
-                        cmds.push(HostCommand::ClearTimedOverlay {
-                            media,
-                            generation,
-                            track: DANMAKU_TRACK_ID.to_string(),
-                        });
-                    }
-                }
-                cmds.push(playback::show_osd("红果短剧设置已保存"));
-                self.push_ui_refresh(cmds);
+            if self.persisted.settings.speed_index != prev_speed {
+                cmds.push(playback::set_speed(
+                    self.persisted.settings.playback_speed(),
+                ));
             }
-            _ => {}
+            if prev_danmaku != self.persisted.settings.danmaku_enabled {
+                if self.persisted.settings.danmaku_enabled {
+                    self.ensure_danmaku_for_now_playing(host, win, cmds);
+                } else if let Some((media, generation)) = win.overlay_target() {
+                    cmds.push(HostCommand::ClearTimedOverlay {
+                        media,
+                        generation,
+                        track: DANMAKU_TRACK_ID.to_string(),
+                    });
+                }
+            }
+            cmds.push(playback::show_osd("红果短剧设置已保存"));
+            self.push_ui_refresh(cmds);
         }
     }
 
@@ -1162,7 +1195,6 @@ impl HongguoControlPlugin {
         cmds: &mut Vec<HostCommand>,
     ) {
         let kind = match modal_id {
-            MODAL_LIBRARY_ID => ModalKind::Library,
             MODAL_LOGIN_ID => ModalKind::Login,
             MODAL_SETTINGS_ID => ModalKind::Settings,
             _ => return,
@@ -1172,14 +1204,10 @@ impl HongguoControlPlugin {
             self.modal = ModalKind::None;
         }
         match kind {
-            ModalKind::Library => {
-                self.view.detail_open = false;
-                self.detail_pending = None;
-            }
             ModalKind::Login => {
-                // Like the 取消 button: back to the library or settings it was opened from.
+                // Like the 取消 button: back to settings if opened from there.
                 let return_to = self.cancel_login(host);
-                if showing && matches!(return_to, ModalKind::Library | ModalKind::Settings) {
+                if showing && return_to == ModalKind::Settings {
                     self.modal = return_to;
                 }
             }
@@ -1200,9 +1228,13 @@ impl HongguoControlPlugin {
         self.modal = kind;
     }
 
-    fn show_library<H: Host>(&mut self, host: &mut H, cmds: &mut Vec<HostCommand>) {
-        self.set_modal(host, ModalKind::Library);
-        self.push_ui_refresh(cmds);
+    fn focus_plugin_sidebar(&self, win: &mut WindowCtx, cmds: &mut Vec<HostCommand>) {
+        win.sidebar_open = true;
+        win.sidebar_mode = Some(SidebarTab::Plugins);
+        cmds.push(playback::focus_sidebar(
+            Some(true),
+            Some(SidebarTab::Plugins),
+        ));
     }
 
     fn open_settings<H: Host>(&mut self, host: &mut H, cmds: &mut Vec<HostCommand>) {
@@ -1210,25 +1242,12 @@ impl HongguoControlPlugin {
         self.push_ui_refresh(cmds);
     }
 
-    /// Closes the library before playback starts, so the video is not hidden behind it.
-    fn close_library(&mut self, cmds: &mut Vec<HostCommand>) {
-        if self.modal == ModalKind::Library {
-            self.modal = ModalKind::None;
-            cmds.push(HostCommand::CloseModal {
-                id: Some(MODAL_LIBRARY_ID.to_string()),
-            });
-        }
-        self.view.detail_open = false;
-        self.detail_pending = None;
-    }
-
     fn switch_tab<H: Host>(&mut self, host: &mut H, tab: NavTab, cmds: &mut Vec<HostCommand>) {
+        self.view.page = SidebarPage::Discover;
         self.view.active_tab = tab;
-        self.view.detail_open = false;
-        self.detail_pending = None;
         self.view.error_banner = None;
         self.ensure_tab_loaded(host, cmds);
-        self.show_library(host, cmds);
+        self.push_ui_refresh(cmds);
     }
 
     /// Starts the first page of the active tab's feed when it has none yet.
@@ -1262,85 +1281,32 @@ impl HongguoControlPlugin {
                     );
                 }
             }
-            NavTab::Search | NavTab::Library => {}
+            NavTab::Search => {}
         }
     }
 
-    /// Shows a drama's detail page (cover, actions, every episode) in the library.
-    fn open_drama_detail<H: Host>(
+    /// Runs a search and shows its results on the sidebar's Discover/Search tab.
+    fn submit_search<H: Host>(
         &mut self,
         host: &mut H,
-        series_id: &str,
+        win: &mut WindowCtx,
+        raw: &str,
         cmds: &mut Vec<HostCommand>,
     ) {
-        self.view.detail_open = true;
-        self.view.error_banner = None;
-        if let Some(cached) = self.get_cached_detail(series_id) {
-            self.view.detail_chunk = self.default_detail_chunk(&cached);
-            self.view.selected_drama = Some(cached);
-            self.detail_pending = None;
-        } else {
-            self.view.selected_drama = None;
-            self.view.detail_chunk = 0;
-            self.detail_pending = Some(series_id.to_string());
-            self.ensure_device_or_run(
-                host,
-                DeviceWork::DetailForSidebar {
-                    series_id: series_id.to_string(),
-                },
-                cmds,
-            );
-        }
-        self.show_library(host, cmds);
-    }
-
-    /// Re-fetches the catalog shown (or awaited) by the library detail page.
-    fn refresh_detail<H: Host>(&mut self, host: &mut H, cmds: &mut Vec<HostCommand>) {
-        let series_id = self.detail_pending.clone().or_else(|| {
-            self.view
-                .selected_drama
-                .as_ref()
-                .map(|d| d.series_id.clone())
-        });
-        self.view.error_banner = None;
-        if let Some(series_id) = series_id {
-            self.detail_pending = Some(series_id.clone());
-            self.ensure_device_or_run(host, DeviceWork::DetailForSidebar { series_id }, cmds);
-        }
-        self.push_ui_refresh(cmds);
-    }
-
-    /// Episode page holding what is playing, else the last watched episode.
-    fn default_detail_chunk(&self, detail: &DramaDetail) -> usize {
-        let vid = self
-            .view
-            .now_playing
-            .as_ref()
-            .filter(|np| np.series_id == detail.series_id)
-            .map(|np| np.vid.as_str())
-            .or_else(|| {
-                self.persisted
-                    .history_for(&detail.series_id)
-                    .map(|h| h.last_vid.as_str())
-            });
-        vid.and_then(|vid| detail.episodes.iter().position(|e| e.vid == vid))
-            .map_or(0, |pos| pos / EPISODE_CHUNK_SIZE)
-    }
-
-    /// Runs a search and shows its results on the library's search tab.
-    fn submit_search<H: Host>(&mut self, host: &mut H, raw: &str, cmds: &mut Vec<HostCommand>) {
         let query = clean_query(raw);
+        if query.is_empty() {
+            cmds.push(toast("请输入要搜索的剧名"));
+            return;
+        }
+        self.view.page = SidebarPage::Discover;
         self.view.active_tab = NavTab::Search;
-        self.view.detail_open = false;
-        self.detail_pending = None;
         self.view.error_banner = None;
         self.view.search_query = query.clone();
-        if !query.is_empty() {
-            self.view.search_items.clear();
-            self.view.search_cursor = FeedCursor::default();
-            self.start_search_fetch(host, query, 1, FeedTarget::Sidebar { append: false });
-        }
-        self.show_library(host, cmds);
+        self.view.search_items.clear();
+        self.view.search_cursor = FeedCursor::default();
+        self.start_search_fetch(host, query, 1, FeedTarget::Sidebar { append: false });
+        self.focus_plugin_sidebar(win, cmds);
+        self.push_ui_refresh(cmds);
     }
 
     fn handle_source_entry_action<H: Host>(
@@ -1439,13 +1405,7 @@ impl HongguoControlPlugin {
             .view
             .now_playing
             .as_ref()
-            .map(|np| np.series_id.as_str())
-            .or_else(|| {
-                self.view
-                    .selected_drama
-                    .as_ref()
-                    .map(|d| d.series_id.as_str())
-            });
+            .map(|np| np.series_id.as_str());
         let next_idx = current_sid
             .and_then(|sid| candidates.iter().position(|(id, _)| id == sid))
             .map(|pos| (pos + 1) % candidates.len())
@@ -1466,22 +1426,33 @@ impl HongguoControlPlugin {
                 .map(|d| (d.series_id.clone(), d.title.clone()))
                 .collect()
         };
-        let primary = match self.view.active_tab {
-            NavTab::Recommend => self
-                .view
-                .home_sections
-                .get(self.view.home_section_idx)
-                .map(|(_, items)| from_summaries(items))
-                .unwrap_or_default(),
-            NavTab::Rank => from_summaries(&self.view.rank_items),
-            NavTab::Category => from_summaries(&self.view.category_items),
-            NavTab::Search => from_summaries(&self.view.search_items),
-            NavTab::Library => self
-                .persisted
-                .favorites
-                .iter()
-                .map(|f| (f.series_id.clone(), f.title.clone()))
-                .collect(),
+        let primary = if self.view.page == SidebarPage::Mine {
+            match self.view.mine_sub {
+                MineSub::Favorites => self
+                    .persisted
+                    .favorites
+                    .iter()
+                    .map(|f| (f.series_id.clone(), f.title.clone()))
+                    .collect(),
+                MineSub::History => self
+                    .persisted
+                    .history
+                    .iter()
+                    .map(|h| (h.series_id.clone(), h.title.clone()))
+                    .collect(),
+            }
+        } else {
+            match self.view.active_tab {
+                NavTab::Recommend => self
+                    .view
+                    .home_sections
+                    .get(self.view.home_section_idx)
+                    .map(|(_, items)| from_summaries(items))
+                    .unwrap_or_default(),
+                NavTab::Rank => from_summaries(&self.view.rank_items),
+                NavTab::Category => from_summaries(&self.view.category_items),
+                NavTab::Search => from_summaries(&self.view.search_items),
+            }
         };
         if !primary.is_empty() {
             return primary;
@@ -1685,8 +1656,12 @@ impl HongguoControlPlugin {
             probe_step_count: 0,
             probe_range_start: 0,
             probe_range_end: INITIAL_MP4_PROBE_END,
+            start_secs: 0.0,
+            history_waited: false,
         });
 
+        // Picks up progress made on the phone; downloads while the catalog is fetched.
+        self.refresh_history_if_stale(host, HISTORY_MAX_AGE_ON_PLAY_MS, cmds);
         self.ensure_device_or_run(host, DeviceWork::Resolve(pipeline), cmds);
     }
 
@@ -1914,9 +1889,6 @@ impl HongguoControlPlugin {
                     cmds.push(source_error(rid, "搜索请求提交失败"));
                 }
             }
-            DeviceWork::DetailForSidebar { series_id } => {
-                self.start_detail_for_sidebar(host, device, series_id, 0);
-            }
             DeviceWork::DetailForBrowse {
                 request_id,
                 series_id,
@@ -1981,13 +1953,6 @@ impl HongguoControlPlugin {
                     cmds.push(source_error(request_id, "红果搜索服务暂时不可用"));
                 }
             },
-            DeviceWork::DetailForSidebar { series_id } => {
-                if self.detail_pending.as_deref() == Some(series_id.as_str()) {
-                    self.view.error_banner =
-                        Some("暂时连不上红果服务，剧集目录没有拉取成功，请稍后重试".into());
-                }
-                self.push_ui_refresh(cmds);
-            }
             DeviceWork::DetailForBrowse { request_id, .. } => {
                 cmds.push(source_error(
                     request_id,
@@ -2001,7 +1966,10 @@ impl HongguoControlPlugin {
                 ));
             }
             DeviceWork::Danmaku { .. } => {}
-            DeviceWork::Cloud { round, .. } => {
+            DeviceWork::Cloud { call, round } => {
+                if matches!(call, CloudCall::HistoryList) {
+                    self.history_fetch_done(host, cmds);
+                }
                 log_warn(cmds, "hongguo cloud: anonymous device session unavailable");
                 self.cloud_call_done(
                     host,
@@ -2092,6 +2060,7 @@ impl HongguoControlPlugin {
         self.close_jobs(host, |job| job.cancel_request_id == Some(request_id));
         self.pending_after_device
             .retain(|w| device_work_request_id(w) != Some(request_id));
+        self.history_waiters.retain(|p| p.request_id != request_id);
     }
 
     /// Drops in-flight HTTP jobs (and their streams) that match `pred`.
@@ -2243,43 +2212,6 @@ impl HongguoControlPlugin {
         );
     }
 
-    fn start_detail_for_sidebar<H: Host>(
-        &mut self,
-        host: &mut H,
-        device: &DeviceSession,
-        series_id: String,
-        host_idx: usize,
-    ) {
-        let awaited = self.detail_pending.as_deref() == Some(series_id.as_str());
-        let Some(&api_host) = DETAIL_HOSTS.get(host_idx) else {
-            if awaited {
-                self.view.error_banner = Some(DETAIL_FAILED_MESSAGE.into());
-            }
-            return;
-        };
-        let now = self.now_ms(host);
-        let built = self.with_rng(host, |rng| {
-            build_detail_preload_request(device, api_host, &series_id, now, rng)
-        });
-        let started = built.is_ok_and(|spec| {
-            self.start_http(
-                host,
-                spec,
-                HttpJobKind::DetailForSidebar {
-                    series_id,
-                    host_idx,
-                },
-                MAX_API_BODY_BYTES,
-                false,
-                None,
-            )
-            .is_ok()
-        });
-        if !started && awaited {
-            self.view.error_banner = Some(DETAIL_FAILED_MESSAGE.into());
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn start_detail_for_browse<H: Host>(
         &mut self,
@@ -2366,29 +2298,37 @@ impl HongguoControlPlugin {
 
         // Stage 2: Pick target EpisodeInfo if not yet selected.
         if pipeline.episode.is_none() {
+            if self.history_fetch_in_flight && !pipeline.history_waited {
+                // The account's history may move the resume point (e.g. watched on the phone).
+                pipeline.history_waited = true;
+                self.history_waiters.push(*pipeline);
+                return;
+            }
             let Some(detail) = pipeline.detail.as_ref() else {
                 cmds.push(source_error(pipeline.request_id, "缺少剧集详情"));
                 return;
             };
+            let history = self.persisted.history_for(&detail.series_id);
             let chosen = if let Some(ref vid) = pipeline.target_vid {
-                detail.find_episode_by_vid(vid).cloned()
+                detail.find_episode_by_vid(vid).map(|ep| {
+                    let start = history
+                        .filter(|h| h.last_vid == ep.vid)
+                        .map_or(0.0, |h| resume_offset(h.last_position_ms, ep.duration_secs));
+                    (ep.clone(), start)
+                })
             } else {
-                // `playable_folder: true` -> resume last watched episode or ep 1.
-                self.persisted
-                    .history_for(&detail.series_id)
-                    .and_then(|h| {
-                        detail
-                            .find_episode_by_vid(&h.last_vid)
-                            .or_else(|| detail.find_episode_by_index(h.last_episode_index))
-                    })
-                    .or_else(|| detail.episodes.first())
-                    .cloned()
+                // `playable_folder: true` -> resume where the account left off, or ep 1.
+                history
+                    .and_then(|h| resume_point(h, detail))
+                    .map(|(ep, start)| (ep.clone(), start))
+                    .or_else(|| detail.episodes.first().map(|ep| (ep.clone(), 0.0)))
             };
-            let Some(ep) = chosen else {
+            let Some((ep, start)) = chosen else {
                 cmds.push(source_error(pipeline.request_id, "该短剧暂无可播放集数"));
                 return;
             };
             pipeline.episode = Some(ep);
+            pipeline.start_secs = start;
         }
 
         // Stage 3: Fetch video_tab play model (sticky host first, then remaining VIDEO_TAB_HOSTS).
@@ -2587,7 +2527,6 @@ impl HongguoControlPlugin {
                     self.start_search_fetch(host, q, 1, FeedTarget::Sidebar { append: false });
                 }
             }
-            NavTab::Library => {}
         }
         self.push_ui_refresh(cmds);
     }
@@ -3058,45 +2997,6 @@ impl HongguoControlPlugin {
                     }
                 }
             }
-            HttpJobKind::DetailForSidebar {
-                series_id,
-                host_idx,
-            } => {
-                let parsed =
-                    outcome.and_then(|done| parse_detail_preload_response(&done.body, &series_id));
-                match parsed {
-                    Ok(detail) => {
-                        self.cache_detail(detail.clone());
-                        if self.detail_pending.as_deref() == Some(series_id.as_str()) {
-                            self.detail_pending = None;
-                            let same = self
-                                .view
-                                .selected_drama
-                                .as_ref()
-                                .is_some_and(|d| d.series_id == series_id);
-                            if !same {
-                                self.view.detail_chunk = self.default_detail_chunk(&detail);
-                            }
-                            self.view.selected_drama = Some(detail);
-                            self.view.error_banner = None;
-                        }
-                        self.push_ui_refresh(cmds);
-                    }
-                    Err(err) => {
-                        if host_idx + 1 < DETAIL_HOSTS.len()
-                            && let Some(dev) = self.persisted.device.clone()
-                        {
-                            self.start_detail_for_sidebar(host, &dev, series_id, host_idx + 1);
-                        } else {
-                            log_warn(cmds, format!("hongguo detail: {err}"));
-                            if self.detail_pending.as_deref() == Some(series_id.as_str()) {
-                                self.view.error_banner = Some(DETAIL_FAILED_MESSAGE.into());
-                            }
-                        }
-                        self.push_ui_refresh(cmds);
-                    }
-                }
-            }
             HttpJobKind::DetailForBrowse {
                 request_id,
                 series_id,
@@ -3195,7 +3095,10 @@ impl HongguoControlPlugin {
                                 }
                             }
                             Err(_) => {
-                                pipeline.video_tab_idx += 1;
+                                // Every video_tab host serves the same catalog, so a well-formed
+                                // answer without a playable codec will not improve on another
+                                // host: go straight to the fallback endpoint.
+                                pipeline.video_tab_idx = pipeline.video_tab_hosts.len();
                                 if let Some(dev) = self.persisted.device.clone() {
                                     self.advance_resolve_pipeline(host, &dev, pipeline, cmds);
                                 }
@@ -3400,8 +3303,18 @@ impl HongguoControlPlugin {
                     return;
                 };
 
+                // Hand the stream role the CDN URL the probe just proved working first; the
+                // primary may have failed (403/timeout) and would cost another round trip.
+                let reordered;
+                let selected = match pipeline.probe_urls.get(pipeline.probe_url_idx) {
+                    Some(working) if pipeline.probe_url_idx > 0 => {
+                        reordered = prefer_working_url(selected, working);
+                        &reordered
+                    }
+                    _ => selected,
+                };
                 let now = self.now_ms(host);
-                let media = match build_resolved_media(
+                let mut media = match build_resolved_media(
                     host,
                     detail,
                     ep,
@@ -3426,6 +3339,10 @@ impl HongguoControlPlugin {
                     }
                 };
 
+                if pipeline.start_secs > 0.0 {
+                    media.start_position_secs = Some(pipeline.start_secs);
+                }
+
                 let ep_num = ep.index.max(1);
                 let duration_secs = if selected.duration_secs > 0.0 {
                     selected.duration_secs
@@ -3433,6 +3350,8 @@ impl HongguoControlPlugin {
                     ep.duration_secs
                 };
 
+                // Keep how far the outgoing episode got before it is replaced.
+                self.save_progress(host, cmds);
                 self.view.now_playing = Some(NowPlayingState {
                     series_id: detail.series_id.clone(),
                     drama_title: detail.title.clone(),
@@ -3446,17 +3365,11 @@ impl HongguoControlPlugin {
                     codec: selected.codec.clone(),
                     duration_secs,
                     paused: false,
+                    position_secs: pipeline.start_secs,
+                    ..NowPlayingState::default()
                 });
                 // The sidebar's episode grid reads the playing catalog from the cache.
                 self.cache_detail(detail.clone());
-                if self
-                    .view
-                    .selected_drama
-                    .as_ref()
-                    .is_some_and(|d| d.series_id == detail.series_id)
-                {
-                    self.view.selected_drama = Some(detail.clone());
-                }
                 if let Some(pos) = detail.episodes.iter().position(|e| e.vid == ep.vid) {
                     self.view.episode_chunk = pos / EPISODE_CHUNK_SIZE;
                 }
@@ -3473,6 +3386,7 @@ impl HongguoControlPlugin {
                     last_episode_index: ep_num,
                     watched_indices: vec![ep_num],
                     updated_at_ms: now,
+                    last_position_ms: (pipeline.start_secs * 1000.0) as u64,
                 });
 
                 cmds.push(HostCommand::ResolveStream {
@@ -3832,7 +3746,6 @@ impl HongguoControlPlugin {
         cmds.push(set_statuses(build_statuses(&self.persisted, &self.view)));
         cmds.push(set_toolbar(build_toolbar(&self.persisted, &self.view)));
         let modal = match self.modal {
-            ModalKind::Library => Some(build_library_modal(&self.persisted, &self.view)),
             ModalKind::Login => self.view.login.as_ref().map(build_login_modal),
             ModalKind::Settings => Some(build_settings_modal(&self.persisted, &self.view)),
             ModalKind::None => None,
@@ -3847,19 +3760,56 @@ impl HongguoControlPlugin {
     /// Catalog of the drama that is playing (cover and episode grid in the sidebar).
     fn playing_detail(&self) -> Option<&DramaDetail> {
         let sid = self.view.now_playing.as_ref()?.series_id.as_str();
-        self.detail_cache
-            .iter()
-            .rev()
-            .find(|d| d.series_id == sid)
-            .or_else(|| {
-                self.view
-                    .selected_drama
-                    .as_ref()
-                    .filter(|d| d.series_id == sid)
-            })
+        self.detail_cache.iter().rev().find(|d| d.series_id == sid)
     }
 
-    fn record_now_playing_watched<H: Host>(&mut self, host: &mut H) {
+    /// Saves how far the playing episode got to local history and, when signed in, to the
+    /// account. Skipped until the host opened the episode, and when nothing moved.
+    fn save_progress<H: Host>(&mut self, host: &mut H, cmds: &mut Vec<HostCommand>) {
+        let Some(np) = self
+            .view
+            .now_playing
+            .as_mut()
+            .filter(|np| np.opened && !np.series_id.is_empty())
+        else {
+            return;
+        };
+        let position_ms = (np.position_secs.max(0.0) * 1000.0) as u64;
+        if np.saved_position_ms == Some(position_ms) {
+            return;
+        }
+        np.saved_position_ms = Some(position_ms);
+        self.record_now_playing_watched(host, position_ms);
+        self.upload_watch_progress(host, position_ms, cmds);
+    }
+
+    /// Host progress tick (5 Hz): saves every [`PROGRESS_SAVE_STEP_SECS`] of playback and on pause.
+    fn on_progress_tick<H: Host>(
+        &mut self,
+        host: &mut H,
+        position: f64,
+        paused: bool,
+        cmds: &mut Vec<HostCommand>,
+    ) {
+        let Some(np) = self.view.now_playing.as_mut().filter(|np| np.opened) else {
+            return;
+        };
+        if position.is_finite() && position >= 0.0 {
+            np.position_secs = position;
+        }
+        let saved_secs = np.saved_position_ms.unwrap_or(0) as f64 / 1000.0;
+        let paused_now = paused && !np.paused;
+        let moved = (np.position_secs - saved_secs).abs() >= PROGRESS_SAVE_STEP_SECS;
+        if np.paused != paused {
+            np.paused = paused;
+            self.push_ui_refresh(cmds);
+        }
+        if paused_now || (!paused && moved) {
+            self.save_progress(host, cmds);
+        }
+    }
+
+    fn record_now_playing_watched<H: Host>(&mut self, host: &mut H, position_ms: u64) {
         let Some(np) = self.view.now_playing.clone() else {
             return;
         };
@@ -3878,6 +3828,7 @@ impl HongguoControlPlugin {
             last_episode_index: np.episode_index.max(1),
             watched_indices: vec![np.episode_index.max(1)],
             updated_at_ms: now,
+            last_position_ms: position_ms,
         });
         self.save_state(host, false);
     }
@@ -3935,12 +3886,6 @@ impl HongguoControlPlugin {
             .now_playing
             .as_ref()
             .map(|np| np.series_id.as_str())
-            .or_else(|| {
-                self.view
-                    .selected_drama
-                    .as_ref()
-                    .map(|d| d.series_id.as_str())
-            })
             .filter(|s| !s.is_empty())?;
         Some(self.build_favorite_entry_for_series(host, sid))
     }
@@ -3951,13 +3896,7 @@ impl HongguoControlPlugin {
         series_id: &str,
     ) -> FavoriteEntry {
         let now = self.now_ms(host);
-        if let Some(d) = self
-            .view
-            .selected_drama
-            .as_ref()
-            .filter(|d| d.series_id == series_id)
-            .or_else(|| self.detail_cache.iter().find(|d| d.series_id == series_id))
-        {
+        if let Some(d) = self.detail_cache.iter().find(|d| d.series_id == series_id) {
             return FavoriteEntry {
                 series_id: d.series_id.clone(),
                 title: d.title.clone(),
@@ -4075,10 +4014,52 @@ fn device_work_request_id(work: &DeviceWork) -> Option<Id> {
         | DeviceWork::AppSearch { target, .. } => target_request_id(target),
         DeviceWork::DetailForBrowse { request_id, .. } => Some(*request_id),
         DeviceWork::Resolve(pipeline) => Some(pipeline.request_id),
-        DeviceWork::DetailForSidebar { .. }
-        | DeviceWork::Danmaku { .. }
-        | DeviceWork::Cloud { .. } => None,
+        DeviceWork::Danmaku { .. } | DeviceWork::Cloud { .. } => None,
     }
+}
+
+/// Returns `selected` with `working` as the primary URL and every other URL kept as a fallback.
+fn prefer_working_url(selected: &SelectedStream, working: &str) -> SelectedStream {
+    let mut out = selected.clone();
+    let mut urls = vec![out.primary_url.clone()];
+    urls.extend(out.fallback_urls.iter().cloned());
+    urls.retain(|u| u != working);
+    out.primary_url = working.to_owned();
+    out.fallback_urls = urls;
+    out
+}
+
+/// Where a series resumes: the last episode at its saved position, or the following episode
+/// when that one was watched to the end.
+fn resume_point<'a>(
+    history: &HistoryEntry,
+    detail: &'a DramaDetail,
+) -> Option<(&'a EpisodeInfo, f64)> {
+    let ep = detail
+        .find_episode_by_vid(&history.last_vid)
+        .or_else(|| detail.find_episode_by_index(history.last_episode_index))?;
+    let position = history.last_position_ms as f64 / 1000.0;
+    if ep.duration_secs > 0.0
+        && position >= ep.duration_secs - RESUME_END_MARGIN_SECS
+        && let Some(next) = detail.find_episode_by_index(ep.index + 1)
+    {
+        return Some((next, 0.0));
+    }
+    Some((
+        ep,
+        resume_offset(history.last_position_ms, ep.duration_secs),
+    ))
+}
+
+/// Start offset for a saved position: none near either end of the episode.
+fn resume_offset(position_ms: u64, duration_secs: f64) -> f64 {
+    let position = position_ms as f64 / 1000.0;
+    if position < RESUME_MIN_SECS
+        || (duration_secs > 0.0 && position >= duration_secs - RESUME_END_MARGIN_SECS)
+    {
+        return 0.0;
+    }
+    position
 }
 
 fn take_pipeline_for_retry(p: &mut ResolvePipeline) -> Box<ResolvePipeline> {
@@ -4100,6 +4081,8 @@ fn take_pipeline_for_retry(p: &mut ResolvePipeline) -> Box<ResolvePipeline> {
         probe_step_count: p.probe_step_count,
         probe_range_start: p.probe_range_start,
         probe_range_end: p.probe_range_end,
+        start_secs: p.start_secs,
+        history_waited: p.history_waited,
     })
 }
 
@@ -4324,6 +4307,25 @@ mod tests {
     }
 
     #[test]
+    fn prefer_working_url_promotes_probe_url_and_keeps_others_as_fallbacks() {
+        let selected = SelectedStream {
+            primary_url: "https://a/v".into(),
+            fallback_urls: vec!["https://b/v".into(), "https://c/v".into()],
+            key: None,
+            definition: String::new(),
+            codec: String::new(),
+            width: 0,
+            height: 0,
+            vertical: true,
+            duration_secs: 0.0,
+            url_expire_secs: 0,
+        };
+        let out = prefer_working_url(&selected, "https://b/v");
+        assert_eq!(out.primary_url, "https://b/v");
+        assert_eq!(out.fallback_urls, vec!["https://a/v", "https://c/v"]);
+    }
+
+    #[test]
     fn control_commands_presets_settings_and_modals_work_end_to_end() {
         let (mut plugin, mut host, gen0) = boot_control_plugin();
 
@@ -4430,7 +4432,7 @@ mod tests {
             )
         );
 
-        // CMD_SEARCH & CMD_SETTINGS open respective modals.
+        // CMD_SEARCH focuses the sidebar on Discover/Search without a pop-up modal.
         let cmds = plugin
             .on_event(
                 scoped_event(
@@ -4444,9 +4446,14 @@ mod tests {
                 &mut host,
             )
             .unwrap();
+        assert_eq!(plugin.control.view.page, SidebarPage::Discover);
+        assert_eq!(plugin.control.view.active_tab, NavTab::Search);
         assert!(cmds.iter().any(|c| matches!(
             c,
-            HostCommand::OpenModal { modal } if modal.id == MODAL_LIBRARY_ID
+            HostCommand::FocusSidebar {
+                open: Some(true),
+                mode: Some(SidebarTab::Plugins)
+            }
         )));
 
         let cmds = plugin
@@ -4527,6 +4534,8 @@ mod tests {
             codec: "hevc".into(),
             duration_secs: 90.0,
             paused: false,
+            opened: true,
+            ..NowPlayingState::default()
         });
         let _ = host.inner.take_all_tasks();
         let mut settings_vals = BTreeMap::new();
@@ -4564,8 +4573,8 @@ mod tests {
             "danmaku payload must populate business_param.book_id with series_id: {dm_body}"
         );
 
-        // CMD_TOGGLE_FAVORITE on selected drama persists favorite cleanly.
-        plugin.control.view.selected_drama = Some(DramaDetail {
+        // CMD_TOGGLE_FAVORITE on now-playing drama persists favorite cleanly.
+        plugin.control.cache_detail(DramaDetail {
             series_id: "7777".into(),
             title: "测试热剧".into(),
             episode_count: 50,
@@ -4704,6 +4713,7 @@ mod tests {
             episode_index: 3,
             episode_count: 80,
             vertical: true,
+            opened: true,
             ..Default::default()
         });
         let _ = host.inner.take_all_tasks();
@@ -5152,6 +5162,8 @@ mod tests {
             codec: "hevc".into(),
             duration_secs: 90.0,
             paused: false,
+            opened: true,
+            ..NowPlayingState::default()
         });
 
         // OverlayWindowChanged without prior MediaOpened still launches auto-danmaku once.
@@ -5280,6 +5292,8 @@ mod tests {
             codec: "hevc".into(),
             duration_secs: 90.0,
             paused: false,
+            opened: true,
+            ..NowPlayingState::default()
         });
         plugin.control.danmaku_cache = Some(EpisodeDanmakuCache {
             vid: "8888".into(),
@@ -5830,8 +5844,8 @@ mod tests {
     fn qr_login_follows_redirects_and_keeps_the_credential_out_of_plugin_state() {
         let (mut plugin, mut host, gen0) = boot_control_plugin();
         plugin.control.persisted.settings.cloud_sync = false;
-        let mut seen = send(&mut plugin, &mut host, gen0, command(CMD_LIBRARY));
-        assert!(opens_modal(&seen, MODAL_LIBRARY_ID));
+        let mut seen = send(&mut plugin, &mut host, gen0, command(CMD_SETTINGS));
+        assert!(opens_modal(&seen, MODAL_SETTINGS_ID));
         let _ = host.inner.take_all_tasks();
 
         let op = login_until_secret_write(&mut plugin, &mut host, gen0, &mut seen);
@@ -5841,10 +5855,10 @@ mod tests {
             gen0,
             completed_ok(op, json!({ "stored": true, "revision": "2" })),
         );
-        assert!(opens_modal(&cmds, MODAL_LIBRARY_ID), "back to the library");
+        assert!(opens_modal(&cmds, MODAL_SETTINGS_ID), "back to settings");
         assert_eq!(toasts(&cmds), vec!["已登录红果账号".to_string()]);
         seen.extend(cmds);
-        assert_eq!(plugin.control.modal, ModalKind::Library);
+        assert_eq!(plugin.control.modal, ModalKind::Settings);
         assert!(plugin.control.view.login.is_none());
         assert!(plugin.control.credential.is_some());
         assert_eq!(
@@ -6050,6 +6064,194 @@ mod tests {
         assert_eq!(count_http(&host, "/bookshelf/"), 0);
     }
 
+    fn three_episode_detail() -> DramaDetail {
+        DramaDetail {
+            series_id: "7598772971283008537".into(),
+            title: "续播测试剧".into(),
+            episodes: (1..=3)
+                .map(|i| EpisodeInfo {
+                    vid: format!("760000{i}"),
+                    index: i,
+                    duration_secs: 90.0,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resume_point_continues_saved_episode_or_moves_past_finished_one() {
+        let detail = three_episode_detail();
+        let mut hist = HistoryEntry {
+            series_id: detail.series_id.clone(),
+            last_vid: "7600002".into(),
+            last_episode_index: 2,
+            last_position_ms: 40_000,
+            ..Default::default()
+        };
+        let (ep, start) = resume_point(&hist, &detail).unwrap();
+        assert_eq!((ep.index, start), (2, 40.0));
+
+        // Watched to the end: the next episode from the start.
+        hist.last_position_ms = 88_000;
+        let (ep, start) = resume_point(&hist, &detail).unwrap();
+        assert_eq!((ep.index, start), (3, 0.0));
+
+        // The last episode stays put; a barely started one restarts.
+        hist.last_vid = "7600003".into();
+        hist.last_episode_index = 3;
+        assert_eq!(resume_point(&hist, &detail).unwrap().0.index, 3);
+        assert_eq!(resume_offset(3_000, 90.0), 0.0);
+        assert_eq!(resume_offset(30_000, 0.0), 30.0);
+    }
+
+    #[test]
+    fn playing_a_series_waits_for_account_history_and_resumes_phone_progress() {
+        let (mut plugin, mut host, gen0) = logged_in_plugin();
+        plugin.control.cache_detail(three_episode_detail());
+        plugin.control.persisted.record_watch(HistoryEntry {
+            series_id: "7598772971283008537".into(),
+            last_vid: "7600001".into(),
+            last_episode_index: 1,
+            updated_at_ms: 1,
+            ..Default::default()
+        });
+
+        let _ = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            HostEvent::SourceResolve {
+                request_id: Id(500),
+                source_id: SOURCE_ID.into(),
+                folder_id: None,
+                entry_id: "drama/7598772971283008537".into(),
+                variant: Some("auto".into()),
+            },
+        );
+        // The catalog is cached, so only the account history is awaited.
+        let history = take_http(&mut host, "/read_history/list/");
+        assert_eq!(count_http(&host, "video_tab"), 0);
+
+        // The phone got to episode 2, 40 s in.
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            history.op,
+            200,
+            vec![],
+            br#"{"code":0,"data":{"has_more":false,"data_list":[{"book_id_str":"7598772971283008537","book_name":"resume","episode_cnt":3,"vid":"7600002","vid_index":2,"current_play_position":40000,"read_timestamp_ms":1796800000000,"is_delete":false}]}}"#,
+            true,
+        );
+        let tab = take_http(&mut host, "video_tab");
+        assert!(tab.url.contains("video_id=7600002"), "{}", tab.url);
+        let start = plugin
+            .control
+            .in_flight_http
+            .values()
+            .find_map(|job| match &job.kind {
+                HttpJobKind::ResolveVideoTab(p) => Some(p.start_secs),
+                _ => None,
+            })
+            .expect("video_tab job");
+        assert_eq!(start, 40.0);
+
+        // A second play right after does not download the history again.
+        let _ = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            HostEvent::SourceResolve {
+                request_id: Id(501),
+                source_id: SOURCE_ID.into(),
+                folder_id: None,
+                entry_id: "drama/7598772971283008537".into(),
+                variant: Some("auto".into()),
+            },
+        );
+        assert_eq!(count_http(&host, "/read_history/list/"), 0);
+        assert_eq!(count_http(&host, "video_tab"), 1);
+    }
+
+    #[test]
+    fn playback_progress_is_saved_and_uploaded_as_it_moves() {
+        let (mut plugin, mut host, gen0) = logged_in_plugin();
+        plugin.control.view.now_playing = Some(NowPlayingState {
+            series_id: "7598772971283008537".into(),
+            drama_title: "续播测试剧".into(),
+            vid: "7600002".into(),
+            episode_index: 2,
+            episode_count: 3,
+            duration_secs: 90.0,
+            ..Default::default()
+        });
+        let tick = |position: f64, paused: bool| HostEvent::Tick {
+            generation: gen0,
+            position,
+            duration: 90.0,
+            paused,
+        };
+        // Ticks before the host opened the episode belong to the previous one.
+        let _ = send(&mut plugin, &mut host, gen0, tick(70.0, false));
+        assert!(
+            plugin
+                .control
+                .persisted
+                .history_for("7598772971283008537")
+                .is_none()
+        );
+
+        plugin.control.view.now_playing.as_mut().unwrap().opened = true;
+        // Saved every 15 s of movement (MediaOpened saves the start).
+        let _ = send(&mut plugin, &mut host, gen0, tick(5.0, false));
+        assert_eq!(count_http(&host, "/read_history/update/"), 0);
+        let _ = send(&mut plugin, &mut host, gen0, tick(16.0, false));
+        let up = take_http(&mut host, "/read_history/update/");
+        assert!(
+            up.body
+                .unwrap()
+                .contains(r#""current_play_position":16000"#)
+        );
+        let _ = send(&mut plugin, &mut host, gen0, tick(21.0, false));
+        assert_eq!(count_http(&host, "/read_history/update/"), 0);
+
+        // Pausing saves at once; the same position is not saved twice.
+        let _ = send(&mut plugin, &mut host, gen0, tick(23.5, true));
+        let up = take_http(&mut host, "/read_history/update/");
+        assert!(
+            up.body
+                .unwrap()
+                .contains(r#""current_play_position":23500"#)
+        );
+        let _ = send(&mut plugin, &mut host, gen0, tick(23.5, true));
+        assert_eq!(count_http(&host, "/read_history/update/"), 0);
+        let hist = plugin
+            .control
+            .persisted
+            .history_for("7598772971283008537")
+            .unwrap();
+        assert_eq!(
+            (hist.last_vid.as_str(), hist.last_position_ms),
+            ("7600002", 23_500)
+        );
+
+        // Ending the episode records it as finished.
+        let _ = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            HostEvent::MediaEnded { generation: gen0 },
+        );
+        let hist = plugin
+            .control
+            .persisted
+            .history_for("7598772971283008537")
+            .unwrap();
+        assert_eq!(hist.last_position_ms, 90_000);
+    }
+
     #[test]
     fn sync_round_merges_cloud_lists_then_uploads_local_favorites() {
         let (mut plugin, mut host, gen0) = logged_in_plugin();
@@ -6141,34 +6343,58 @@ mod tests {
     }
 
     #[test]
-    fn library_search_detail_play_and_dismissal() {
+    fn sidebar_browse_search_play_and_settings() {
         let (mut plugin, mut host, gen0) = boot_control_plugin();
         plugin.control.persisted.device = Some(test_device());
 
-        let cmds = send(&mut plugin, &mut host, gen0, command(CMD_SEARCH));
-        assert!(opens_modal(&cmds, MODAL_LIBRARY_ID));
-        assert_eq!(plugin.control.view.active_tab, NavTab::Search);
+        // CMD_LIBRARY opens the sidebar on the Discover page without a modal.
+        let cmds = send(&mut plugin, &mut host, gen0, command(CMD_LIBRARY));
+        assert_eq!(plugin.control.view.page, SidebarPage::Discover);
+        assert_eq!(plugin.control.modal, ModalKind::None);
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            HostCommand::FocusSidebar {
+                open: Some(true),
+                mode: Some(SidebarTab::Plugins)
+            }
+        )));
         let _ = host.inner.take_all_tasks();
 
-        // An empty query is answered inline under the box and starts nothing.
+        // An empty query emits a toast and starts nothing.
         let cmds = send(
             &mut plugin,
             &mut host,
             gen0,
-            submit(MODAL_LIBRARY_ID, &[("q", "  \n ")]),
+            HostEvent::Action {
+                id: ACT_SEARCH_SUBMIT.into(),
+                value: Some("  \n ".into()),
+                snapshot: None,
+            },
         );
         assert_eq!(toasts(&cmds), vec!["请输入要搜索的剧名".to_string()]);
         assert!(host.inner.tasks.is_empty());
 
-        // A query is cleaned to one line and searched on the search tab.
+        // A query is cleaned to one line and searched in Discover/Search.
         let cmds = send(
             &mut plugin,
             &mut host,
             gen0,
-            submit(MODAL_LIBRARY_ID, &[("q", "  霸道\t总裁  ")]),
+            HostEvent::Action {
+                id: ACT_SEARCH_SUBMIT.into(),
+                value: Some("  霸道\t总裁  ".into()),
+                snapshot: None,
+            },
         );
-        assert!(opens_modal(&cmds, MODAL_LIBRARY_ID));
+        assert_eq!(plugin.control.view.page, SidebarPage::Discover);
+        assert_eq!(plugin.control.view.active_tab, NavTab::Search);
         assert_eq!(plugin.control.view.search_query, "霸道 总裁");
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            HostCommand::FocusSidebar {
+                open: Some(true),
+                mode: Some(SidebarTab::Plugins)
+            }
+        )));
         assert!(
             host.inner
                 .tasks
@@ -6177,50 +6403,23 @@ mod tests {
         );
         let _ = host.inner.take_all_tasks();
 
-        // A drama opens its detail page in the library and waits for its catalog.
-        let cmds = send(
-            &mut plugin,
-            &mut host,
-            gen0,
-            action(&format!("{ACT_PREFIX_DRAMA}7001")),
-        );
-        assert!(opens_modal(&cmds, MODAL_LIBRARY_ID));
-        assert!(plugin.control.view.detail_open);
-        assert_eq!(plugin.control.detail_pending.as_deref(), Some("7001"));
-        assert!(
-            host.inner
-                .tasks
-                .iter()
-                .any(|(_, t)| matches!(t, Task::HttpStart { .. }))
-        );
+        // Clearing search returns to Discover/Recommend.
+        let _ = send(&mut plugin, &mut host, gen0, action(ACT_SEARCH_CLEAR));
+        assert_eq!(plugin.control.view.active_tab, NavTab::Recommend);
+        assert!(plugin.control.view.search_query.is_empty());
 
-        // Playing an episode closes the library so the video is visible.
+        // Picking a drama starts playback and switches back to the Watching page.
         let cmds = send(
             &mut plugin,
             &mut host,
             gen0,
-            action(&format!("{ACT_PREFIX_PLAY_EP}7001.8001")),
+            action(&format!("{ACT_PREFIX_PLAY_DRAMA}7001")),
         );
-        assert!(closes_modal(&cmds, MODAL_LIBRARY_ID));
+        assert_eq!(plugin.control.view.page, SidebarPage::Watching);
         assert!(
             cmds.iter()
                 .any(|c| matches!(c, HostCommand::OpenSourceEntry { .. }))
         );
-        assert_eq!(plugin.control.modal, ModalKind::None);
-        assert!(plugin.control.detail_pending.is_none());
-
-        // Esc closes the library.
-        let _ = send(&mut plugin, &mut host, gen0, command(CMD_LIBRARY));
-        let cmds = send(
-            &mut plugin,
-            &mut host,
-            gen0,
-            HostEvent::ModalCancel {
-                id: MODAL_LIBRARY_ID.into(),
-            },
-        );
-        assert!(!opens_modal(&cmds, MODAL_LIBRARY_ID));
-        assert_eq!(plugin.control.modal, ModalKind::None);
 
         // Settings close themselves after saving.
         let cmds = send(&mut plugin, &mut host, gen0, command(CMD_SETTINGS));

@@ -7,8 +7,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::presets::{
-    ACT_TAB_CATEGORY, ACT_TAB_LIBRARY, ACT_TAB_RANK, ACT_TAB_RECOMMEND, ACT_TAB_SEARCH,
-    SPEED_STEPS, speed_at,
+    ACT_TAB_CATEGORY, ACT_TAB_RANK, ACT_TAB_RECOMMEND, ACT_TAB_SEARCH, SPEED_STEPS, speed_at,
 };
 
 /// Current persisted state schema version.
@@ -210,7 +209,17 @@ impl CategorySlug {
     }
 }
 
-/// Active tab inside the Hongguo library modal.
+/// Top-level page inside the Hongguo sidebar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarPage {
+    #[default]
+    Watching,
+    Discover,
+    Mine,
+}
+
+/// Active feed tab inside the sidebar's 「发现」 page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NavTab {
@@ -219,17 +228,10 @@ pub enum NavTab {
     Rank,
     Category,
     Search,
-    Library,
 }
 
 impl NavTab {
-    pub const ALL: [Self; 5] = [
-        Self::Recommend,
-        Self::Rank,
-        Self::Category,
-        Self::Search,
-        Self::Library,
-    ];
+    pub const ALL: [Self; 4] = [Self::Recommend, Self::Rank, Self::Category, Self::Search];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -237,7 +239,6 @@ impl NavTab {
             Self::Rank => "榜单",
             Self::Category => "分类",
             Self::Search => "搜索",
-            Self::Library => "我的",
         }
     }
 
@@ -247,12 +248,11 @@ impl NavTab {
             Self::Rank => ACT_TAB_RANK,
             Self::Category => ACT_TAB_CATEGORY,
             Self::Search => ACT_TAB_SEARCH,
-            Self::Library => ACT_TAB_LIBRARY,
         }
     }
 }
 
-/// Sub-list shown inside the library modal's 「我的」 tab.
+/// Sub-list shown inside the sidebar's 「我的」 page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MineSub {
@@ -362,6 +362,8 @@ pub struct HistoryEntry {
     pub last_episode_index: u32,
     pub watched_indices: Vec<u32>,
     pub updated_at_ms: u64,
+    /// Playback position in `last_vid`, in milliseconds (0 = from the start).
+    pub last_position_ms: u64,
 }
 
 impl HistoryEntry {
@@ -657,6 +659,7 @@ impl PluginPersistedState {
                     if row.updated_at_ms > local.updated_at_ms && !row.last_vid.is_empty() {
                         local.last_vid = row.last_vid.clone();
                         local.last_episode_index = row.last_episode_index;
+                        local.last_position_ms = row.last_position_ms;
                         local.updated_at_ms = row.updated_at_ms;
                     }
                     if local.title.trim().is_empty() {
@@ -812,6 +815,12 @@ pub struct NowPlayingState {
     pub codec: String,
     pub duration_secs: f64,
     pub paused: bool,
+    /// Last playback position the host reported for this episode.
+    pub position_secs: f64,
+    /// Set once the host opened this episode; progress before that belongs to the previous one.
+    pub opened: bool,
+    /// Position last written to history, so unchanged progress is not saved again.
+    pub saved_position_ms: Option<u64>,
 }
 
 /// Pagination cursor shared by rankings, categories, and search feeds.
@@ -865,10 +874,9 @@ pub struct CloudView {
 #[serde(default)]
 pub struct UiViewState {
     pub active_preset: Option<String>,
+    pub page: SidebarPage,
     pub active_tab: NavTab,
     pub mine_sub: MineSub,
-    /// Library modal shows the detail page of [`Self::selected_drama`].
-    pub detail_open: bool,
     pub login: Option<LoginView>,
     pub cloud: CloudView,
     pub home_section_idx: usize,
@@ -884,11 +892,8 @@ pub struct UiViewState {
     pub search_query: String,
     pub search_items: Vec<DramaSummary>,
     pub search_cursor: FeedCursor,
-    pub selected_drama: Option<DramaDetail>,
     /// Episode page of the sidebar's now-playing grid.
     pub episode_chunk: usize,
-    /// Episode page of the library detail page (kept apart from the sidebar's page).
-    pub detail_chunk: usize,
     pub now_playing: Option<NowPlayingState>,
     pub loading_label: Option<String>,
     pub error_banner: Option<String>,
@@ -960,6 +965,7 @@ mod tests {
             last_episode_index: 6,
             watched_indices: vec![1, 2, 3, 6],
             updated_at_ms: 200,
+            last_position_ms: 0,
         });
 
         let encoded = state.to_json_bounded().unwrap();
@@ -1008,6 +1014,7 @@ mod tests {
                 last_episode_index: 99,
                 watched_indices: (1..=200).collect(),
                 updated_at_ms: i * 1000,
+                last_position_ms: 0,
             });
         }
         // Add duplicate series_id to verify dedup keeps newest.

@@ -944,6 +944,7 @@ mod tests {
             last_episode_index: 5,
             watched_indices: vec![1, 2, 3, 4, 5],
             updated_at_ms: 1000,
+            last_position_ms: 0,
         });
 
         let root = build_root_page(&persisted).unwrap();

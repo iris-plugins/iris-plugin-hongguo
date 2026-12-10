@@ -459,6 +459,7 @@ pub fn parse_history_list(body: &[u8]) -> Result<Vec<HistoryEntry>, CloudError> 
                 last_episode_index: index,
                 watched_indices: if index > 0 { vec![index] } else { Vec::new() },
                 updated_at_ms: to_ms(json_u64(row.get("read_timestamp_ms")).unwrap_or(0)),
+                last_position_ms: json_u64(row.get("current_play_position")).unwrap_or(0),
             })
         })
         .collect())

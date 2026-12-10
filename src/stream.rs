@@ -2,14 +2,16 @@
 //!
 //! Runs inside Iris's isolated `Role::Stream` Wasm instance (64 MiB memory limit,
 //! unwrapped `HostEvent`s, zero `HostCommand` replies allowed). Fetches bounded
-//! upstream HTTP byte ranges (<= 256 KiB), caches decrypted blocks in a bounded
-//! LRU cache (<= 4 MiB), and replies via `host.reply_stream` / `host.fail_stream`.
+//! upstream HTTP byte ranges (<= 1 MiB), caches decrypted blocks in a bounded
+//! FIFO cache (<= 16 MiB), reads ahead from session-scoped events, and replies via
+//! `host.reply_stream` / `host.fail_stream`.
 
 use std::collections::{BTreeMap, VecDeque};
 
 use iris_plugin_sdk::{
     api::v2::{
         CHUNK_LIMIT, ErrorCode, Generation, HostCommand, HostEvent, Id, Role,
+        crypto::{Cipher, CryptoSpec},
         task::Task,
         task_result::{HttpResult, ReadResult},
     },
@@ -29,7 +31,8 @@ pub const STREAM_CONTEXT_SOFT_LIMIT: usize = 950 * 1024;
 pub const STREAM_CONTEXT_HARD_LIMIT: usize = CHUNK_LIMIT;
 
 /// Maximum upstream remote byte range per `Task::HttpStart` (`Range` GET) request.
-pub const DEFAULT_REMOTE_CHUNK_BYTES: usize = 256 * 1024;
+/// Every request pays a fresh connection + TLS handshake, so fewer, larger ranges win.
+pub const DEFAULT_REMOTE_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Maximum bytes read per `Task::HttpRead` call.
 const HTTP_READ_CHUNK_BYTES: u32 = 256 * 1024;
@@ -37,11 +40,18 @@ const HTTP_READ_CHUNK_BYTES: u32 = 256 * 1024;
 /// Upstream HTTP timeout inside `StreamStore` (Iris caps StreamStore HTTP at 30_000 ms).
 const STREAM_HTTP_TIMEOUT_MS: u32 = 25_000;
 
-/// Maximum decrypted blocks held in the per-session LRU cache (16 × 256 KiB = 4 MiB).
+/// Maximum decrypted blocks held in the per-session cache (16 × 1 MiB = 16 MiB).
 const CACHE_MAX_BLOCKS: usize = 16;
 
-/// Hard byte ceiling for the decrypted LRU cache (4 MiB, well inside 64 MiB StreamStore RAM).
+/// Hard byte ceiling for the decrypted cache (16 MiB, well inside 64 MiB StreamStore RAM).
 const CACHE_MAX_BYTES: usize = CACHE_MAX_BLOCKS * DEFAULT_REMOTE_CHUNK_BYTES;
+
+/// Read-ahead fetches allowed in flight at once.
+const MAX_PREFETCHES_IN_FLIGHT: usize = 2;
+
+/// How far past the latest read the read-ahead may run. Kept well under the cache size so
+/// prefetched blocks are never evicted before mpv reaches them.
+const PREFETCH_AHEAD_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Maximum file end accepted when an upstream ignores `Range` and replies with `200 OK`
 /// for a non-zero start offset (prevents OOM on large videos).
@@ -321,54 +331,62 @@ impl DecryptedChunkCache {
     }
 
     /// Returns decrypted remote bytes covering `[start, end_inclusive]` if fully resident
-    /// across one or more cached spans; promotes accessed entry on single-span hit.
-    fn get_range(&mut self, start: u64, end_inclusive: u64) -> Option<Vec<u8>> {
+    /// across one or more cached spans.
+    #[cfg(test)]
+    fn get_range(&self, start: u64, end_inclusive: u64) -> Option<Vec<u8>> {
+        let want = end_inclusive.checked_add(1)?.checked_sub(start)?;
+        self.get_prefix(start, end_inclusive)
+            .filter(|out| out.len() as u64 == want)
+    }
+
+    /// Returns the longest run of cached bytes starting exactly at `start` (capped at
+    /// `end_inclusive`), assembled across contiguous spans; `None` when `start` is not cached.
+    /// The cache is FIFO on purpose: reads move forward, so promoting a block on a hit would
+    /// evict read-ahead blocks mpv has not reached yet.
+    fn get_prefix(&self, start: u64, end_inclusive: u64) -> Option<Vec<u8>> {
         let target_end = end_inclusive.checked_add(1)?;
         if start >= target_end {
             return Some(Vec::new());
         }
-
-        // Fast path: single cached span covers the entire requested remote range.
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|e| e.remote_start <= start && e.remote_end() >= target_end)
-        {
-            let entry = self.entries.remove(pos)?;
-            let rel_start = usize::try_from(start - entry.remote_start).ok()?;
-            let rel_end = usize::try_from(target_end - entry.remote_start).ok()?;
-            let out = entry.bytes[rel_start..rel_end].to_vec();
-            self.entries.push_back(entry);
-            return Some(out);
-        }
-
-        // Multi-span path: assemble contiguous coverage across cached spans.
-        let need_len = usize::try_from(target_end - start).ok()?;
-        let mut out = Vec::with_capacity(need_len);
+        let mut out = Vec::new();
         let mut cursor = start;
-        let mut touched = Vec::new();
         while cursor < target_end {
-            let best = self
+            let Some(entry) = self
                 .entries
                 .iter()
-                .enumerate()
-                .filter(|(_, e)| e.remote_start <= cursor && e.remote_end() > cursor)
-                .max_by_key(|(_, e)| e.remote_end());
-            let (idx, entry) = best?;
+                .filter(|e| e.remote_start <= cursor && e.remote_end() > cursor)
+                .max_by_key(|e| e.remote_end())
+            else {
+                break;
+            };
             let take_end = target_end.min(entry.remote_end());
             let rel_start = usize::try_from(cursor - entry.remote_start).ok()?;
             let rel_end = usize::try_from(take_end - entry.remote_start).ok()?;
             out.extend_from_slice(&entry.bytes[rel_start..rel_end]);
-            touched.push(idx);
             cursor = take_end;
         }
-        // Promote the last-touched span for simple LRU recency.
-        if let Some(&last_idx) = touched.last()
-            && let Some(entry) = self.entries.remove(last_idx)
-        {
-            self.entries.push_back(entry);
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Whether `[start, end_inclusive]` is fully resident.
+    fn covers(&self, start: u64, end_inclusive: u64) -> bool {
+        let Some(target_end) = end_inclusive.checked_add(1) else {
+            return false;
+        };
+        let mut cursor = start;
+        while cursor < target_end {
+            match self
+                .entries
+                .iter()
+                .filter(|e| e.remote_start <= cursor && e.remote_end() > cursor)
+                .map(CachedSpan::remote_end)
+                .max()
+            {
+                Some(end) => cursor = end,
+                None => return false,
+            }
         }
-        Some(out)
+        true
     }
 
     fn insert(&mut self, remote_start: u64, bytes: Vec<u8>) {
@@ -537,17 +555,40 @@ struct PendingLazyMoov {
     body: Vec<u8>,
 }
 
+/// A read parked on an in-flight read-ahead fetch that covers its start.
+struct PrefetchWaiter {
+    request_id: Id,
+    offset: u64,
+    len: u32,
+}
+
+/// Read-ahead Range GET. Launched only from session-scoped events (stream init, context
+/// change, or another read-ahead's completion): a task submitted while handling a
+/// `StreamRead` is bound to that read and cancelled as soon as the read is answered.
+struct PendingPrefetch {
+    start: u64,
+    end_inclusive: u64,
+    url_index: usize,
+    phase: FetchPhase,
+    http_handle: Option<Id>,
+    current_op: Option<Id>,
+    response_is_full_200: bool,
+    body: Vec<u8>,
+    waiters: Vec<PrefetchWaiter>,
+}
+
 #[derive(Clone, Copy)]
 enum OpTarget {
     ReadFetch(Id),
     LazyMoov,
+    Prefetch(u64),
 }
 
 /// Async random-access streaming state machine for Iris `Role::Stream`.
 ///
-/// Supports up to 4 concurrent `StreamRead` requests, bounded 256 KiB Range GETs,
-/// 4 MiB decrypted LRU cache, `fallback_urls` failover, `LazyProbe` fallback,
-/// and strict handle cleanup on reply/cancel/context refresh.
+/// Supports up to 4 concurrent `StreamRead` requests, bounded 1 MiB Range GETs,
+/// a 16 MiB decrypted cache with session-scoped read-ahead, `fallback_urls` failover,
+/// `LazyProbe` fallback, and strict handle cleanup on reply/cancel/context refresh.
 #[derive(Default)]
 pub struct HongguoStreamState {
     role: Option<Role>,
@@ -557,6 +598,15 @@ pub struct HongguoStreamState {
     waiting_for_plan: Vec<QueuedRead>,
     lazy_moov: Option<PendingLazyMoov>,
     op_to_target: BTreeMap<Id, OpTarget>,
+    prefetches: BTreeMap<u64, PendingPrefetch>,
+    next_prefetch_key: u64,
+    /// Next remote offset the read-ahead will fetch.
+    prefetch_frontier: u64,
+    /// Remote end (exclusive) of the latest read that needed remote bytes.
+    read_cursor: u64,
+    /// Lets older tests check exact per-read HTTP accounting without read-ahead traffic.
+    #[cfg(test)]
+    read_ahead_off: bool,
 }
 
 impl HongguoStreamState {
@@ -642,7 +692,19 @@ impl HongguoStreamState {
         if let Ok(payload) = decode_stream_context(bytes)
             && let Ok(session) = StreamSession::from_payload(payload)
         {
+            let first_remote = session
+                .plan
+                .as_ref()
+                .and_then(|plan| next_remote_run(plan, 0))
+                .map(|(start, _)| start);
             self.session = Some(session);
+            // Stream init / context change events are session-scoped, so the read-ahead
+            // started here survives individual reads and overlaps mpv's own startup.
+            if let Some(start) = first_remote {
+                self.prefetch_frontier = start;
+                self.read_cursor = start;
+                self.top_up_prefetch(host);
+            }
         }
     }
 
@@ -668,6 +730,19 @@ impl HongguoStreamState {
                 fail_stream_best_effort(host, req.request_id, ErrorCode::StaleHandle);
             }
         }
+        let prefetches = std::mem::take(&mut self.prefetches);
+        for (_, prefetch) in prefetches {
+            if let Some(handle) = prefetch.http_handle {
+                host.close(handle);
+            }
+            if fail_pending {
+                for waiter in prefetch.waiters {
+                    fail_stream_best_effort(host, waiter.request_id, ErrorCode::StaleHandle);
+                }
+            }
+        }
+        self.prefetch_frontier = 0;
+        self.read_cursor = 0;
         self.cache.clear();
         self.session = None;
     }
@@ -753,20 +828,25 @@ impl HongguoStreamState {
             }
             ReadPlan::FetchRemote {
                 remote_start,
-                remote_end_inclusive,
+                mut remote_end_inclusive,
                 prefix_inline,
-                suffix_inline,
-                eof,
+                mut suffix_inline,
+                mut eof,
             } => {
-                if let Some(cached) = self.cache.get_range(remote_start, remote_end_inclusive) {
+                self.read_cursor = remote_end_inclusive.saturating_add(1);
+                if let Some(cached) = self.cache.get_prefix(remote_start, remote_end_inclusive) {
+                    // A partial hit is answered short; mpv simply asks for the rest next.
+                    let complete = cached.len() as u64 == remote_end_inclusive - remote_start + 1;
                     let mut out = Vec::with_capacity(
                         prefix_inline.len() + cached.len() + suffix_inline.len(),
                     );
                     out.extend_from_slice(&prefix_inline);
                     out.extend_from_slice(&cached);
-                    out.extend_from_slice(&suffix_inline);
+                    if complete {
+                        out.extend_from_slice(&suffix_inline);
+                    }
                     let exact_eof = offset.saturating_add(out.len() as u64) == plan.virtual_size;
-                    if out.len() > len as usize || exact_eof != eof {
+                    if out.len() > len as usize || (complete && exact_eof != eof) {
                         fail_stream_best_effort(host, request_id, ErrorCode::RangeInvalid);
                         return;
                     }
@@ -774,9 +854,50 @@ impl HongguoStreamState {
                     return;
                 }
 
+                // Answer the inline head (rewritten `moov`) now, short; mpv asks for the media
+                // bytes next instead of waiting on the network for the header.
+                if !prefix_inline.is_empty() {
+                    if prefix_inline.len() > len as usize {
+                        fail_stream_best_effort(host, request_id, ErrorCode::RangeInvalid);
+                        return;
+                    }
+                    reply_stream_best_effort(host, request_id, &prefix_inline, false);
+                    return;
+                }
+
+                // Join a read-ahead that is already downloading this position.
+                if let Some(prefetch) = self
+                    .prefetches
+                    .values_mut()
+                    .find(|p| p.start <= remote_start && remote_start <= p.end_inclusive)
+                {
+                    prefetch.waiters.push(PrefetchWaiter {
+                        request_id,
+                        offset,
+                        len,
+                    });
+                    return;
+                }
+
                 let fetch_start = remote_start;
-                let fetch_end_inclusive =
+                let mut fetch_end_inclusive =
                     compute_prefetch_end(plan, remote_start, remote_end_inclusive);
+                // Stop short of a read-ahead that already covers what follows.
+                if let Some(next_start) = self
+                    .prefetches
+                    .values()
+                    .map(|p| p.start)
+                    .filter(|&start| start > remote_start)
+                    .min()
+                    && next_start <= fetch_end_inclusive
+                {
+                    fetch_end_inclusive = next_start - 1;
+                    if fetch_end_inclusive < remote_end_inclusive {
+                        remote_end_inclusive = fetch_end_inclusive;
+                        suffix_inline.clear();
+                        eof = false;
+                    }
+                }
 
                 let fetch = PendingReadFetch {
                     request_id,
@@ -1048,6 +1169,9 @@ impl HongguoStreamState {
 
         self.waiting_for_plan
             .retain(|req| req.request_id != request_id);
+        for prefetch in self.prefetches.values_mut() {
+            prefetch.waiters.retain(|w| w.request_id != request_id);
+        }
 
         if self
             .lazy_moov
@@ -1082,6 +1206,9 @@ impl HongguoStreamState {
             }
             OpTarget::LazyMoov => {
                 self.on_lazy_moov_completed(host, result);
+            }
+            OpTarget::Prefetch(key) => {
+                self.on_prefetch_completed(host, key, result);
             }
         }
     }
@@ -1255,7 +1382,7 @@ impl HongguoStreamState {
 
                         let decrypted_span = match session.key {
                             Some(ref key) if plan.is_encrypted() => {
-                                plan.decrypt_remote_slice(fetch.fetch_start, cipher_slice, key)
+                                decrypt_with_host(host, plan, fetch.fetch_start, cipher_slice, key)
                             }
                             _ => cipher_slice.to_vec(),
                         };
@@ -1287,6 +1414,320 @@ impl HongguoStreamState {
                 }
             }
         }
+    }
+
+    /// Keeps up to [`MAX_PREFETCHES_IN_FLIGHT`] read-ahead fetches running, at most
+    /// [`PREFETCH_AHEAD_BYTES`] past the latest read. Call only from session-scoped events.
+    fn top_up_prefetch<H: Host>(&mut self, host: &mut H) {
+        #[cfg(test)]
+        if self.read_ahead_off {
+            return;
+        }
+        while self.prefetches.len() < MAX_PREFETCHES_IN_FLIGHT {
+            let Some(plan) = self.session.as_ref().and_then(|s| s.plan.as_ref()) else {
+                return;
+            };
+            // Reads jumped (seek) or overtook the read-ahead: restart from the read position.
+            if self.read_cursor > self.prefetch_frontier
+                || self.prefetch_frontier
+                    > self.read_cursor.saturating_add(2 * PREFETCH_AHEAD_BYTES)
+            {
+                self.prefetch_frontier = self.read_cursor;
+            }
+            if self.prefetch_frontier > self.read_cursor.saturating_add(PREFETCH_AHEAD_BYTES) {
+                return;
+            }
+            let Some((start, run_end)) = next_remote_run(plan, self.prefetch_frontier) else {
+                return;
+            };
+            let end_inclusive = run_end
+                .min(start.saturating_add(DEFAULT_REMOTE_CHUNK_BYTES as u64))
+                .saturating_sub(1);
+            self.prefetch_frontier = end_inclusive.saturating_add(1);
+            let already = self.cache.covers(start, end_inclusive)
+                || self
+                    .prefetches
+                    .values()
+                    .any(|p| p.start <= start && end_inclusive <= p.end_inclusive)
+                || self
+                    .pending_reads
+                    .values()
+                    .any(|f| f.fetch_start <= start && end_inclusive <= f.fetch_end_inclusive);
+            if already {
+                continue;
+            }
+            let key = self.next_prefetch_key;
+            self.next_prefetch_key = self.next_prefetch_key.wrapping_add(1);
+            self.prefetches.insert(
+                key,
+                PendingPrefetch {
+                    start,
+                    end_inclusive,
+                    url_index: 0,
+                    phase: FetchPhase::HttpStart,
+                    http_handle: None,
+                    current_op: None,
+                    response_is_full_200: false,
+                    body: Vec::new(),
+                    waiters: Vec::new(),
+                },
+            );
+            self.launch_prefetch_http(host, key);
+        }
+    }
+
+    fn launch_prefetch_http<H: Host>(&mut self, host: &mut H, key: u64) {
+        loop {
+            let (url, headers) = {
+                let (Some(session), Some(prefetch)) =
+                    (self.session.as_ref(), self.prefetches.get(&key))
+                else {
+                    self.drop_prefetch(host, key);
+                    return;
+                };
+                (
+                    session.url_at(prefetch.url_index).map(str::to_owned),
+                    session.range_headers(prefetch.start, prefetch.end_inclusive),
+                )
+            };
+            let Some(url) = url else {
+                self.drop_prefetch(host, key);
+                return;
+            };
+            let task = Task::HttpStart {
+                method: "GET".into(),
+                url,
+                headers,
+                body_handle: None,
+                stream_body: false,
+                follow_redirects: true,
+                timeout_ms: Some(STREAM_HTTP_TIMEOUT_MS),
+                origin_grant: None,
+            };
+            match host.submit(&task) {
+                Ok(op_id) => {
+                    if let Some(prefetch) = self.prefetches.get_mut(&key) {
+                        prefetch.phase = FetchPhase::HttpStart;
+                        prefetch.current_op = Some(op_id);
+                        prefetch.response_is_full_200 = false;
+                        prefetch.body.clear();
+                    }
+                    self.op_to_target.insert(op_id, OpTarget::Prefetch(key));
+                    return;
+                }
+                Err(_) => {
+                    if !self.advance_prefetch_url(key) {
+                        self.drop_prefetch(host, key);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn advance_prefetch_url(&mut self, key: u64) -> bool {
+        let urls = self.session.as_ref().map_or(0, |s| s.urls.len());
+        match self.prefetches.get_mut(&key) {
+            Some(prefetch) if prefetch.url_index + 1 < urls => {
+                prefetch.url_index += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn retry_prefetch<H: Host>(&mut self, host: &mut H, key: u64) {
+        if let Some(prefetch) = self.prefetches.get_mut(&key) {
+            if let Some(handle) = prefetch.http_handle.take() {
+                host.close(handle);
+            }
+            if let Some(op) = prefetch.current_op.take() {
+                self.op_to_target.remove(&op);
+            }
+            prefetch.body.clear();
+        }
+        if self.advance_prefetch_url(key) {
+            self.launch_prefetch_http(host, key);
+        } else {
+            self.drop_prefetch(host, key);
+        }
+    }
+
+    /// Gives up on a read-ahead and hands its parked reads to the normal fetch path.
+    fn drop_prefetch<H: Host>(&mut self, host: &mut H, key: u64) {
+        let Some(prefetch) = self.prefetches.remove(&key) else {
+            return;
+        };
+        if let Some(op) = prefetch.current_op {
+            self.op_to_target.remove(&op);
+        }
+        if let Some(handle) = prefetch.http_handle {
+            host.close(handle);
+        }
+        for waiter in prefetch.waiters {
+            self.dispatch_ready_read(host, waiter.request_id, waiter.offset, waiter.len);
+        }
+    }
+
+    fn on_prefetch_completed<H: Host>(&mut self, host: &mut H, key: u64, result: Value) {
+        let Some(phase) = self.prefetches.get(&key).map(|p| p.phase) else {
+            cleanup_orphaned_completion(host, result);
+            return;
+        };
+        match phase {
+            FetchPhase::HttpStart => {
+                let (stream_handle, status, headers) = match completed::<HttpResult>(result) {
+                    Ok(HttpResult::Response {
+                        stream_handle,
+                        status,
+                        headers,
+                        ..
+                    }) => (stream_handle, status, headers),
+                    Ok(HttpResult::Upload { stream_handle, .. }) => {
+                        host.close(stream_handle);
+                        self.retry_prefetch(host, key);
+                        return;
+                    }
+                    Err(_) => {
+                        self.retry_prefetch(host, key);
+                        return;
+                    }
+                };
+                let Some((start, end_inclusive)) = self
+                    .prefetches
+                    .get(&key)
+                    .map(|p| (p.start, p.end_inclusive))
+                else {
+                    host.close(stream_handle);
+                    return;
+                };
+                let Ok(full_200) = validate_range_response(
+                    status,
+                    &headers,
+                    start,
+                    end_inclusive,
+                    MAX_FULL_200_SLICE_END,
+                ) else {
+                    host.close(stream_handle);
+                    self.retry_prefetch(host, key);
+                    return;
+                };
+                let needed = if full_200 {
+                    end_inclusive + 1
+                } else {
+                    end_inclusive - start + 1
+                } as usize;
+                let read_len = needed.min(HTTP_READ_CHUNK_BYTES as usize).max(1) as u32;
+                match ops::http_read(host, stream_handle, read_len) {
+                    Ok(op_id) => {
+                        if let Some(prefetch) = self.prefetches.get_mut(&key) {
+                            prefetch.http_handle = Some(stream_handle);
+                            prefetch.phase = FetchPhase::HttpRead;
+                            prefetch.current_op = Some(op_id);
+                            prefetch.response_is_full_200 = full_200;
+                            prefetch.body.clear();
+                        }
+                        self.op_to_target.insert(op_id, OpTarget::Prefetch(key));
+                    }
+                    Err(_) => {
+                        host.close(stream_handle);
+                        self.retry_prefetch(host, key);
+                    }
+                }
+            }
+            FetchPhase::HttpRead => {
+                let Ok(read_res) = completed::<ReadResult>(result) else {
+                    self.retry_prefetch(host, key);
+                    return;
+                };
+                let Ok(chunk) = host.take_blob(read_res.blob) else {
+                    self.retry_prefetch(host, key);
+                    return;
+                };
+                let (stream_handle, step) = {
+                    let Some(prefetch) = self.prefetches.get_mut(&key) else {
+                        return;
+                    };
+                    let Some(handle) = prefetch.http_handle else {
+                        return;
+                    };
+                    let needed = if prefetch.response_is_full_200 {
+                        prefetch.end_inclusive + 1
+                    } else {
+                        prefetch.end_inclusive - prefetch.start + 1
+                    } as usize;
+                    let step = if prefetch.body.len().saturating_add(chunk.len())
+                        > needed.saturating_add(HTTP_READ_CHUNK_BYTES as usize)
+                    {
+                        ReadProgress::Overflow
+                    } else {
+                        prefetch.body.extend_from_slice(&chunk);
+                        if prefetch.body.len() >= needed {
+                            ReadProgress::Complete
+                        } else if read_res.eof || chunk.is_empty() {
+                            ReadProgress::Truncated
+                        } else {
+                            ReadProgress::More(
+                                (needed - prefetch.body.len())
+                                    .min(HTTP_READ_CHUNK_BYTES as usize)
+                                    .max(1) as u32,
+                            )
+                        }
+                    };
+                    (handle, step)
+                };
+                match step {
+                    ReadProgress::Overflow | ReadProgress::Truncated => {
+                        self.retry_prefetch(host, key);
+                    }
+                    ReadProgress::More(rem) => match ops::http_read(host, stream_handle, rem) {
+                        Ok(op_id) => {
+                            if let Some(prefetch) = self.prefetches.get_mut(&key) {
+                                prefetch.current_op = Some(op_id);
+                            }
+                            self.op_to_target.insert(op_id, OpTarget::Prefetch(key));
+                        }
+                        Err(_) => self.retry_prefetch(host, key),
+                    },
+                    ReadProgress::Complete => self.finish_prefetch(host, key),
+                }
+            }
+        }
+    }
+
+    fn finish_prefetch<H: Host>(&mut self, host: &mut H, key: u64) {
+        let Some(mut prefetch) = self.prefetches.remove(&key) else {
+            return;
+        };
+        if let Some(handle) = prefetch.http_handle.take() {
+            host.close(handle);
+        }
+        if let Some(session) = self.session.as_ref()
+            && let Some(plan) = session.plan.as_ref()
+        {
+            let cipher = if prefetch.response_is_full_200 {
+                prefetch
+                    .body
+                    .get(prefetch.start as usize..=prefetch.end_inclusive as usize)
+            } else {
+                prefetch
+                    .body
+                    .get(..(prefetch.end_inclusive - prefetch.start + 1) as usize)
+            };
+            if let Some(cipher) = cipher {
+                let plain = match session.key {
+                    Some(ref key) if plan.is_encrypted() => {
+                        decrypt_with_host(host, plan, prefetch.start, cipher, key)
+                    }
+                    _ => cipher.to_vec(),
+                };
+                self.cache.insert(prefetch.start, plain);
+            }
+        }
+        for waiter in std::mem::take(&mut prefetch.waiters) {
+            self.dispatch_ready_read(host, waiter.request_id, waiter.offset, waiter.len);
+        }
+        self.top_up_prefetch(host);
     }
 
     fn on_lazy_moov_completed<H: Host>(&mut self, host: &mut H, result: Value) {
@@ -1498,6 +1939,99 @@ impl HongguoStreamState {
     }
 }
 
+/// The contiguous remote byte run (merged across adjacent `Remote` segments) that contains
+/// `from` or starts after it, as `(start, end_exclusive)` with `start >= from`.
+fn next_remote_run(plan: &Mp4StreamingPlan, from: u64) -> Option<(u64, u64)> {
+    let mut runs: Vec<(u64, u64)> = plan
+        .segments
+        .iter()
+        .filter_map(|seg| match *seg {
+            VirtualSegment::Remote {
+                remote_offset,
+                size,
+                ..
+            } if size > 0 => Some((remote_offset, remote_offset.saturating_add(size))),
+            _ => None,
+        })
+        .collect();
+    runs.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
+    for (start, end) in runs {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+        .into_iter()
+        .find(|&(_, end)| end > from)
+        .map(|(start, end)| (start.max(from), end))
+}
+
+/// Decrypts a fetched CENC slice with the host's native AES-128-CTR (`host_crypto`).
+///
+/// The guest runs in Iris's Wasm interpreter, where software AES manages roughly 1.4 MB/s and
+/// stalls the stream role for ~0.7 s per MiB; the host cipher is hardware accelerated. Falls back
+/// to the guest cipher for the rest of the slice if the host refuses a call.
+fn decrypt_with_host<H: Host>(
+    host: &mut H,
+    plan: &Mp4StreamingPlan,
+    remote_start: u64,
+    cipher: &[u8],
+    key: &[u8; 16],
+) -> Vec<u8> {
+    let mut out = cipher.to_vec();
+    let mut key_id = host.blob(key).ok();
+    let mut input = Vec::new();
+    plan.decrypt_remote_slice_in_place_with(remote_start, &mut out, |iv, skip, data| {
+        let (mut block, mut skip, mut done) = (u128::from_be_bytes(*iv), skip, 0usize);
+        while done < data.len() {
+            // `skip + take` stays within one host call and is block aligned except at the end.
+            let take = (data.len() - done).min(CHUNK_LIMIT - skip);
+            let piece = &mut data[done..done + take];
+            let iv = block.to_be_bytes();
+            let mut ok = false;
+            if let Some(id) = key_id {
+                input.clear();
+                input.resize(skip, 0);
+                input.extend_from_slice(piece);
+                if let Some(plain) = host_ctr(host, id, &iv, &input)
+                    && plain.len() == input.len()
+                {
+                    piece.copy_from_slice(&plain[skip..]);
+                    ok = true;
+                } else {
+                    host.close(id);
+                    key_id = None;
+                }
+            }
+            if !ok {
+                crate::mp4::cenc::software_ctr(key, &iv, skip, piece);
+            }
+            block = block.wrapping_add(((skip + take) / 16) as u128);
+            skip = 0;
+            done += take;
+        }
+    });
+    if let Some(id) = key_id {
+        host.close(id);
+    }
+    out
+}
+
+fn host_ctr<H: Host>(host: &mut H, key_id: Id, iv: &[u8; 16], input: &[u8]) -> Option<Vec<u8>> {
+    let nonce_id = host.blob(iv).ok()?;
+    let spec = CryptoSpec::Decrypt {
+        algorithm: Cipher::Aes128Ctr,
+        key: key_id,
+        nonce: nonce_id,
+        aad: None,
+    };
+    let result = host.crypto(&spec, input, input.len());
+    host.close(nonce_id);
+    result.ok()
+}
+
 enum ReadProgress {
     Complete,
     More(u32),
@@ -1625,6 +2159,9 @@ mod tests {
         inner: MockHost,
         replied: Vec<(Id, Vec<u8>, bool)>,
         failed: Vec<(Id, ErrorCode)>,
+        crypto_calls: usize,
+        refuse_crypto: bool,
+        guest_blobs: std::collections::BTreeSet<Id>,
     }
 
     impl Host for StreamMockHost {
@@ -1632,13 +2169,20 @@ mod tests {
             self.inner.submit(task)
         }
         fn blob(&mut self, bytes: &[u8]) -> Result<Id, ErrorCode> {
-            self.inner.blob(bytes)
+            let id = self.inner.blob(bytes)?;
+            self.guest_blobs.insert(id);
+            Ok(id)
         }
         fn take_blob(&mut self, id: Id) -> Result<Vec<u8>, ErrorCode> {
             self.inner.take_blob(id)
         }
         fn close(&mut self, id: Id) {
-            self.inner.close(id)
+            // Crypto key/nonce blobs are not HTTP handles; keep `closed` about handles only.
+            if self.guest_blobs.remove(&id) {
+                self.inner.blobs.remove(&id);
+            } else {
+                self.inner.close(id)
+            }
         }
         fn reply_stream(
             &mut self,
@@ -1652,6 +2196,31 @@ mod tests {
         fn fail_stream(&mut self, request: Id, error: ErrorCode) -> Result<(), ErrorCode> {
             self.failed.push((request, error));
             Ok(())
+        }
+        fn crypto(
+            &mut self,
+            spec: &CryptoSpec,
+            input: &[u8],
+            out_cap: usize,
+        ) -> Result<Vec<u8>, ErrorCode> {
+            let CryptoSpec::Decrypt {
+                algorithm: Cipher::Aes128Ctr,
+                key,
+                nonce,
+                aad: None,
+            } = spec
+            else {
+                return Err(ErrorCode::Unsupported);
+            };
+            if self.refuse_crypto || input.len() > CHUNK_LIMIT || out_cap < input.len() {
+                return Err(ErrorCode::QuotaExceeded);
+            }
+            let key: [u8; 16] = self.inner.blobs[key].as_slice().try_into().unwrap();
+            let iv: [u8; 16] = self.inner.blobs[nonce].as_slice().try_into().unwrap();
+            self.crypto_calls += 1;
+            let mut out = input.to_vec();
+            crate::mp4::cenc::software_ctr(&key, &iv, 0, &mut out);
+            Ok(out)
         }
     }
 
@@ -1843,7 +2412,48 @@ mod tests {
         }
     }
 
+    /// Reads `[offset, offset + len)` the way mpv does, re-asking after short replies.
+    fn read_fully(
+        state: &mut HongguoStreamState,
+        host: &mut StreamMockHost,
+        server: &mut MockHttpServer,
+        first_id: u64,
+        offset: u64,
+        len: u32,
+    ) -> (Vec<u8>, bool) {
+        let mut got = Vec::new();
+        let mut eof = false;
+        let mut id = first_id;
+        while got.len() < len as usize && !eof {
+            let cmds = state
+                .handle_event(
+                    host,
+                    stream_read_event(id, offset + got.len() as u64, len - got.len() as u32),
+                )
+                .unwrap();
+            assert!(cmds.is_empty());
+            server.drive_all(state, host);
+            assert!(host.failed.is_empty(), "failures: {:?}", host.failed);
+            let (rid, chunk, chunk_eof) = host.replied.pop().expect("read reply");
+            assert_eq!(rid, Id(id));
+            assert!(!chunk.is_empty() || chunk_eof, "empty non-eof reply");
+            got.extend_from_slice(&chunk);
+            eof = chunk_eof;
+            id += 1;
+        }
+        (got, eof)
+    }
+
     fn init_stream_store(
+        state: &mut HongguoStreamState,
+        host: &mut StreamMockHost,
+        payload: &StreamBlobPayload,
+    ) {
+        state.read_ahead_off = true;
+        init_stream_store_with_read_ahead(state, host, payload);
+    }
+
+    fn init_stream_store_with_read_ahead(
         state: &mut HongguoStreamState,
         host: &mut StreamMockHost,
         payload: &StreamBlobPayload,
@@ -2043,17 +2653,15 @@ mod tests {
                 init_stream_store(&mut fresh_state, &mut fresh_host, &payload);
 
                 let slice_len = (slice.end_inclusive - slice.start + 1) as u32;
-                let rid = 200 + idx as u64;
-                let cmds = fresh_state
-                    .handle_event(
-                        &mut fresh_host,
-                        stream_read_event(rid, slice.start, slice_len),
-                    )
-                    .unwrap();
-                assert!(cmds.is_empty());
-                fresh_server.drive_all(&mut fresh_state, &mut fresh_host);
-                assert!(fresh_host.failed.is_empty());
-                let (_, got, eof) = fresh_host.replied.pop().expect("slice reply");
+                let rid = 200 + idx as u64 * 100;
+                let (got, eof) = read_fully(
+                    &mut fresh_state,
+                    &mut fresh_host,
+                    &mut fresh_server,
+                    rid,
+                    slice.start,
+                    slice_len,
+                );
                 assert_eq!(
                     got,
                     decode_hex(&slice.expected_hex),
@@ -2068,21 +2676,19 @@ mod tests {
                 let starts_after_first = fresh_server.http_starts;
 
                 // Second read of exact same range must be a 100% cache hit (ZERO additional HTTP)!
-                let cmds = fresh_state
-                    .handle_event(
-                        &mut fresh_host,
-                        stream_read_event(rid + 100, slice.start, slice_len),
-                    )
-                    .unwrap();
-                assert!(cmds.is_empty());
-                assert!(
-                    fresh_host.inner.tasks.is_empty(),
-                    "case {} slice {}: second read must hit cache with 0 HTTP tasks",
-                    case.name,
-                    slice.name
+                let (got2, eof2) = read_fully(
+                    &mut fresh_state,
+                    &mut fresh_host,
+                    &mut fresh_server,
+                    rid + 50,
+                    slice.start,
+                    slice_len,
                 );
-                assert_eq!(fresh_server.http_starts, starts_after_first);
-                let (_, got2, eof2) = fresh_host.replied.pop().expect("cached reply");
+                assert_eq!(
+                    fresh_server.http_starts, starts_after_first,
+                    "case {} slice {}: second read must hit cache with 0 HTTP tasks",
+                    case.name, slice.name
+                );
                 assert_eq!(got2, got);
                 assert_eq!(eof2, eof);
             }
@@ -2229,7 +2835,7 @@ mod tests {
         );
 
         // Late completion after cancel must NEVER reply or fail and must close any late blob.
-        let late_blob = host.blob(b"stale-bytes").unwrap();
+        let late_blob = host.inner.blob(b"stale-bytes").unwrap();
         let cmds = state
             .handle_event(
                 &mut host,
@@ -2301,7 +2907,9 @@ mod tests {
             .drain(..)
             .map(|(id, b, eof)| (id, (b, eof)))
             .collect();
-        assert_eq!(by_id[&Id(1)].0, &expected_full[..128]);
+        // The inline header may be answered short ahead of the media bytes.
+        assert!(!by_id[&Id(1)].0.is_empty());
+        assert!(expected_full[..128].starts_with(&by_id[&Id(1)].0));
         assert!(!by_id[&Id(1)].1);
         assert_eq!(
             by_id[&Id(2)].0,
@@ -2516,7 +3124,7 @@ mod tests {
     }
 
     #[test]
-    fn lru_cache_evicts_oldest_blocks_and_respects_16_block_cap() {
+    fn cache_evicts_oldest_blocks_first_and_respects_16_block_cap() {
         let mut cache = DecryptedChunkCache::default();
         let block_size = DEFAULT_REMOTE_CHUNK_BYTES;
         for i in 0..20u64 {
@@ -2531,17 +3139,210 @@ mod tests {
             .get_range(4 * block_size as u64, 4 * block_size as u64 + 7)
             .expect("block 4 still resident");
         assert_eq!(hit, vec![4u8; 8]);
-        // Touching block 4 promoted it to MRU, so inserting block 20 evicts block 5 instead!
+        // FIFO: a hit does not promote block 4, so inserting block 20 evicts it next.
         cache.insert(20 * block_size as u64, vec![20u8; block_size]);
         assert!(
             cache
                 .get_range(4 * block_size as u64, 4 * block_size as u64 + 3)
-                .is_some()
+                .is_none()
         );
         assert!(
             cache
                 .get_range(5 * block_size as u64, 5 * block_size as u64 + 3)
-                .is_none()
+                .is_some()
         );
+    }
+
+    #[test]
+    fn host_decrypt_matches_guest_cipher_across_split_calls_and_fallback() {
+        use crate::mp4::cenc::EncryptedSample;
+        let key = [7u8; 16];
+        let plan = Mp4StreamingPlan {
+            virtual_size: 0,
+            segments: Vec::new(),
+            samples: vec![
+                EncryptedSample {
+                    remote_offset: 10,
+                    size: 40,
+                    iv: [1; 8],
+                },
+                // Larger than one host call (CHUNK_LIMIT), so it must be split block-aligned.
+                EncryptedSample {
+                    remote_offset: 64,
+                    size: 3 * 1024 * 1024,
+                    iv: [2; 8],
+                },
+                EncryptedSample {
+                    remote_offset: 3 * 1024 * 1024 + 80,
+                    size: 333,
+                    iv: [3; 8],
+                },
+            ],
+        };
+        let total = 3 * 1024 * 1024 + 500;
+        let cipher: Vec<u8> = (0..total).map(|i| (i * 31 % 251) as u8).collect();
+        for (start, end) in [
+            (0usize, total),
+            (5, 2_600_005),
+            (77, 1_048_700),
+            (1_048_640, total),
+        ] {
+            let want = plan.decrypt_remote_slice(start as u64, &cipher[start..end], &key);
+            let mut host = StreamMockHost::default();
+            let got = decrypt_with_host(&mut host, &plan, start as u64, &cipher[start..end], &key);
+            assert_eq!(got, want, "host path {start}..{end}");
+            assert!(host.crypto_calls > 0);
+            assert!(host.inner.blobs.is_empty(), "key and nonce blobs closed");
+
+            let mut refusing = StreamMockHost {
+                refuse_crypto: true,
+                ..Default::default()
+            };
+            let got = decrypt_with_host(
+                &mut refusing,
+                &plan,
+                start as u64,
+                &cipher[start..end],
+                &key,
+            );
+            assert_eq!(got, want, "fallback path {start}..{end}");
+            assert!(refusing.inner.blobs.is_empty());
+        }
+    }
+
+    #[test]
+    fn partial_cache_hit_answers_short_instead_of_refetching() {
+        let mut cache = DecryptedChunkCache::default();
+        cache.insert(100, vec![7u8; 50]);
+        // Needed range runs 8 bytes past the cached span: serve the cached 42 bytes.
+        assert_eq!(cache.get_prefix(108, 157), Some(vec![7u8; 42]));
+        assert!(cache.get_range(108, 157).is_none());
+        assert!(cache.get_prefix(150, 160).is_none());
+        assert!(cache.covers(100, 149));
+        assert!(!cache.covers(100, 150));
+    }
+
+    #[test]
+    fn read_ahead_starts_at_stream_init_and_serves_whole_file_from_cache() {
+        for case in load_golden_cases() {
+            let remote = decode_hex(&case.encrypted_mp4_hex);
+            let expected_full = decode_hex(&case.expected_decrypted_full_mp4_hex);
+            let key = decode_key(&case.key_hex);
+            let probed = probe_and_plan(&remote);
+            let payload = StreamBlobPayload::Ready {
+                url: "https://v3.fqnovelvod.com/video.mp4".into(),
+                fallback_urls: Vec::new(),
+                headers: Vec::new(),
+                key: Some(key),
+                plan_bytes: probed.plan.to_compact_bytes(),
+            };
+            let mut state = HongguoStreamState::default();
+            let mut host = StreamMockHost::default();
+            let mut server = MockHttpServer::new(remote.clone(), 41);
+            init_stream_store_with_read_ahead(&mut state, &mut host, &payload);
+            // Stream init alone (a session-scoped event) launches the read-ahead.
+            assert!(
+                !host.inner.tasks.is_empty(),
+                "case {}: read-ahead must start at stream init",
+                case.name
+            );
+            server.drive_all(&mut state, &mut host);
+            let starts_after_init = server.http_starts;
+            assert!(starts_after_init >= 1);
+
+            let mut assembled = Vec::new();
+            let mut offset = 0u64;
+            let mut req = 500u64;
+            while offset < case.expected_virtual_size {
+                req += 1;
+                state
+                    .handle_event(&mut host, stream_read_event(req, offset, 64 * 1024))
+                    .unwrap();
+                server.drive_all(&mut state, &mut host);
+                assert!(
+                    host.failed.is_empty(),
+                    "case {}: {:?}",
+                    case.name,
+                    host.failed
+                );
+                let (rid, chunk, eof) = host.replied.pop().expect("reply delivered");
+                assert_eq!(rid, Id(req));
+                assembled.extend_from_slice(&chunk);
+                offset += chunk.len() as u64;
+                assert_eq!(eof, offset == case.expected_virtual_size);
+            }
+            assert_eq!(assembled, expected_full, "case {}", case.name);
+            assert_eq!(
+                server.http_starts, starts_after_init,
+                "case {}: reads after read-ahead must be served from cache",
+                case.name
+            );
+            assert!(
+                host.crypto_calls > 0,
+                "case {}: decrypts in the host",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn inline_prefix_read_is_answered_while_read_ahead_downloads() {
+        for case in load_golden_cases() {
+            let remote = decode_hex(&case.encrypted_mp4_hex);
+            let expected_full = decode_hex(&case.expected_decrypted_full_mp4_hex);
+            let probed = probe_and_plan(&remote);
+            let payload = StreamBlobPayload::Ready {
+                url: "https://v3.fqnovelvod.com/video.mp4".into(),
+                fallback_urls: Vec::new(),
+                headers: Vec::new(),
+                key: Some(decode_key(&case.key_hex)),
+                plan_bytes: probed.plan.to_compact_bytes(),
+            };
+            let mut state = HongguoStreamState::default();
+            let mut host = StreamMockHost::default();
+            init_stream_store_with_read_ahead(&mut state, &mut host, &payload);
+            state
+                .handle_event(&mut host, stream_read_event(901, 0, 4096))
+                .unwrap();
+            let (rid, chunk, _) = host.replied.pop().unwrap_or_else(|| {
+                panic!(
+                    "case {}: inline prefix must not wait for read-ahead",
+                    case.name
+                )
+            });
+            assert_eq!(rid, Id(901));
+            assert_eq!(chunk, expected_full[..chunk.len()].to_vec());
+        }
+    }
+
+    #[test]
+    fn read_waits_on_in_flight_read_ahead_instead_of_fetching_twice() {
+        let case = load_golden_cases().into_iter().next().expect("golden case");
+        let remote = decode_hex(&case.encrypted_mp4_hex);
+        let expected_full = decode_hex(&case.expected_decrypted_full_mp4_hex);
+        let probed = probe_and_plan(&remote);
+        let payload = StreamBlobPayload::Ready {
+            url: "https://v3.fqnovelvod.com/video.mp4".into(),
+            fallback_urls: Vec::new(),
+            headers: Vec::new(),
+            key: Some(decode_key(&case.key_hex)),
+            plan_bytes: probed.plan.to_compact_bytes(),
+        };
+        let mut state = HongguoStreamState::default();
+        let mut host = StreamMockHost::default();
+        let mut server = MockHttpServer::new(remote.clone(), 41);
+        init_stream_store_with_read_ahead(&mut state, &mut host, &payload);
+        // A read into the media data arrives while the read-ahead is still downloading.
+        let media_offset = case.expected_virtual_size - 16;
+        state
+            .handle_event(&mut host, stream_read_event(900, media_offset, 16))
+            .unwrap();
+        assert!(host.replied.is_empty(), "read parks on the read-ahead");
+        server.drive_all(&mut state, &mut host);
+        assert_eq!(server.http_starts, 1, "no second fetch for the parked read");
+        let (rid, chunk, eof) = host.replied.pop().expect("parked read answered");
+        assert_eq!(rid, Id(900));
+        assert!(eof);
+        assert_eq!(chunk, expected_full[media_offset as usize..].to_vec());
     }
 }

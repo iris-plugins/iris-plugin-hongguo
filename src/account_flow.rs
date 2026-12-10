@@ -114,7 +114,6 @@ impl HongguoControlPlugin {
         cmds: &mut Vec<HostCommand>,
     ) {
         match return_to {
-            ModalKind::Library => self.modal = ModalKind::Library,
             ModalKind::Settings => self.open_settings(host, cmds),
             ModalKind::None | ModalKind::Login => {
                 self.modal = ModalKind::None;
@@ -417,7 +416,7 @@ impl HongguoControlPlugin {
         self.view.login = None;
         // A credential read or cloud call still in flight belongs to the previous login.
         self.secret_read_op = None;
-        self.stop_cloud(host);
+        self.stop_cloud(host, cmds);
         if self
             .persisted
             .account
@@ -470,7 +469,7 @@ impl HongguoControlPlugin {
                 None,
             );
         }
-        self.stop_cloud(host);
+        self.stop_cloud(host, cmds);
         self.secret_read_op = None;
         self.clear_secret(host);
         self.persisted.forget_account();
@@ -563,13 +562,51 @@ impl HongguoControlPlugin {
         self.cloud_call_done(host, round, None, cmds);
     }
 
-    fn stop_cloud<H: Host>(&mut self, host: &mut H) {
+    fn stop_cloud<H: Host>(&mut self, host: &mut H, cmds: &mut Vec<HostCommand>) {
         self.close_jobs(host, |job| matches!(job.kind, HttpJobKind::Cloud { .. }));
         self.pending_after_device
             .retain(|work| !matches!(work, DeviceWork::Cloud { .. }));
         self.cloud_round = self.cloud_round.wrapping_add(1);
         self.cloud_round_pending = 0;
         self.cloud_round_error = None;
+        // Nothing will answer the parked resolves now; let them play from local history.
+        self.history_fetch_done(host, cmds);
+    }
+
+    /// Downloads the account's watch history when the last download is older than `max_age_ms`.
+    pub(super) fn refresh_history_if_stale<H: Host>(
+        &mut self,
+        host: &mut H,
+        max_age_ms: u64,
+        cmds: &mut Vec<HostCommand>,
+    ) {
+        if self.history_fetch_in_flight
+            || self.view.cloud.syncing
+            || self.credential.is_none()
+            || self.view.cloud.relogin
+            || !self.persisted.settings.cloud_sync
+        {
+            return;
+        }
+        let now = self.now_ms(host);
+        if self.last_history_fetch_ms != 0
+            && now.saturating_sub(self.last_history_fetch_ms) < max_age_ms
+        {
+            return;
+        }
+        self.run_cloud(host, CloudCall::HistoryList, None, cmds);
+    }
+
+    /// A watch-history download ended (any outcome): parked resolves go on.
+    pub(super) fn history_fetch_done<H: Host>(
+        &mut self,
+        host: &mut H,
+        cmds: &mut Vec<HostCommand>,
+    ) {
+        self.history_fetch_in_flight = false;
+        for pipeline in std::mem::take(&mut self.history_waiters) {
+            self.ensure_device_or_run(host, DeviceWork::Resolve(Box::new(pipeline)), cmds);
+        }
     }
 
     fn run_cloud<H: Host>(
@@ -581,6 +618,10 @@ impl HongguoControlPlugin {
     ) {
         if round.is_some() {
             self.cloud_round_pending += 1;
+        }
+        if matches!(call, CloudCall::HistoryList) {
+            self.history_fetch_in_flight = true;
+            self.last_history_fetch_ms = self.now_ms(host);
         }
         self.ensure_device_or_run(host, DeviceWork::Cloud { call, round }, cmds);
     }
@@ -594,8 +635,12 @@ impl HongguoControlPlugin {
         round: Option<u64>,
         cmds: &mut Vec<HostCommand>,
     ) {
+        let is_history_list = matches!(call, CloudCall::HistoryList);
         let Some(cred) = self.credential.clone() else {
             // Logged out while the device session was being registered.
+            if is_history_list {
+                self.history_fetch_done(host, cmds);
+            }
             self.cloud_call_done(host, round, None, cmds);
             return;
         };
@@ -626,10 +671,28 @@ impl HongguoControlPlugin {
             Err(err) => err,
         };
         log_warn(cmds, format!("hongguo cloud: {failure}"));
+        if is_history_list {
+            self.history_fetch_done(host, cmds);
+        }
         self.cloud_call_done(host, round, Some(CloudError::Other(failure)), cmds);
     }
 
     pub(super) fn on_cloud_finished<H: Host>(
+        &mut self,
+        host: &mut H,
+        call: CloudCall,
+        round: Option<u64>,
+        outcome: Result<HttpDone, String>,
+        cmds: &mut Vec<HostCommand>,
+    ) {
+        let is_history_list = matches!(call, CloudCall::HistoryList);
+        self.finish_cloud_call(host, call, round, outcome, cmds);
+        if is_history_list {
+            self.history_fetch_done(host, cmds);
+        }
+    }
+
+    fn finish_cloud_call<H: Host>(
         &mut self,
         host: &mut H,
         call: CloudCall,
@@ -780,10 +843,11 @@ impl HongguoControlPlugin {
         self.push_ui_refresh(cmds);
     }
 
-    /// Uploads the episode that just started to the account's watch history.
+    /// Uploads the playing episode and how far it got to the account's watch history.
     pub(super) fn upload_watch_progress<H: Host>(
         &mut self,
         host: &mut H,
+        position_ms: u64,
         cmds: &mut Vec<HostCommand>,
     ) {
         if !self.cloud_writable() {
@@ -802,7 +866,7 @@ impl HongguoControlPlugin {
             vid: np.vid.clone(),
             episode_index: np.episode_index.max(1),
             episode_count: np.episode_count,
-            position_ms: 0,
+            position_ms,
             duration_ms: (np.duration_secs.max(0.0) * 1000.0) as u64,
         };
         self.run_cloud(host, CloudCall::HistoryUpdate(row), None, cmds);

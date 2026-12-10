@@ -1,11 +1,12 @@
 //! Pure declarative UI builders for the Hongguo short-drama plugin (Iris `v0.0.24` widgets).
 //!
-//! - Sidebar: search, the now-playing card with its episode grid, poster rows for continue
-//!   watching / favorites / recommendations, and the account line. Iris hides plugin toolbar
-//!   buttons and status badges while the video is narrower than about 620 px (the portrait and
-//!   immerse presets), so the sidebar carries every main control.
-//! - Library modal: a tabbed poster grid and a drama detail page with the episode grid.
+//! - Sidebar: header (search, 「在看 / 发现 / 我的」 page switcher, settings) and three focused
+//!   pages so browsing, episode picking, favorites/history and account sync all happen in place
+//!   without a pop-up library modal. Iris hides plugin toolbar buttons and status badges while the
+//!   video is narrower than about 620 px (the portrait and immerse presets), so the sidebar
+//!   carries every main control.
 //! - Login modal: the QR code as a `PixelGrid`, polled by a modal timer.
+//! - Settings modal: account, quality, speed, danmaku and layout defaults.
 //!
 //! Every builder stays inside host validation limits (container depth <= 4, <= 512 widgets,
 //! valid ids, built-in icon names) and sanitizes upstream text against control / bidi characters.
@@ -27,30 +28,33 @@ pub use iris_plugin_sdk::api::v2::enhance::TimedCue;
 use crate::{
     account::{DEFAULT_ACCOUNT_NAME, QR_POLL_INTERVAL_MS},
     presets::{
-        ACT_CLEAR_HISTORY, ACT_CYCLE_SPEED, ACT_EP_CHUNK_PICK, ACT_EXIT_PRESET, ACT_LIB_BACK,
-        ACT_LIBRARY, ACT_LOAD_MORE, ACT_LOGIN, ACT_LOGIN_CANCEL, ACT_LOGIN_POLL, ACT_LOGIN_REFRESH,
-        ACT_LOGOUT, ACT_MINE_FAVORITES, ACT_MINE_HISTORY, ACT_NEXT_EPISODE, ACT_OPEN_EPISODES,
-        ACT_PREFIX_CATEGORY, ACT_PREFIX_CHART, ACT_PREFIX_DRAMA, ACT_PREFIX_EP_CHUNK,
-        ACT_PREFIX_FAV, ACT_PREFIX_HOME_SECTION, ACT_PREFIX_PLAY_DRAMA, ACT_PREFIX_PLAY_EP,
-        ACT_PREFIX_THEME, ACT_PRESET_IMMERSE, ACT_PRESET_LANDSCAPE, ACT_PRESET_PORTRAIT,
-        ACT_PREV_EPISODE, ACT_REFRESH, ACT_RESET_DEVICE, ACT_SEARCH_SUBMIT, ACT_SETTINGS,
-        ACT_SYNC_NOW, ACT_TOGGLE_DANMAKU, ACT_TOGGLE_DRAWER, ACT_TOGGLE_FAVORITE,
-        ACT_TOGGLE_ORIENTATION, MODAL_LIBRARY_ID, MODAL_LOGIN_ID, MODAL_SETTINGS_ID,
+        ACT_CLEAR_HISTORY, ACT_CYCLE_SPEED, ACT_EXIT_PRESET, ACT_LIBRARY, ACT_LOAD_MORE, ACT_LOGIN,
+        ACT_LOGIN_CANCEL, ACT_LOGIN_POLL, ACT_LOGIN_REFRESH, ACT_LOGOUT, ACT_MINE_FAVORITES,
+        ACT_MINE_HISTORY, ACT_NEXT_DRAMA, ACT_NEXT_EPISODE, ACT_OPEN_EPISODES, ACT_PAGE_DISCOVER,
+        ACT_PAGE_MINE, ACT_PAGE_WATCHING, ACT_PREFIX_CATEGORY, ACT_PREFIX_CHART,
+        ACT_PREFIX_EP_CHUNK, ACT_PREFIX_HOME_SECTION, ACT_PREFIX_PLAY_DRAMA, ACT_PREFIX_PLAY_EP,
+        ACT_PRESET_IMMERSE, ACT_PRESET_LANDSCAPE, ACT_PRESET_PORTRAIT, ACT_PREV_EPISODE,
+        ACT_REFRESH, ACT_RESET_DEVICE, ACT_SEARCH_CLEAR, ACT_SEARCH_SUBMIT, ACT_SETTINGS,
+        ACT_SYNC_NOW, ACT_TAB_SEARCH, ACT_THEME_PICK, ACT_TOGGLE_DANMAKU, ACT_TOGGLE_DRAWER,
+        ACT_TOGGLE_FAVORITE, ACT_TOGGLE_ORIENTATION, MODAL_LOGIN_ID, MODAL_SETTINGS_ID,
         PRESET_IMMERSE, PRESET_LANDSCAPE, PRESET_PORTRAIT, SPEED_STEPS, format_speed_label,
         normalize_preset_id, preset_short_label,
     },
     state::{
         AccountProfile, CategorySlug, ChartSlug, DanmakuItem, DramaDetail, DramaSummary,
         HistoryEntry, LoginStage, LoginView, MineSub, NavTab, NowPlayingState,
-        PluginPersistedState, QualityPref, UiViewState,
+        PluginPersistedState, QualityPref, SidebarPage, UiViewState,
     },
 };
 
 /// Episodes per page in every episode grid (keeps 600+ episode dramas compact).
 pub const EPISODE_CHUNK_SIZE: usize = 30;
 
-/// Most posters rendered in one library grid (pagination appends to the same list).
-pub const MAX_GRID_POSTERS: usize = 120;
+/// Most posters rendered in one sidebar grid (Discover / Mine favorites).
+pub const MAX_SIDEBAR_GRID_POSTERS: usize = 60;
+
+/// Most watch-history list rows rendered on the Mine history tab.
+pub const MAX_SIDEBAR_HISTORY_ROWS: usize = 30;
 
 /// Maximum timed danmaku cues emitted per episode build.
 pub const MAX_DANMAKU_CUES: usize = 160;
@@ -68,10 +72,6 @@ const CORAL_HIGHLIGHT_HEX: &str = "#FF6B76";
 const DANMAKU_HOT_TEXT_HEX: &str = "#FFD6DA";
 const DANMAKU_PILL_BG_HEX: &str = "#0B0D14B8";
 
-/// Library modal width. Iris clamps a modal to the window, so the 480 px immerse preset gets a
-/// 456 px modal (three posters per row) and the docked presets get six posters per row.
-const LIBRARY_MODAL_WIDTH: f32 = 760.0;
-const LIBRARY_MODAL_MAX_HEIGHT: f32 = 820.0;
 const LOGIN_MODAL_WIDTH: f32 = 400.0;
 const LOGIN_MODAL_MAX_HEIGHT: f32 = 680.0;
 const SETTINGS_MODAL_WIDTH: f32 = 520.0;
@@ -80,7 +80,6 @@ const SETTINGS_MODAL_MAX_HEIGHT: f32 = 720.0;
 const POSTER_ASPECT: f32 = 0.75;
 const POSTER_RADIUS: f32 = 6.0;
 const NOW_PLAYING_COVER_WIDTH: f32 = 60.0;
-const DETAIL_COVER_WIDTH: f32 = 128.0;
 
 /// Poster geometry. Iris renders image captions in `text_xs` (10 px) and wraps them, so each
 /// caption line is cut to `caption_units` (ASCII = 1 unit, anything else = 2) to keep every
@@ -100,21 +99,15 @@ const SIDEBAR_POSTER: PosterStyle = PosterStyle {
     caption_units: 13,
     rich_meta: false,
 };
-/// Six per row in the 732 px library body, three in the immerse preset's 428 px body.
-const GRID_POSTER: PosterStyle = PosterStyle {
-    width: 112.0,
-    caption_units: 17,
-    rich_meta: true,
-};
 const SIDEBAR_POSTER_GAP: f32 = 8.0;
-const GRID_POSTER_GAP: f32 = 10.0;
 
-const SIDEBAR_ROW_POSTERS: usize = 3;
+const CONTINUE_ROWS_PLAYING: usize = 3;
+const CONTINUE_ROWS_IDLE: usize = 5;
 const SIDEBAR_IDLE_RECOMMEND_POSTERS: usize = 6;
-/// The sidebar switches its episode-page picker from pills to a drop-down beyond this.
-const MAX_SIDEBAR_CHUNK_PILLS: usize = 6;
-const MAX_MODAL_CHUNK_PILLS: usize = 36;
-const MAX_THEME_PILLS: usize = 24;
+/// Maximum chunk pills shown in the sidebar episode picker (first, window around active, last).
+const MAX_SIDEBAR_CHUNK_PILLS: usize = 7;
+/// Cap category theme options so the poster grid stays above the fold in the sidebar.
+const MAX_THEME_OPTIONS: usize = 11;
 const MAX_DETAIL_TAGS: usize = 5;
 
 /// Neutral poster shown when a drama has no trusted cover URL.
@@ -126,60 +119,99 @@ const SHORTCUT_HINT: &str = "在 Iris「设置 → 快捷键」里可以给红�
 // Sidebar
 // ---------------------------------------------------------------------------
 
-/// Builds the Hongguo sidebar. `playing` is the cached catalog of the now-playing drama (cover
+/// Builds the Hongguo sidebar: a header (search, page switcher, settings) and the sections of
+/// [`UiViewState::page`]. `playing` is the cached catalog of the now-playing drama (cover, intro
 /// and episode grid); it is ignored when it belongs to another series.
 pub fn build_sidebar(
     persisted: &PluginPersistedState,
     view: &UiViewState,
     playing: Option<&DramaDetail>,
 ) -> SidebarPanel {
-    let mut panel = SidebarBuilder::new("红果短剧").section(top_section(view));
-    if let Some(np) = view.now_playing.as_ref() {
-        let detail = playing.filter(|d| d.series_id == np.series_id);
-        panel = panel.section(now_playing_section(persisted, view, np, detail));
-        if let Some(detail) = detail.filter(|d| !d.episodes.is_empty()) {
-            panel = panel.section(sidebar_episode_section(persisted, view, np, detail));
-        }
-    }
-    if let Some(section) = continue_watching_section(persisted, view) {
+    let sections = match view.page {
+        SidebarPage::Watching => watching_page(persisted, view, playing),
+        SidebarPage::Discover => discover_page(view),
+        SidebarPage::Mine => mine_page(persisted, view),
+    };
+    let mut panel = SidebarBuilder::new("红果短剧").section(header_section(view));
+    for section in sections {
         panel = panel.section(section);
     }
-    panel
-        .section(favorites_section(persisted))
-        .section(recommend_section(view))
-        .section(account_section(persisted, view))
-        .build()
+    panel.build()
 }
 
-fn top_section(view: &UiViewState) -> SectionBuilder {
+fn header_section(view: &UiViewState) -> SectionBuilder {
+    let page = view.page;
     let mut section = SectionBuilder::new("")
         .input(
             "hg_q",
             None,
             sanitize_single_line(&view.search_query, 128),
-            "搜索剧名、角色或题材",
+            "搜索剧名、角色或题材，回车搜索",
             Some(ACT_SEARCH_SUBMIT.to_string()),
         )
         .button_group(vec![
-            icon_pill(
-                "片库",
-                ACT_LIBRARY,
-                "filmstrip",
-                false,
-                "推荐、榜单、分类、搜索和我的收藏",
+            tip(
+                pill("在看", ACT_PAGE_WATCHING, page == SidebarPage::Watching),
+                "正在播放、选集和继续观看",
+            ),
+            tip(
+                pill("发现", ACT_PAGE_DISCOVER, page == SidebarPage::Discover),
+                "推荐、榜单、分类和搜索结果",
+            ),
+            tip(
+                pill("我的", ACT_PAGE_MINE, page == SidebarPage::Mine),
+                "收藏、观看记录和红果账号",
             ),
             icon_pill(
                 "设置",
                 ACT_SETTINGS,
                 "settings",
                 false,
-                "画质、倍速、弹幕和红果账号",
+                "画质、倍速、弹幕和同步",
             ),
         ]);
     for widget in status_banner(view) {
         section = section.widget(widget);
     }
     section
+}
+
+// --- 在看 -------------------------------------------------------------------
+
+fn watching_page(
+    persisted: &PluginPersistedState,
+    view: &UiViewState,
+    playing: Option<&DramaDetail>,
+) -> Vec<SectionBuilder> {
+    let mut out = Vec::new();
+    match view.now_playing.as_ref() {
+        Some(np) => {
+            let detail = playing.filter(|d| d.series_id == np.series_id);
+            out.push(now_playing_section(persisted, view, np, detail));
+            out.push(episode_section(persisted, view, np, detail));
+            if let Some(section) = detail.and_then(intro_section) {
+                out.push(section);
+            }
+            out.extend(continue_watching_section(
+                persisted,
+                view,
+                CONTINUE_ROWS_PLAYING,
+            ));
+        }
+        None => {
+            out.extend(continue_watching_section(
+                persisted,
+                view,
+                CONTINUE_ROWS_IDLE,
+            ));
+            out.push(hot_section(view));
+            if persisted.account.is_none() {
+                out.push(login_invite_section());
+            }
+        }
+    }
+    out.push(layout_section(view));
+    out
 }
 
 fn now_playing_section(
@@ -208,11 +240,6 @@ fn now_playing_section(
     let is_fav = persisted.is_favorite(&np.series_id);
 
     let mut meta = episode_position_text(np.episode_index, np.episode_count);
-    meta.push_str(if np.vertical {
-        " · 竖屏"
-    } else {
-        " · 横屏"
-    });
     let definition = sanitize_single_line(&np.definition, 16);
     if !definition.is_empty() {
         meta.push_str(" · ");
@@ -238,12 +265,7 @@ fn now_playing_section(
     };
     let card = Widget::Row {
         children: vec![
-            cover_image(
-                cover,
-                NOW_PLAYING_COVER_WIDTH,
-                None,
-                Some(ACT_OPEN_EPISODES.to_string()),
-            ),
+            cover_image(cover, NOW_PLAYING_COVER_WIDTH, None, None),
             Widget::Column {
                 children: vec![
                     styled_label(truncate_chars(&title, 30), false, true, Some(13.0), None),
@@ -261,7 +283,7 @@ fn now_playing_section(
     if let Some(cta) = orientation_cta(view, np) {
         section = section.widget(cta);
     }
-    section.button_group(mode_pills(persisted, view))
+    section.button_group(quick_pills(persisted))
 }
 
 /// Offers the matching docked preset when the drama's orientation disagrees with the layout.
@@ -286,35 +308,11 @@ fn orientation_cta(view: &UiViewState, np: &NowPlayingState) -> Option<Widget> {
     ))
 }
 
-fn mode_pills(persisted: &PluginPersistedState, view: &UiViewState) -> Vec<ButtonSpec> {
-    let active = view.active_preset.as_deref().and_then(normalize_preset_id);
+/// Speed and danmaku: the two switches people flip while watching.
+fn quick_pills(persisted: &PluginPersistedState) -> Vec<ButtonSpec> {
     let speed = persisted.settings.playback_speed();
     let danmaku = persisted.settings.danmaku_enabled;
-    let mut pills = vec![
-        tip(
-            pill(
-                "竖屏 9:16",
-                ACT_PRESET_PORTRAIT,
-                active == Some(PRESET_PORTRAIT),
-            ),
-            "竖屏刷剧布局，右侧是选集栏",
-        ),
-        tip(
-            pill(
-                "横屏 16:9",
-                ACT_PRESET_LANDSCAPE,
-                active == Some(PRESET_LANDSCAPE),
-            ),
-            "横屏追剧布局，右侧是选集栏",
-        ),
-        tip(
-            pill(
-                "沉浸置顶",
-                ACT_PRESET_IMMERSE,
-                active == Some(PRESET_IMMERSE),
-            ),
-            "收起侧栏的竖屏小窗，窗口置顶",
-        ),
+    vec![
         tip(
             pill(
                 format!("倍速 {}", format_speed_label(speed)),
@@ -331,28 +329,26 @@ fn mode_pills(persisted: &PluginPersistedState, view: &UiViewState) -> Vec<Butto
             ),
             "开关画面顶部的弹幕",
         ),
-    ];
-    if active.is_some() {
-        pills.push(tip(
-            pill("退出刷剧模式", ACT_EXIT_PRESET, false),
-            "恢复 Iris 默认布局",
-        ));
-    }
-    pills
+        tip(
+            pill("换一部", ACT_NEXT_DRAMA, false),
+            "按当前片单换下一部剧",
+        ),
+    ]
 }
 
-fn sidebar_episode_section(
+fn episode_section(
     persisted: &PluginPersistedState,
     view: &UiViewState,
     np: &NowPlayingState,
-    detail: &DramaDetail,
+    detail: Option<&DramaDetail>,
 ) -> SectionBuilder {
+    let Some(detail) = detail.filter(|d| !d.episodes.is_empty()) else {
+        return SectionBuilder::new("选集").label("正在加载剧集目录…", true, false);
+    };
     let chunks = chunk_count(detail);
     let chunk = view.episode_chunk.min(chunks.saturating_sub(1));
     let mut section = SectionBuilder::new(format!("选集 · 共 {} 集", detail.total_episodes()));
-    if chunks > MAX_SIDEBAR_CHUNK_PILLS {
-        section = section.widget(chunk_select(detail, chunk, chunks));
-    } else if chunks > 1 {
+    if chunks > 1 {
         section = section.widget(chunk_pills(detail, chunk, MAX_SIDEBAR_CHUNK_PILLS));
     }
     section.widget(episode_grid(
@@ -363,9 +359,44 @@ fn sidebar_episode_section(
     ))
 }
 
+/// Tags and synopsis of the playing drama, folded away until asked for.
+fn intro_section(detail: &DramaDetail) -> Option<SectionBuilder> {
+    let intro = truncate_chars(&sanitize_single_line(&detail.intro, 1200), 220);
+    let tags: Vec<Widget> = detail
+        .tags
+        .iter()
+        .map(|t| sanitize_single_line(t, 24))
+        .filter(|t| !t.is_empty())
+        .take(MAX_DETAIL_TAGS)
+        .map(|text| Widget::Badge {
+            text,
+            color: None,
+            bg: None,
+            icon: None,
+            action_id: None,
+        })
+        .collect();
+    if intro.is_empty() && tags.is_empty() {
+        return None;
+    }
+    let mut section = SectionBuilder::new("简介")
+        .collapsible(true)
+        .collapsed(true)
+        .label(detail_meta(detail), true, false);
+    if !tags.is_empty() {
+        section = section.row(tags, Some(4.0), true);
+    }
+    if !intro.is_empty() {
+        section = section.label(intro, true, false);
+    }
+    Some(section)
+}
+
+/// Dramas the user has started, newest first, each resuming where it stopped.
 fn continue_watching_section(
     persisted: &PluginPersistedState,
     view: &UiViewState,
+    rows: usize,
 ) -> Option<SectionBuilder> {
     let playing = view.now_playing.as_ref().map(|np| np.series_id.as_str());
     let entries: Vec<&HistoryEntry> = persisted
@@ -373,25 +404,20 @@ fn continue_watching_section(
         .iter()
         .filter(|h| Some(h.series_id.as_str()) != playing)
         .collect();
-    let posters: Vec<Widget> = entries
+    let items: Vec<Widget> = entries
         .iter()
-        .filter_map(|h| {
-            let action = make_prefixed_action(ACT_PREFIX_PLAY_DRAMA, &h.series_id)?;
-            Some(poster(
-                &h.cover,
-                &fallback_title(&h.title, &h.series_id),
-                &history_progress(h),
-                Some(action),
-                SIDEBAR_POSTER,
-            ))
-        })
-        .take(SIDEBAR_ROW_POSTERS)
+        .enumerate()
+        .filter_map(|(i, h)| history_item("hg_cw", i, h))
+        .take(rows)
         .collect();
-    if posters.is_empty() {
+    if items.is_empty() {
         return None;
     }
-    let mut section = SectionBuilder::new("继续观看").row(posters, Some(SIDEBAR_POSTER_GAP), true);
-    if entries.len() > SIDEBAR_ROW_POSTERS {
+    let mut section = SectionBuilder::new("继续观看");
+    for item in items {
+        section = section.widget(item);
+    }
+    if entries.len() > rows {
         section = section.button_group(vec![pill(
             format!("全部观看记录 · {}", persisted.history.len()),
             ACT_MINE_HISTORY,
@@ -401,86 +427,39 @@ fn continue_watching_section(
     Some(section)
 }
 
-fn favorites_section(persisted: &PluginPersistedState) -> SectionBuilder {
-    let total = persisted.favorites.len();
-    if total == 0 {
-        return SectionBuilder::new("我的收藏").label(
-            "还没有收藏。播放时点「收藏」，喜欢的剧会出现在这里。",
-            true,
-            false,
-        );
-    }
-    let posters: Vec<Widget> = persisted
-        .favorites
-        .iter()
-        .filter_map(|f| {
-            let action = make_prefixed_action(ACT_PREFIX_PLAY_DRAMA, &f.series_id)?;
-            let meta = persisted
-                .history_for(&f.series_id)
-                .map_or_else(|| episode_total_text(f.episode_count), history_progress);
-            Some(poster(
-                &f.cover,
-                &fallback_title(&f.title, &f.series_id),
-                &meta,
-                Some(action),
-                SIDEBAR_POSTER,
-            ))
-        })
-        .take(SIDEBAR_ROW_POSTERS)
-        .collect();
-    let mut section = SectionBuilder::new(format!("我的收藏 · {total}")).row(
-        posters,
-        Some(SIDEBAR_POSTER_GAP),
-        true,
-    );
-    if total > SIDEBAR_ROW_POSTERS {
-        section = section.button_group(vec![pill("全部收藏", ACT_MINE_FAVORITES, false)]);
-    }
-    section
-}
-
-fn recommend_section(view: &UiViewState) -> SectionBuilder {
+/// Hot dramas while nothing plays: one tap starts the first episode.
+fn hot_section(view: &UiViewState) -> SectionBuilder {
     let sections = &view.home_sections;
     let idx = view.home_section_idx.min(sections.len().saturating_sub(1));
-    let library = icon_pill(
-        "打开片库",
-        ACT_LIBRARY,
-        "filmstrip",
-        false,
-        "看更多推荐、榜单和分类",
+    let more = tip(
+        pill("更多好剧", ACT_PAGE_DISCOVER, false),
+        "推荐、榜单和分类",
     );
     let Some((name, items)) = sections.get(idx) else {
         let hint = if view.loading_label.is_some() {
             "正在加载推荐…"
         } else {
-            "推荐还没加载出来，打开片库看看。"
+            "推荐还没加载出来，去「发现」看看。"
         };
-        return SectionBuilder::new("推荐")
+        return SectionBuilder::new("热播推荐")
             .label(hint, true, false)
-            .button_group(vec![library]);
-    };
-
-    let limit = if view.now_playing.is_some() {
-        SIDEBAR_ROW_POSTERS
-    } else {
-        SIDEBAR_IDLE_RECOMMEND_POSTERS
+            .button_group(vec![more]);
     };
     let posters: Vec<Widget> = items
         .iter()
         .filter_map(|d| summary_poster(d, ACT_PREFIX_PLAY_DRAMA, SIDEBAR_POSTER))
-        .take(limit)
+        .take(SIDEBAR_IDLE_RECOMMEND_POSTERS)
         .collect();
     let heading = Some(sanitize_single_line(name, 48))
         .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "推荐".to_string());
+        .unwrap_or_else(|| "热播推荐".to_string());
     let mut section = SectionBuilder::new(heading);
     section = if posters.is_empty() {
         section.label("这一栏暂时没有内容。", true, false)
     } else {
         section.row(posters, Some(SIDEBAR_POSTER_GAP), true)
     };
-
-    let mut pills = vec![library];
+    let mut pills = Vec::with_capacity(2);
     if sections.len() > 1 {
         let next = (idx + 1) % sections.len();
         if let Some(action) = make_prefixed_action(ACT_PREFIX_HOME_SECTION, &next.to_string()) {
@@ -491,7 +470,340 @@ fn recommend_section(view: &UiViewState) -> SectionBuilder {
             ));
         }
     }
+    pills.push(more);
     section.button_group(pills)
+}
+
+fn login_invite_section() -> SectionBuilder {
+    SectionBuilder::new("同步手机进度")
+        .label(
+            "用手机红果短剧 App 扫码登录后，手机上看到第几集、收藏了什么，这里都会接着来。",
+            true,
+            false,
+        )
+        .button_group(vec![tip(
+            pill("扫码登录", ACT_LOGIN, true),
+            "用手机红果短剧 App 扫码登录",
+        )])
+}
+
+/// Window layouts; folded by default because they are set once per session.
+fn layout_section(view: &UiViewState) -> SectionBuilder {
+    let active = view.active_preset.as_deref().and_then(normalize_preset_id);
+    let mut pills = vec![
+        tip(
+            pill(
+                "竖屏 9:16",
+                ACT_PRESET_PORTRAIT,
+                active == Some(PRESET_PORTRAIT),
+            ),
+            "竖屏刷剧布局，右侧是红果侧栏",
+        ),
+        tip(
+            pill(
+                "横屏 16:9",
+                ACT_PRESET_LANDSCAPE,
+                active == Some(PRESET_LANDSCAPE),
+            ),
+            "横屏追剧布局，右侧是红果侧栏",
+        ),
+        tip(
+            pill(
+                "沉浸置顶",
+                ACT_PRESET_IMMERSE,
+                active == Some(PRESET_IMMERSE),
+            ),
+            "收起侧栏的竖屏小窗，窗口置顶",
+        ),
+    ];
+    if active.is_some() {
+        pills.push(tip(
+            pill("退出刷剧模式", ACT_EXIT_PRESET, false),
+            "恢复 Iris 默认布局",
+        ));
+    }
+    SectionBuilder::new("画面布局")
+        .collapsible(true)
+        .collapsed(true)
+        .button_group(pills)
+}
+
+// --- 发现 -------------------------------------------------------------------
+
+fn discover_page(view: &UiViewState) -> Vec<SectionBuilder> {
+    let tab = view.active_tab;
+    let mut tabs: Vec<ButtonSpec> = [NavTab::Recommend, NavTab::Rank, NavTab::Category]
+        .iter()
+        .map(|t| pill(t.label(), t.action_id(), *t == tab))
+        .collect();
+    if tab == NavTab::Search {
+        tabs.push(pill("搜索结果", ACT_TAB_SEARCH, true));
+    }
+    let mut section = SectionBuilder::new("发现").button_group(tabs);
+    let (items, has_more, empty_hint): (&[DramaSummary], bool, String) = match tab {
+        NavTab::Recommend => {
+            let idx = view
+                .home_section_idx
+                .min(view.home_sections.len().saturating_sub(1));
+            if view.home_sections.len() > 1 {
+                let buttons = view
+                    .home_sections
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, (name, _))| {
+                        let action = make_prefixed_action(ACT_PREFIX_HOME_SECTION, &i.to_string())?;
+                        Some(pill(sanitize_single_line(name, 48), action, i == idx))
+                    })
+                    .collect();
+                section = section.widget(Widget::ButtonGroup { buttons });
+            }
+            let items = view
+                .home_sections
+                .get(idx)
+                .map_or(&[][..], |(_, items)| items.as_slice());
+            (items, false, "推荐还没加载出来。".to_string())
+        }
+        NavTab::Rank => {
+            let buttons = ChartSlug::ALL
+                .iter()
+                .filter_map(|chart| {
+                    let action = make_prefixed_action(ACT_PREFIX_CHART, chart.as_str())?;
+                    Some(pill(chart.label(), action, *chart == view.chart))
+                })
+                .collect();
+            section = section.widget(Widget::ButtonGroup { buttons });
+            (
+                &view.rank_items[..],
+                view.rank_cursor.has_more,
+                "这个榜单暂时没有内容。".to_string(),
+            )
+        }
+        NavTab::Category => {
+            let buttons = CategorySlug::ALL
+                .iter()
+                .filter_map(|category| {
+                    let action = make_prefixed_action(ACT_PREFIX_CATEGORY, category.as_str())?;
+                    Some(pill(category.label(), action, *category == view.category))
+                })
+                .collect();
+            section = section.widget(Widget::ButtonGroup { buttons });
+            if let Some(select) = theme_select(view) {
+                section = section.widget(select);
+            }
+            (
+                &view.category_items[..],
+                view.category_cursor.has_more,
+                "这个分类暂时没有内容。".to_string(),
+            )
+        }
+        NavTab::Search => {
+            let query = sanitize_single_line(&view.search_query, 128);
+            let hint = if query.is_empty() {
+                "在上方搜索框输入剧名，按回车搜索。".to_string()
+            } else {
+                format!(
+                    "没有找到「{}」相关的短剧，换个关键词试试。",
+                    truncate_chars(&query, 24)
+                )
+            };
+            if !query.is_empty() {
+                section = section.widget(Widget::Row {
+                    children: vec![
+                        plain_label(format!("「{}」的结果", truncate_chars(&query, 16)), true),
+                        button(
+                            "清除",
+                            ACT_SEARCH_CLEAR,
+                            None,
+                            false,
+                            Some("清除搜索，回到推荐"),
+                        ),
+                    ],
+                    gap: Some(8.0),
+                    wrap: false,
+                });
+            }
+            (&view.search_items[..], view.search_cursor.has_more, hint)
+        }
+    };
+    let offer_retry = !(tab == NavTab::Search && view.search_query.trim().is_empty());
+    for widget in poster_grid(view, items, has_more, &empty_hint, offer_retry) {
+        section = section.widget(widget);
+    }
+    vec![section]
+}
+
+/// Theme filter of the category tab as one drop-down (dozens of themes would not fit as pills).
+fn theme_select(view: &UiViewState) -> Option<Widget> {
+    if view.category_themes.is_empty() {
+        return None;
+    }
+    let mut options = vec![SelectOption {
+        value: "all".to_string(),
+        label: "全部题材".to_string(),
+    }];
+    options.extend(
+        view.category_themes
+            .iter()
+            .filter_map(|theme| {
+                let label = sanitize_single_line(&theme.label, 32);
+                (!label.is_empty()).then(|| SelectOption {
+                    value: theme.id.clone(),
+                    label,
+                })
+            })
+            .take(MAX_THEME_OPTIONS),
+    );
+    Some(Widget::Select {
+        id: "hg_theme".to_string(),
+        label: None,
+        selected: view
+            .selected_theme
+            .clone()
+            .unwrap_or_else(|| "all".to_string()),
+        options,
+        action_id: Some(ACT_THEME_PICK.to_string()),
+    })
+}
+
+/// Poster grid whose posters start playback, plus "load more" and the empty-state hint.
+fn poster_grid(
+    view: &UiViewState,
+    items: &[DramaSummary],
+    has_more: bool,
+    empty_hint: &str,
+    offer_retry: bool,
+) -> Vec<Widget> {
+    let posters: Vec<Widget> = items
+        .iter()
+        .filter_map(|d| summary_poster(d, ACT_PREFIX_PLAY_DRAMA, SIDEBAR_POSTER))
+        .take(MAX_SIDEBAR_GRID_POSTERS)
+        .collect();
+    let busy = view.loading_label.is_some() || view.error_banner.is_some();
+    if posters.is_empty() {
+        let mut out = Vec::new();
+        if !busy {
+            out.push(note(vec![plain_label(empty_hint, true)]));
+            if offer_retry {
+                out.push(button(
+                    "重新加载",
+                    ACT_REFRESH,
+                    Some("refresh"),
+                    false,
+                    None,
+                ));
+            }
+        }
+        return out;
+    }
+    let mut out = vec![Widget::Row {
+        children: posters,
+        gap: Some(SIDEBAR_POSTER_GAP),
+        wrap: true,
+    }];
+    if has_more && !busy && items.len() < MAX_SIDEBAR_GRID_POSTERS {
+        out.push(button("加载更多", ACT_LOAD_MORE, None, false, None));
+    }
+    out
+}
+
+// --- 我的 -------------------------------------------------------------------
+
+fn mine_page(persisted: &PluginPersistedState, view: &UiViewState) -> Vec<SectionBuilder> {
+    let sub = view.mine_sub;
+    let mut section = SectionBuilder::new("我的").button_group(vec![
+        pill(
+            format!("收藏 · {}", persisted.favorites.len()),
+            ACT_MINE_FAVORITES,
+            sub == MineSub::Favorites,
+        ),
+        pill(
+            format!("观看记录 · {}", persisted.history.len()),
+            ACT_MINE_HISTORY,
+            sub == MineSub::History,
+        ),
+    ]);
+    match sub {
+        MineSub::Favorites => {
+            let posters: Vec<Widget> = persisted
+                .favorites
+                .iter()
+                .filter_map(|f| {
+                    let action = make_prefixed_action(ACT_PREFIX_PLAY_DRAMA, &f.series_id)?;
+                    let meta = persisted
+                        .history_for(&f.series_id)
+                        .map_or_else(|| episode_total_text(f.episode_count), history_progress);
+                    Some(poster(
+                        &f.cover,
+                        &fallback_title(&f.title, &f.series_id),
+                        &meta,
+                        Some(action),
+                        SIDEBAR_POSTER,
+                    ))
+                })
+                .take(MAX_SIDEBAR_GRID_POSTERS)
+                .collect();
+            section = if posters.is_empty() {
+                section.label(
+                    "还没有收藏。播放时点「收藏」，喜欢的剧会出现在这里。",
+                    true,
+                    false,
+                )
+            } else {
+                section.row(posters, Some(SIDEBAR_POSTER_GAP), true)
+            };
+        }
+        MineSub::History => {
+            let items: Vec<Widget> = persisted
+                .history
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| history_item("hg_hist", i, h))
+                .take(MAX_SIDEBAR_HISTORY_ROWS)
+                .collect();
+            if items.is_empty() {
+                section = section.label("还没有观看记录。", true, false);
+            }
+            for item in items {
+                section = section.widget(item);
+            }
+            if !persisted.history.is_empty() {
+                let tooltip = if persisted.account.is_some() {
+                    "只清空本机记录，红果账号里的记录下次同步时会回来"
+                } else {
+                    "清空本机观看记录"
+                };
+                section = section.widget(button(
+                    "清空本机观看记录",
+                    ACT_CLEAR_HISTORY,
+                    None,
+                    false,
+                    Some(tooltip),
+                ));
+            }
+        }
+    }
+    vec![account_section(persisted, view), section]
+}
+
+/// One watch-history row: cover, title and how far the user got; a tap resumes it.
+fn history_item(prefix: &str, idx: usize, entry: &HistoryEntry) -> Option<Widget> {
+    let action = make_prefixed_action(ACT_PREFIX_PLAY_DRAMA, &entry.series_id)?;
+    let mut subtitle = history_progress(entry);
+    if entry.last_episode_index > 0 && entry.last_position_ms >= 1_000 {
+        let secs = entry.last_position_ms / 1_000;
+        subtitle.push_str(&format!(" · {}:{:02}", secs / 60, secs % 60));
+    }
+    Some(Widget::ListItem {
+        id: format!("{prefix}_{idx}"),
+        title: truncate_chars(&fallback_title(&entry.title, &entry.series_id), 40),
+        subtitle: Some(subtitle),
+        badge: (entry.episode_count > 0).then(|| format!("{}集", entry.episode_count)),
+        active: false,
+        action_id: action,
+        thumbnail: cover_thumbnail(&entry.cover),
+        badge_color: None,
+        secondary_action: None,
+    })
 }
 
 fn account_section(persisted: &PluginPersistedState, view: &UiViewState) -> SectionBuilder {
@@ -499,7 +811,7 @@ fn account_section(persisted: &PluginPersistedState, view: &UiViewState) -> Sect
     let Some(account) = persisted.account.as_ref() else {
         return section
             .label(
-                "登录后，收藏和观看记录可以和手机上的红果短剧互通。",
+                "登录后，观看进度、收藏和观看记录都和手机上的红果短剧互通。",
                 true,
                 false,
             )
@@ -526,7 +838,7 @@ fn account_section(persisted: &PluginPersistedState, view: &UiViewState) -> Sect
             disabled: view.cloud.syncing,
             ..tip(
                 pill("立即同步", ACT_SYNC_NOW, false),
-                "把本机收藏和观看记录与红果账号合并",
+                "把本机收藏、观看记录和进度与红果账号合并",
             )
         }
     };
@@ -556,7 +868,7 @@ fn cloud_status(persisted: &PluginPersistedState, view: &UiViewState) -> (String
     if persisted.last_cloud_sync_ms == 0 {
         return ("还没同步过".to_string(), false);
     }
-    ("收藏和观看记录已同步".to_string(), false)
+    ("进度、收藏和观看记录已同步".to_string(), false)
 }
 
 // ---------------------------------------------------------------------------
@@ -698,454 +1010,6 @@ pub fn build_toolbar(persisted: &PluginPersistedState, view: &UiViewState) -> Ve
         })
         .build(),
     ]
-}
-
-// ---------------------------------------------------------------------------
-// Library modal
-// ---------------------------------------------------------------------------
-
-/// Builds the library modal: the tabbed poster grid, or the detail page of
-/// [`UiViewState::selected_drama`] while [`UiViewState::detail_open`] is set.
-pub fn build_library_modal(persisted: &PluginPersistedState, view: &UiViewState) -> PluginModal {
-    let modal = ModalBuilder::new(MODAL_LIBRARY_ID, "红果片库")
-        .width(LIBRARY_MODAL_WIDTH)
-        .max_height(LIBRARY_MODAL_MAX_HEIGHT);
-    if view.detail_open {
-        return library_detail(modal.hide_footer(true), persisted, view).build();
-    }
-
-    let tabs = NavTab::ALL
-        .iter()
-        .map(|tab| pill(tab.label(), tab.action_id(), *tab == view.active_tab))
-        .collect();
-    let mut modal = modal.button_group(tabs);
-    let body = match view.active_tab {
-        NavTab::Recommend => recommend_tab(view),
-        NavTab::Rank => rank_tab(view),
-        NavTab::Category => category_tab(view),
-        NavTab::Search => search_tab(view),
-        NavTab::Library => mine_tab(persisted, view),
-    };
-    for widget in body {
-        modal = modal.widget(widget);
-    }
-    if view.active_tab == NavTab::Search {
-        // Enter in the query field or the footer button submits `q`.
-        modal.submit_label("搜索").cancel_label("关闭").build()
-    } else {
-        modal.hide_footer(true).build()
-    }
-}
-
-fn recommend_tab(view: &UiViewState) -> Vec<Widget> {
-    let mut out = Vec::new();
-    let idx = view
-        .home_section_idx
-        .min(view.home_sections.len().saturating_sub(1));
-    if view.home_sections.len() > 1 {
-        let buttons = view
-            .home_sections
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (name, _))| {
-                let action = make_prefixed_action(ACT_PREFIX_HOME_SECTION, &i.to_string())?;
-                Some(pill(sanitize_single_line(name, 48), action, i == idx))
-            })
-            .collect();
-        out.push(Widget::ButtonGroup { buttons });
-    }
-    let items = view
-        .home_sections
-        .get(idx)
-        .map_or(&[][..], |(_, items)| items.as_slice());
-    out.extend(feed_body(view, items, false, "推荐还没加载出来。", true));
-    out
-}
-
-fn rank_tab(view: &UiViewState) -> Vec<Widget> {
-    let buttons = ChartSlug::ALL
-        .iter()
-        .filter_map(|chart| {
-            let action = make_prefixed_action(ACT_PREFIX_CHART, chart.as_str())?;
-            Some(pill(chart.label(), action, *chart == view.chart))
-        })
-        .collect();
-    let mut out = vec![Widget::ButtonGroup { buttons }];
-    out.extend(feed_body(
-        view,
-        &view.rank_items,
-        view.rank_cursor.has_more,
-        "这个榜单暂时没有内容。",
-        true,
-    ));
-    out
-}
-
-fn category_tab(view: &UiViewState) -> Vec<Widget> {
-    let buttons = CategorySlug::ALL
-        .iter()
-        .filter_map(|category| {
-            let action = make_prefixed_action(ACT_PREFIX_CATEGORY, category.as_str())?;
-            Some(pill(category.label(), action, *category == view.category))
-        })
-        .collect();
-    let mut out = vec![Widget::ButtonGroup { buttons }];
-    if !view.category_themes.is_empty() {
-        let mut themes = vec![pill(
-            "全部题材",
-            format!("{ACT_PREFIX_THEME}all"),
-            view.selected_theme.is_none(),
-        )];
-        themes.extend(
-            view.category_themes
-                .iter()
-                .filter_map(|theme| {
-                    let action = make_prefixed_action(ACT_PREFIX_THEME, &theme.id)?;
-                    let label = sanitize_single_line(&theme.label, 32);
-                    (!label.is_empty()).then(|| {
-                        pill(
-                            label,
-                            action,
-                            view.selected_theme.as_deref() == Some(theme.id.as_str()),
-                        )
-                    })
-                })
-                .take(MAX_THEME_PILLS),
-        );
-        out.push(Widget::ButtonGroup { buttons: themes });
-    }
-    out.extend(feed_body(
-        view,
-        &view.category_items,
-        view.category_cursor.has_more,
-        "这个分类暂时没有内容。",
-        true,
-    ));
-    out
-}
-
-fn search_tab(view: &UiViewState) -> Vec<Widget> {
-    let query = sanitize_single_line(&view.search_query, 128);
-    let empty_hint = if query.is_empty() {
-        "输入关键词后按回车或点「搜索」。".to_string()
-    } else {
-        format!(
-            "没有找到「{}」相关的短剧，换个关键词试试。",
-            truncate_chars(&query, 24)
-        )
-    };
-    let has_query = !query.is_empty();
-    let mut out = vec![Widget::Input {
-        id: "q".to_string(),
-        label: None,
-        value: query,
-        placeholder: "输入剧名、角色或题材，按回车搜索".to_string(),
-        secret: false,
-        action_id: None,
-    }];
-    out.extend(feed_body(
-        view,
-        &view.search_items,
-        view.search_cursor.has_more,
-        &empty_hint,
-        has_query,
-    ));
-    out
-}
-
-fn mine_tab(persisted: &PluginPersistedState, view: &UiViewState) -> Vec<Widget> {
-    let sub = view.mine_sub;
-    let mut out = vec![
-        Widget::ButtonGroup {
-            buttons: vec![
-                pill(
-                    format!("收藏 · {}", persisted.favorites.len()),
-                    ACT_MINE_FAVORITES,
-                    sub == MineSub::Favorites,
-                ),
-                pill(
-                    format!("观看记录 · {}", persisted.history.len()),
-                    ACT_MINE_HISTORY,
-                    sub == MineSub::History,
-                ),
-            ],
-        },
-        mine_account_line(persisted, view),
-    ];
-
-    let posters: Vec<Widget> = match sub {
-        MineSub::Favorites => persisted
-            .favorites
-            .iter()
-            .filter_map(|f| {
-                let action = make_prefixed_action(ACT_PREFIX_DRAMA, &f.series_id)?;
-                let meta = persisted
-                    .history_for(&f.series_id)
-                    .map_or_else(|| episode_total_text(f.episode_count), history_progress);
-                Some(poster(
-                    &f.cover,
-                    &fallback_title(&f.title, &f.series_id),
-                    &meta,
-                    Some(action),
-                    GRID_POSTER,
-                ))
-            })
-            .take(MAX_GRID_POSTERS)
-            .collect(),
-        MineSub::History => persisted
-            .history
-            .iter()
-            .filter_map(|h| {
-                let action = make_prefixed_action(ACT_PREFIX_DRAMA, &h.series_id)?;
-                Some(poster(
-                    &h.cover,
-                    &fallback_title(&h.title, &h.series_id),
-                    &history_progress(h),
-                    Some(action),
-                    GRID_POSTER,
-                ))
-            })
-            .take(MAX_GRID_POSTERS)
-            .collect(),
-    };
-    if posters.is_empty() {
-        let hint = match sub {
-            MineSub::Favorites => "还没有收藏。打开一部剧点「收藏」，或播放时点侧栏里的「收藏」。",
-            MineSub::History => "还没有观看记录。",
-        };
-        out.push(note(vec![plain_label(hint, true)]));
-    } else {
-        out.push(Widget::Row {
-            children: posters,
-            gap: Some(GRID_POSTER_GAP),
-            wrap: true,
-        });
-    }
-    if sub == MineSub::History && !persisted.history.is_empty() {
-        let tooltip = if persisted.account.is_some() {
-            "只清空本机记录，红果账号里的记录下次同步时会回来"
-        } else {
-            "清空本机观看记录"
-        };
-        out.push(button(
-            "清空本机观看记录",
-            ACT_CLEAR_HISTORY,
-            None,
-            false,
-            Some(tooltip),
-        ));
-    }
-    out
-}
-
-fn mine_account_line(persisted: &PluginPersistedState, view: &UiViewState) -> Widget {
-    let children = match persisted.account.as_ref() {
-        Some(account) => {
-            let (status, alert) = cloud_status(persisted, view);
-            vec![
-                status_label(format!("{} · {status}", display_name(account)), alert),
-                if view.cloud.relogin {
-                    button("重新扫码登录", ACT_LOGIN, None, true, None)
-                } else {
-                    Widget::Button {
-                        label: "立即同步".to_string(),
-                        action_id: ACT_SYNC_NOW.to_string(),
-                        icon: Some("refresh".to_string()),
-                        accent: false,
-                        color: None,
-                        disabled: view.cloud.syncing,
-                        tooltip: Some("把本机收藏和观看记录与红果账号合并".to_string()),
-                    }
-                },
-            ]
-        }
-        None => vec![
-            plain_label("登录红果账号后，收藏和观看记录可以和手机互通。", true),
-            button("扫码登录", ACT_LOGIN, None, true, None),
-        ],
-    };
-    Widget::Row {
-        children,
-        gap: Some(8.0),
-        wrap: false,
-    }
-}
-
-/// Status line, poster grid (opening the detail page), "load more", and the empty-state hint.
-fn feed_body(
-    view: &UiViewState,
-    items: &[DramaSummary],
-    has_more: bool,
-    empty_hint: &str,
-    offer_retry: bool,
-) -> Vec<Widget> {
-    let mut out = status_banner(view);
-    let posters: Vec<Widget> = items
-        .iter()
-        .filter_map(|d| summary_poster(d, ACT_PREFIX_DRAMA, GRID_POSTER))
-        .take(MAX_GRID_POSTERS)
-        .collect();
-    if posters.is_empty() {
-        if out.is_empty() {
-            out.push(note(vec![plain_label(empty_hint, true)]));
-            if offer_retry {
-                out.push(button(
-                    "重新加载",
-                    ACT_REFRESH,
-                    Some("refresh"),
-                    false,
-                    None,
-                ));
-            }
-        }
-        return out;
-    }
-    out.push(Widget::Row {
-        children: posters,
-        gap: Some(GRID_POSTER_GAP),
-        wrap: true,
-    });
-    if has_more && view.loading_label.is_none() && items.len() < MAX_GRID_POSTERS {
-        out.push(button("加载更多", ACT_LOAD_MORE, None, false, None));
-    }
-    out
-}
-
-fn library_detail(
-    modal: ModalBuilder,
-    persisted: &PluginPersistedState,
-    view: &UiViewState,
-) -> ModalBuilder {
-    let back = button("返回片库", ACT_LIB_BACK, None, false, None);
-    let Some(detail) = view.selected_drama.as_ref() else {
-        let mut modal = modal;
-        let banner = error_banner_only(view);
-        if banner.is_empty() {
-            modal = modal.widget(note(vec![plain_label("正在加载剧集详情…", true)]));
-        }
-        for widget in banner {
-            modal = modal.widget(widget);
-        }
-        return modal.widget(back);
-    };
-
-    let sid = detail.series_id.as_str();
-    let title = fallback_title(&detail.title, sid);
-    let history = persisted.history_for(sid);
-    let playing = view.now_playing.as_ref().filter(|np| np.series_id == sid);
-    let is_fav = persisted.is_favorite(sid);
-    let play_action = make_prefixed_action(ACT_PREFIX_PLAY_DRAMA, sid);
-
-    let mut actions = Vec::with_capacity(3);
-    if let Some(action) = play_action.clone() {
-        let (label, disabled) = match (playing, history) {
-            (Some(np), _) => (format!("正在播放第{}集", np.episode_index.max(1)), true),
-            (None, Some(h)) if h.last_episode_index > 0 => {
-                (format!("续播第{}集", h.last_episode_index), false)
-            }
-            _ => ("从第1集播放".to_string(), false),
-        };
-        actions.push(Widget::Button {
-            label,
-            action_id: action,
-            icon: Some("play".to_string()),
-            accent: true,
-            color: None,
-            disabled,
-            tooltip: None,
-        });
-    }
-    if let Some(action) = make_prefixed_action(ACT_PREFIX_FAV, sid) {
-        actions.push(button(
-            if is_fav { "已收藏" } else { "收藏" },
-            &action,
-            Some(if is_fav { "star-fill" } else { "star" }),
-            false,
-            Some(if is_fav {
-                "取消收藏"
-            } else {
-                "收藏这部剧"
-            }),
-        ));
-    }
-    actions.push(back);
-
-    let mut info = vec![
-        styled_label(truncate_chars(&title, 40), false, true, Some(16.0), None),
-        plain_label(detail_meta(detail), true),
-    ];
-    let tags: Vec<Widget> = detail
-        .tags
-        .iter()
-        .map(|t| sanitize_single_line(t, 24))
-        .filter(|t| !t.is_empty())
-        .take(MAX_DETAIL_TAGS)
-        .map(|text| Widget::Badge {
-            text,
-            color: None,
-            bg: None,
-            icon: None,
-            action_id: None,
-        })
-        .collect();
-    if !tags.is_empty() {
-        info.push(Widget::Row {
-            children: tags,
-            gap: Some(4.0),
-            wrap: true,
-        });
-    }
-    let intro = truncate_chars(&sanitize_single_line(&detail.intro, 1200), 140);
-    if !intro.is_empty() {
-        info.push(plain_label(intro, true));
-    }
-    info.push(Widget::Row {
-        children: actions,
-        gap: Some(8.0),
-        wrap: true,
-    });
-
-    let mut modal = modal.widget(Widget::Row {
-        children: vec![
-            cover_image(
-                &detail.cover,
-                DETAIL_COVER_WIDTH,
-                None,
-                play_action.filter(|_| playing.is_none()),
-            ),
-            Widget::Column {
-                children: info,
-                gap: Some(6.0),
-            },
-        ],
-        gap: Some(14.0),
-        wrap: false,
-    });
-    for widget in error_banner_only(view) {
-        modal = modal.widget(widget);
-    }
-    if detail.episodes.is_empty() {
-        return modal.widget(note(vec![plain_label("剧集目录还没加载出来。", true)]));
-    }
-
-    let chunks = chunk_count(detail);
-    let chunk = view.detail_chunk.min(chunks.saturating_sub(1));
-    modal = modal.widget(note(vec![styled_label(
-        format!("选集 · 共 {} 集", detail.total_episodes()),
-        false,
-        true,
-        None,
-        None,
-    )]));
-    if chunks > 1 {
-        modal = modal.widget(chunk_pills(detail, chunk, MAX_MODAL_CHUNK_PILLS));
-    }
-    modal.widget(episode_grid(
-        detail,
-        chunk,
-        playing.map(|np| np.vid.as_str()),
-        history,
-    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1497,19 +1361,6 @@ fn status_banner(view: &UiViewState) -> Vec<Widget> {
     Vec::new()
 }
 
-/// The error line alone: on the detail page a loading line would belong to some feed.
-fn error_banner_only(view: &UiViewState) -> Vec<Widget> {
-    if view
-        .error_banner
-        .as_deref()
-        .is_some_and(|e| !e.trim().is_empty())
-    {
-        status_banner(view)
-    } else {
-        Vec::new()
-    }
-}
-
 fn episode_grid(
     detail: &DramaDetail,
     chunk: usize,
@@ -1574,21 +1425,6 @@ fn chunk_pills(detail: &DramaDetail, active: usize, max_pills: usize) -> Widget 
         })
         .collect();
     Widget::ButtonGroup { buttons }
-}
-
-fn chunk_select(detail: &DramaDetail, active: usize, chunks: usize) -> Widget {
-    Widget::Select {
-        id: "hg_chunk".to_string(),
-        label: None,
-        selected: active.to_string(),
-        options: (0..chunks)
-            .map(|idx| SelectOption {
-                value: idx.to_string(),
-                label: format!("第 {} 集", chunk_label(detail, idx)),
-            })
-            .collect(),
-        action_id: Some(ACT_EP_CHUNK_PICK.to_string()),
-    }
 }
 
 fn summary_poster(drama: &DramaSummary, prefix: &str, style: PosterStyle) -> Option<Widget> {
@@ -2133,7 +1969,39 @@ mod tests {
                         "select {id} missing selected value {selected}"
                     );
                 }
-                Widget::ListItem { .. } => panic!("redesigned UI no longer uses list items"),
+                Widget::ListItem {
+                    id,
+                    title,
+                    subtitle,
+                    badge,
+                    action_id,
+                    thumbnail,
+                    secondary_action,
+                    ..
+                } => {
+                    assert!(is_valid_id(id), "bad list item id {id}");
+                    assert!(ids.insert(id.clone()), "duplicate widget id {id}");
+                    assert_multiline_clean(title);
+                    if let Some(sub) = subtitle {
+                        assert_multiline_clean(sub);
+                    }
+                    if let Some(b) = badge {
+                        assert_multiline_clean(b);
+                    }
+                    assert!(
+                        is_valid_id(action_id),
+                        "bad list item action_id {action_id}"
+                    );
+                    if let Some(remote) = thumbnail {
+                        assert!(remote.url.starts_with("https://"), "{}", remote.url);
+                        assert!(remote.headers.is_empty());
+                    }
+                    if let Some(sec) = secondary_action {
+                        *count += 1;
+                        assert!(*count <= 512, "widget count {} > 512", *count);
+                        assert_button_spec(sec);
+                    }
+                }
                 Widget::Row { children, gap, .. } | Widget::Column { children, gap } => {
                     if let Some(gap) = gap {
                         assert!((0.0..=64.0).contains(gap));
@@ -2251,6 +2119,16 @@ mod tests {
                 Widget::Button { action_id, .. } => out.push(action_id.clone()),
                 Widget::ButtonGroup { buttons } => {
                     out.extend(buttons.iter().map(|b| b.action_id.clone()));
+                }
+                Widget::ListItem {
+                    action_id,
+                    secondary_action,
+                    ..
+                } => {
+                    out.push(action_id.clone());
+                    if let Some(sec) = secondary_action {
+                        out.push(sec.action_id.clone());
+                    }
                 }
                 Widget::Image { action_id, .. }
                 | Widget::Badge { action_id, .. }
@@ -2378,6 +2256,7 @@ mod tests {
             codec: "HEVC".into(),
             duration_secs: 125.0,
             paused: false,
+            ..NowPlayingState::default()
         }
     }
 
@@ -2421,6 +2300,7 @@ mod tests {
                 last_episode_index: 12,
                 watched_indices: vec![1, 2, 12],
                 updated_at_ms: 10_000 - i,
+                last_position_ms: 0,
             });
         }
         persisted
@@ -2458,7 +2338,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_while_playing_a_long_drama_stays_within_host_limits() {
+    fn sidebar_watching_page_while_playing_a_long_drama_stays_within_host_limits() {
         let mut persisted = rich_persisted(true);
         let detail = sample_detail("7711686067681758270", 655, false);
         persisted.history.insert(
@@ -2472,7 +2352,9 @@ mod tests {
                 ..Default::default()
             },
         );
+        persisted.history[1].last_position_ms = 75_000;
         let mut view = feed_view();
+        view.page = SidebarPage::Watching;
         view.now_playing = Some(now_playing_for(&detail, 310, false));
         view.episode_chunk = 10;
         view.loading_label = Some("拉取剧集列表".into());
@@ -2481,49 +2363,79 @@ mod tests {
 
         let panel = build_sidebar(&persisted, &view, Some(&detail));
         let (sections, widgets, depth) = audit_sidebar(&panel);
-        assert!(sections <= 8, "unexpected section count {sections}");
+        assert!(sections <= 6, "unexpected section count {sections}");
         assert!(widgets < 200, "sidebar should stay light, got {widgets}");
         assert!(depth <= 2, "sidebar nesting depth {depth}");
 
-        // The now-playing card carries episode controls, favorite, presets and the CTA.
+        // Header carries search, three page tabs, and settings.
+        let top = &panel.sections[0];
+        let top_actions = actions_in(&top.widgets);
+        for expected in [
+            ACT_SEARCH_SUBMIT,
+            ACT_PAGE_WATCHING,
+            ACT_PAGE_DISCOVER,
+            ACT_PAGE_MINE,
+            ACT_SETTINGS,
+        ] {
+            assert!(
+                top_actions.iter().any(|a| a == expected),
+                "missing {expected}"
+            );
+        }
+
+        // Now-playing card carries episode controls, favorite, orientation CTA and quick pills.
         let playing = section(&panel, "正在播放");
         let actions = actions_in(&playing.widgets);
         for expected in [
             ACT_PREV_EPISODE,
             ACT_NEXT_EPISODE,
             ACT_TOGGLE_FAVORITE,
-            ACT_OPEN_EPISODES,
-            ACT_PRESET_PORTRAIT,
             ACT_PRESET_LANDSCAPE,
-            ACT_PRESET_IMMERSE,
             ACT_CYCLE_SPEED,
             ACT_TOGGLE_DANMAKU,
-            ACT_EXIT_PRESET,
+            ACT_NEXT_DRAMA,
         ] {
             assert!(actions.iter().any(|a| a == expected), "missing {expected}");
         }
-        // Landscape drama inside the portrait preset -> one-click switch to landscape.
         assert!(playing.widgets.iter().any(|w| matches!(
             w,
             Widget::Button { action_id, accent: true, .. } if action_id == ACT_PRESET_LANDSCAPE
         )));
 
-        // 22 pages -> drop-down picker; the grid shows page 11 with 3-digit labels.
+        // Layout pills live in a collapsed-by-default section.
+        let layout = section(&panel, "画面布局");
+        assert!(layout.collapsible && layout.collapsed);
+        let layout_actions = actions_in(&layout.widgets);
+        for expected in [
+            ACT_PRESET_PORTRAIT,
+            ACT_PRESET_LANDSCAPE,
+            ACT_PRESET_IMMERSE,
+            ACT_EXIT_PRESET,
+        ] {
+            assert!(
+                layout_actions.iter().any(|a| a == expected),
+                "missing {expected}"
+            );
+        }
+
+        // Intro & tags live in a collapsed-by-default section with sanitized text.
+        let intro = section(&panel, "简介");
+        assert!(intro.collapsible && intro.collapsed);
+        assert!(!serde_json::to_string(intro).unwrap().contains('\u{202E}'));
+
+        // 22 pages -> compact sliding-window chunk pills (first, active window, last) + page 11 grid.
         let episodes = section(&panel, "选集 · 共 655 集");
-        let Some(Widget::Select {
-            selected,
-            options,
-            action_id,
-            ..
-        }) = episodes.widgets.first()
-        else {
-            panic!("long dramas use a page drop-down");
+        let Some(Widget::ButtonGroup { buttons: chunks }) = episodes.widgets.first() else {
+            panic!("long dramas use compact chunk pills");
         };
-        assert_eq!(selected, "10");
-        assert_eq!(options.len(), 22);
-        assert_eq!(options[10].label, "第 301-330 集");
-        assert_eq!(action_id.as_deref(), Some(ACT_EP_CHUNK_PICK));
-        let pills = all_button_specs(&episodes.widgets);
+        assert_eq!(chunks.len(), MAX_SIDEBAR_CHUNK_PILLS);
+        assert_eq!(chunks[0].label, "1-30");
+        assert_eq!(chunks.last().unwrap().label, "631-655");
+        assert!(chunks.iter().any(|c| c.accent && c.label == "301-330"));
+        let pills: Vec<_> = all_button_specs(&episodes.widgets)
+            .into_iter()
+            .filter(|p| p.action_id.starts_with(ACT_PREFIX_PLAY_EP))
+            .collect();
         assert_eq!(pills.len(), EPISODE_CHUNK_SIZE);
         assert_eq!(pills[0].label, "301");
         let current: Vec<_> = pills.iter().filter(|p| p.accent).collect();
@@ -2536,34 +2448,26 @@ mod tests {
             .collect();
         assert_eq!(watched, vec!["301", "302", "309"]);
 
-        // Continue watching skips the playing drama and links to the full history.
+        // Continue watching skips the playing drama, uses ListItem with resume position, and links to history.
         let resume = section(&panel, "继续观看");
-        let posters = posters_in(&resume.widgets);
-        assert_eq!(posters.len(), 3);
-        assert!(
-            posters
-                .iter()
-                .all(|(_, act)| act.as_deref().is_some_and(|a| a
-                    .starts_with(ACT_PREFIX_PLAY_DRAMA)
-                    && !a.ends_with(&detail.series_id)))
-        );
+        let list_items: Vec<_> = resume
+            .widgets
+            .iter()
+            .filter(|w| matches!(w, Widget::ListItem { .. }))
+            .collect();
+        assert_eq!(list_items.len(), CONTINUE_ROWS_PLAYING);
+        let resume_json = serde_json::to_string(resume).unwrap();
+        assert!(resume_json.contains("看到第12集 · 1:15"));
+        assert!(!resume_json.contains(&detail.series_id));
         assert!(actions_in(&resume.widgets).contains(&ACT_MINE_HISTORY.to_string()));
-
-        assert_eq!(
-            posters_in(&section(&panel, "我的收藏 · 80").widgets).len(),
-            3
-        );
-        assert_eq!(posters_in(&section(&panel, "热播短剧").widgets).len(), 3);
-        let account = section(&panel, "红果账号");
-        assert!(actions_in(&account.widgets).contains(&ACT_SYNC_NOW.to_string()));
-        assert!(!serde_json::to_string(account).unwrap().contains('\u{202E}'));
     }
 
     #[test]
-    fn idle_sidebar_invites_browsing_and_login() {
+    fn idle_watching_page_invites_browsing_and_login() {
         let persisted = PluginPersistedState::default();
         let mut view = feed_view();
         view.active_preset = None;
+        view.page = SidebarPage::Watching;
 
         let panel = build_sidebar(&persisted, &view, None);
         audit_sidebar(&panel);
@@ -2577,9 +2481,6 @@ mod tests {
             w,
             Widget::Input { id, action_id: Some(act), .. } if id == "hg_q" && act == ACT_SEARCH_SUBMIT
         )));
-        let top_actions = actions_in(&top.widgets);
-        assert!(top_actions.contains(&ACT_LIBRARY.to_string()));
-        assert!(top_actions.contains(&ACT_SETTINGS.to_string()));
 
         let recommend = section(&panel, "热播短剧");
         let posters = posters_in(&recommend.widgets);
@@ -2595,17 +2496,9 @@ mod tests {
                 .any(|p| p.label == "换一批" && p.action_id == "home_sec.1")
         );
 
-        let favorites = section(&panel, "我的收藏");
+        let login_invite = section(&panel, "同步手机进度");
         assert!(
-            favorites
-                .widgets
-                .iter()
-                .any(|w| matches!(w, Widget::Label { .. }))
-        );
-
-        let account = section(&panel, "红果账号");
-        assert!(
-            all_button_specs(&account.widgets)
+            all_button_specs(&login_invite.widgets)
                 .iter()
                 .any(|p| p.action_id == ACT_LOGIN && p.accent)
         );
@@ -2617,14 +2510,17 @@ mod tests {
         persisted.favorites[0].title = "超级超级超级长的短剧名字重生之我在古代当王爷".into();
         persisted.favorites[1].title = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".into();
         persisted.favorites[2].title = String::new();
-        let view = feed_view();
+        let mut view = feed_view();
+        view.page = SidebarPage::Mine;
+        view.mine_sub = MineSub::Favorites;
 
         let panel = build_sidebar(&persisted, &view, None);
+        audit_sidebar(&panel);
         let mut sidebar_posters = Vec::new();
         for sec in &panel.sections {
             sidebar_posters.extend(posters_in(&sec.widgets));
         }
-        assert!(sidebar_posters.len() >= 9);
+        assert_eq!(sidebar_posters.len(), MAX_SIDEBAR_GRID_POSTERS);
         for (caption, _) in &sidebar_posters {
             let lines: Vec<&str> = caption.split('\n').collect();
             assert_eq!(lines.len(), 2, "caption {caption:?}");
@@ -2641,196 +2537,115 @@ mod tests {
                 .iter()
                 .any(|(c, _)| c.starts_with("短剧 77105"))
         );
-
-        let modal = build_library_modal(&persisted, &view);
-        for (caption, _) in posters_in(&modal.widgets) {
-            let lines: Vec<&str> = caption.split('\n').collect();
-            assert_eq!(lines.len(), 2);
-            assert!(
-                lines
-                    .iter()
-                    .all(|l| display_units(l) <= GRID_POSTER.caption_units)
-            );
-        }
         assert_eq!(caption_line("短剧", 13), "短剧");
         assert_eq!(caption_line("一二三四五六七八", 13), "一二三四五…");
     }
 
     #[test]
-    fn library_list_tabs_pass_host_validation() {
+    fn discover_and_mine_pages_pass_host_validation() {
         let persisted = rich_persisted(true);
         let mut view = feed_view();
+        view.page = SidebarPage::Discover;
         view.cloud.ready = true;
 
         for tab in NavTab::ALL {
-            for sub in [MineSub::Favorites, MineSub::History] {
-                view.active_tab = tab;
-                view.mine_sub = sub;
-                let modal = build_library_modal(&persisted, &view);
-                let (count, depth) = audit_modal(&modal);
-                assert!(count <= 512, "tab {tab:?}: {count} widgets");
-                assert!(depth <= 1, "tab {tab:?}: depth {depth}");
-                assert_eq!(modal.id, MODAL_LIBRARY_ID);
-                assert_eq!(modal.hide_footer, tab != NavTab::Search);
-
-                let Some(Widget::ButtonGroup { buttons }) = modal.widgets.first() else {
-                    panic!("tab strip comes first");
-                };
-                assert_eq!(buttons.len(), NavTab::ALL.len());
-                for (button, candidate) in buttons.iter().zip(NavTab::ALL) {
-                    assert_eq!(button.accent, candidate == tab);
-                }
-                let posters = posters_in(&modal.widgets);
-                assert!(!posters.is_empty(), "tab {tab:?} shows posters");
-                assert!(posters.len() <= MAX_GRID_POSTERS);
-                assert!(posters.iter().all(|(_, act)| {
-                    act.as_deref()
-                        .is_some_and(|a| a.starts_with(ACT_PREFIX_DRAMA))
-                }));
-            }
+            view.active_tab = tab;
+            let panel = build_sidebar(&persisted, &view, None);
+            let (_, count, depth) = audit_sidebar(&panel);
+            assert!(count <= 512, "tab {tab:?}: {count} widgets");
+            assert!(depth <= 2, "tab {tab:?}: depth {depth}");
+            let discover = section(&panel, "发现");
+            let posters = posters_in(&discover.widgets);
+            assert!(!posters.is_empty(), "tab {tab:?} shows posters");
+            assert!(posters.len() <= MAX_SIDEBAR_GRID_POSTERS);
+            assert!(posters.iter().all(|(_, act)| {
+                act.as_deref()
+                    .is_some_and(|a| a.starts_with(ACT_PREFIX_PLAY_DRAMA))
+            }));
         }
 
+        // Rank pagination cap.
         view.active_tab = NavTab::Rank;
-        let rank = build_library_modal(&persisted, &view);
-        assert_eq!(posters_in(&rank.widgets).len(), MAX_GRID_POSTERS);
-        assert!(
-            !actions_in(&rank.widgets).contains(&ACT_LOAD_MORE.to_string()),
-            "grid is full, no more pages"
-        );
-        view.rank_items.truncate(40);
-        let rank = build_library_modal(&persisted, &view);
-        assert!(actions_in(&rank.widgets).contains(&ACT_LOAD_MORE.to_string()));
-
-        view.active_tab = NavTab::Category;
-        let category = build_library_modal(&persisted, &view);
-        let pills = all_button_specs(&category.widgets);
-        assert!(
-            pills
-                .iter()
-                .any(|p| p.action_id == "theme.all" && !p.accent)
-        );
-        assert!(
-            pills
-                .iter()
-                .any(|p| p.action_id == "theme.cate_5001" && p.accent)
-        );
+        let rank_full = build_sidebar(&persisted, &view, None);
+        let rank_sec = section(&rank_full, "发现");
         assert_eq!(
-            pills
-                .iter()
-                .filter(|p| p.action_id.starts_with(ACT_PREFIX_THEME))
-                .count(),
-            MAX_THEME_PILLS + 1
+            posters_in(&rank_sec.widgets).len(),
+            MAX_SIDEBAR_GRID_POSTERS
+        );
+        assert!(!actions_in(&rank_sec.widgets).contains(&ACT_LOAD_MORE.to_string()));
+        view.rank_items.truncate(30);
+        let rank_more = build_sidebar(&persisted, &view, None);
+        assert!(
+            actions_in(&section(&rank_more, "发现").widgets).contains(&ACT_LOAD_MORE.to_string())
         );
 
+        // Category theme picker uses Select dropdown with capped options.
+        view.active_tab = NavTab::Category;
+        let cat = build_sidebar(&persisted, &view, None);
+        let cat_sec = section(&cat, "发现");
+        let select = cat_sec.widgets.iter().find_map(|w| match w {
+            Widget::Select {
+                id,
+                selected,
+                options,
+                action_id,
+                ..
+            } if id == "hg_theme" => Some((selected, options, action_id)),
+            _ => None,
+        });
+        let (selected, options, action_id) = select.expect("category uses theme select");
+        assert_eq!(selected, "cate_5001");
+        assert_eq!(action_id.as_deref(), Some(ACT_THEME_PICK));
+        assert_eq!(options.len(), MAX_THEME_OPTIONS + 1);
+
+        // Search clear button and empty query state.
         view.active_tab = NavTab::Search;
-        let search = build_library_modal(&persisted, &view);
-        assert_eq!(search.submit_label.as_deref(), Some("搜索"));
+        let search = build_sidebar(&persisted, &view, None);
         assert!(
-            search.widgets.iter().any(
-                |w| matches!(w, Widget::Input { id, value, .. } if id == "q" && value == "玫瑰")
-            )
+            actions_in(&section(&search, "发现").widgets).contains(&ACT_SEARCH_CLEAR.to_string())
         );
         view.search_items.clear();
         view.search_query.clear();
-        let empty_search = build_library_modal(&persisted, &view);
-        assert!(!actions_in(&empty_search.widgets).contains(&ACT_REFRESH.to_string()));
+        let empty_search = build_sidebar(&persisted, &view, None);
+        assert!(
+            !actions_in(&section(&empty_search, "发现").widgets).contains(&ACT_REFRESH.to_string())
+        );
 
-        view.active_tab = NavTab::Library;
-        view.mine_sub = MineSub::History;
-        let history = build_library_modal(&persisted, &view);
-        let actions = actions_in(&history.widgets);
-        assert!(actions.contains(&ACT_CLEAR_HISTORY.to_string()));
-        assert!(actions.contains(&ACT_SYNC_NOW.to_string()));
-
-        let logged_out = PluginPersistedState::default();
-        let mine = build_library_modal(&logged_out, &view);
-        let actions = actions_in(&mine.widgets);
-        assert!(actions.contains(&ACT_LOGIN.to_string()));
-        assert!(!actions.contains(&ACT_CLEAR_HISTORY.to_string()));
-        assert!(posters_in(&mine.widgets).is_empty());
-
+        // Error state shows retry button in header banner.
         view.active_tab = NavTab::Rank;
         view.rank_items.clear();
         view.error_banner = Some("HTTP 502\n网关错误".into());
-        let failed = build_library_modal(&persisted, &view);
-        audit_modal(&failed);
-        assert!(actions_in(&failed.widgets).contains(&ACT_REFRESH.to_string()));
-    }
+        let failed = build_sidebar(&persisted, &view, None);
+        audit_sidebar(&failed);
+        assert!(actions_in(&failed.sections[0].widgets).contains(&ACT_REFRESH.to_string()));
 
-    #[test]
-    fn library_detail_offers_play_favorite_back_and_episodes() {
-        let mut persisted = rich_persisted(false);
-        let detail = sample_detail("7710503618658450001", 88, true);
-        persisted
-            .history
-            .retain(|h| h.series_id != detail.series_id);
-        persisted.history.insert(
-            0,
-            HistoryEntry {
-                series_id: detail.series_id.clone(),
-                last_episode_index: 12,
-                watched_indices: vec![1, 2, 12],
-                updated_at_ms: 99_999,
-                ..Default::default()
-            },
-        );
-        let mut view = UiViewState {
-            detail_open: true,
-            selected_drama: Some(detail.clone()),
-            detail_chunk: 0,
-            ..Default::default()
-        };
+        // Mine page: account section + favorites / history sub-tabs.
+        view.error_banner = None;
+        view.page = SidebarPage::Mine;
+        view.mine_sub = MineSub::History;
+        let mine_hist = build_sidebar(&persisted, &view, None);
+        audit_sidebar(&mine_hist);
+        let account = section(&mine_hist, "红果账号");
+        assert!(actions_in(&account.widgets).contains(&ACT_SYNC_NOW.to_string()));
+        assert!(!serde_json::to_string(account).unwrap().contains('\u{202E}'));
+        let mine_sec = section(&mine_hist, "我的");
+        let hist_rows = mine_sec
+            .widgets
+            .iter()
+            .filter(|w| matches!(w, Widget::ListItem { .. }))
+            .count();
+        assert_eq!(hist_rows, MAX_SIDEBAR_HISTORY_ROWS);
+        assert!(actions_in(&mine_sec.widgets).contains(&ACT_CLEAR_HISTORY.to_string()));
 
-        let modal = build_library_modal(&persisted, &view);
-        let (count, depth) = audit_modal(&modal);
-        assert!(count < 120, "detail widgets {count}");
-        assert!(depth <= 3, "detail depth {depth}");
-        assert!(modal.hide_footer);
-
-        let play = format!("{ACT_PREFIX_PLAY_DRAMA}{}", detail.series_id);
-        let fav = format!("{ACT_PREFIX_FAV}{}", detail.series_id);
-        let actions = actions_in(&modal.widgets);
-        for expected in [
-            play.as_str(),
-            fav.as_str(),
-            ACT_LIB_BACK,
-            "chunk.0",
-            "chunk.2",
-        ] {
-            assert!(actions.iter().any(|a| a == expected), "missing {expected}");
-        }
-        let json = serde_json::to_string(&modal).unwrap();
-        assert!(json.contains("续播第12集"));
-        assert!(json.contains("已收藏"), "favorited drama shows its state");
-        assert!(!json.contains('\u{202E}'));
-        let episode_pills: Vec<_> = all_button_specs(&modal.widgets)
-            .into_iter()
-            .filter(|p| p.action_id.starts_with(ACT_PREFIX_PLAY_EP))
-            .collect();
-        assert_eq!(episode_pills.len(), EPISODE_CHUNK_SIZE);
-        assert_eq!(episode_pills[0].label, "01");
-        assert_eq!(episode_pills[0].color, Some(Color::Dim));
-
-        // Playing this drama: the play button turns into a disabled "now playing" state.
-        view.now_playing = Some(now_playing_for(&detail, 5, true));
-        let modal = build_library_modal(&persisted, &view);
-        let json = serde_json::to_string(&modal).unwrap();
-        assert!(json.contains("正在播放第5集"));
-        let playing_pill = all_button_specs(&modal.widgets)
-            .into_iter()
-            .find(|p| p.accent && p.action_id.starts_with(ACT_PREFIX_PLAY_EP))
-            .expect("current episode highlighted");
-        assert_eq!(playing_pill.label, "05");
-
-        // Still loading: a hint plus the back button.
-        view.selected_drama = None;
-        let loading = build_library_modal(&persisted, &view);
-        audit_modal(&loading);
-        assert!(actions_in(&loading.widgets).contains(&ACT_LIB_BACK.to_string()));
+        let logged_out = PluginPersistedState::default();
+        let mine_empty = build_sidebar(&logged_out, &view, None);
+        audit_sidebar(&mine_empty);
         assert!(
-            serde_json::to_string(&loading)
-                .unwrap()
-                .contains("正在加载剧集详情")
+            actions_in(&section(&mine_empty, "红果账号").widgets).contains(&ACT_LOGIN.to_string())
+        );
+        assert!(
+            !actions_in(&section(&mine_empty, "我的").widgets)
+                .contains(&ACT_CLEAR_HISTORY.to_string())
         );
     }
 

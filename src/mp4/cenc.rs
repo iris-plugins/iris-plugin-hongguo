@@ -37,6 +37,31 @@ pub(crate) fn decrypt_remote_slice_in_place(
     buf: &mut [u8],
     key: &[u8; 16],
 ) {
+    decrypt_remote_slice_in_place_with(samples, remote_start, buf, |iv, skip, data| {
+        software_ctr(key, iv, skip, data)
+    });
+}
+
+/// Applies the AES-128-CTR keystream of counter block `iv`, starting `skip` bytes into that
+/// block, to `data` in the guest itself.
+pub(crate) fn software_ctr(key: &[u8; 16], iv: &[u8; 16], skip: usize, data: &mut [u8]) {
+    let mut cipher = Aes128Ctr::new(key.into(), iv.into());
+    if skip > 0 {
+        let mut discard = [0u8; 16];
+        cipher.apply_keystream(&mut discard[..skip]);
+    }
+    cipher.apply_keystream(data);
+}
+
+/// Walks the encrypted samples overlapping `buf` and hands each run to `ctr(iv, skip, data)`,
+/// which must XOR `data` with the AES-128-CTR keystream that starts `skip` (< 16) bytes into
+/// counter block `iv`. Lets the stream role run the cipher natively in the host.
+pub(crate) fn decrypt_remote_slice_in_place_with(
+    samples: &[EncryptedSample],
+    remote_start: u64,
+    buf: &mut [u8],
+    mut ctr: impl FnMut(&[u8; 16], usize, &mut [u8]),
+) {
     if buf.is_empty() || samples.is_empty() {
         return;
     }
@@ -65,14 +90,8 @@ pub(crate) fn decrypt_remote_slice_in_place(
         iv[..8].copy_from_slice(&sample.iv);
         iv[8..16].copy_from_slice(&block_counter.to_be_bytes());
 
-        let mut cipher = Aes128Ctr::new(key.into(), &iv.into());
-        if sub_block_offset > 0 {
-            let mut discard = [0u8; 16];
-            cipher.apply_keystream(&mut discard[..sub_block_offset]);
-        }
-
         let slice_start = (begin - remote_start) as usize;
         let slice_end = (finish - remote_start) as usize;
-        cipher.apply_keystream(&mut buf[slice_start..slice_end]);
+        ctr(&iv, sub_block_offset, &mut buf[slice_start..slice_end]);
     }
 }

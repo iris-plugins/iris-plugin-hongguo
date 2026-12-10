@@ -20,7 +20,6 @@ pub const PRESET_IMMERSE: &str = "binge-immerse";
 pub const ALL_PRESET_IDS: [&str; 3] = [PRESET_PORTRAIT, PRESET_LANDSCAPE, PRESET_IMMERSE];
 
 /// Modal & timed-overlay identifiers.
-pub const MODAL_LIBRARY_ID: &str = "hongguo_library";
 pub const MODAL_LOGIN_ID: &str = "hongguo_login";
 pub const MODAL_SETTINGS_ID: &str = "hongguo_settings";
 pub const DANMAKU_TRACK_ID: &str = "hongguo_danmaku";
@@ -76,21 +75,26 @@ pub const ACT_TOGGLE_FAVORITE: &str = CMD_TOGGLE_FAVORITE;
 pub const ACT_TOGGLE_DANMAKU: &str = CMD_TOGGLE_DANMAKU;
 pub const ACT_SETTINGS: &str = CMD_SETTINGS;
 
+pub const ACT_PAGE_WATCHING: &str = "page_watching";
+pub const ACT_PAGE_DISCOVER: &str = "page_discover";
+pub const ACT_PAGE_MINE: &str = "page_mine";
+
 pub const ACT_TAB_RECOMMEND: &str = "tab_recommend";
 pub const ACT_TAB_RANK: &str = "tab_rank";
 pub const ACT_TAB_CATEGORY: &str = "tab_category";
 pub const ACT_TAB_SEARCH: &str = "tab_search";
-pub const ACT_TAB_LIBRARY: &str = "tab_library";
 pub const ACT_MINE_FAVORITES: &str = "mine_favorites";
 pub const ACT_MINE_HISTORY: &str = "mine_history";
-pub const ACT_LIB_BACK: &str = "lib_back";
 
 pub const ACT_OPEN_EPISODES: &str = "open_episodes";
 /// Sidebar episode-page drop-down (`value` = zero-based chunk index).
 pub const ACT_EP_CHUNK_PICK: &str = "ep_chunk_pick";
+/// Sidebar category theme drop-down (`value` = theme id or `"all"`).
+pub const ACT_THEME_PICK: &str = "theme_pick";
 pub const ACT_REFRESH: &str = "refresh_feed";
 pub const ACT_LOAD_MORE: &str = "load_more";
 pub const ACT_SEARCH_SUBMIT: &str = "search_submit";
+pub const ACT_SEARCH_CLEAR: &str = "search_clear";
 pub const ACT_RESET_DEVICE: &str = "reset_device";
 pub const ACT_CLEAR_HISTORY: &str = "clear_history";
 
@@ -106,8 +110,6 @@ pub const ACT_SYNC_NOW: &str = "sync_now";
 pub const ACT_PREFIX_HOME_SECTION: &str = "home_sec.";
 pub const ACT_PREFIX_CHART: &str = "chart.";
 pub const ACT_PREFIX_CATEGORY: &str = "cat.";
-pub const ACT_PREFIX_THEME: &str = "theme.";
-pub const ACT_PREFIX_DRAMA: &str = "drama.";
 pub const ACT_PREFIX_PLAY_DRAMA: &str = "play.";
 pub const ACT_PREFIX_PLAY_EP: &str = "ep.";
 pub const ACT_PREFIX_EP_CHUNK: &str = "chunk.";
@@ -483,14 +485,15 @@ mod tests {
             ACT_TOGGLE_FAVORITE,
             ACT_TOGGLE_DANMAKU,
             ACT_SETTINGS,
+            ACT_PAGE_WATCHING,
+            ACT_PAGE_DISCOVER,
+            ACT_PAGE_MINE,
             ACT_TAB_RECOMMEND,
             ACT_TAB_RANK,
             ACT_TAB_CATEGORY,
             ACT_TAB_SEARCH,
-            ACT_TAB_LIBRARY,
             ACT_MINE_FAVORITES,
             ACT_MINE_HISTORY,
-            ACT_LIB_BACK,
             ACT_LIBRARY,
             ACT_LOGIN,
             ACT_LOGIN_POLL,
@@ -500,9 +503,11 @@ mod tests {
             ACT_SYNC_NOW,
             ACT_OPEN_EPISODES,
             ACT_EP_CHUNK_PICK,
+            ACT_THEME_PICK,
             ACT_REFRESH,
             ACT_LOAD_MORE,
             ACT_SEARCH_SUBMIT,
+            ACT_SEARCH_CLEAR,
             ACT_RESET_DEVICE,
             ACT_CLEAR_HISTORY,
         ];
