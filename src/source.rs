@@ -175,50 +175,6 @@ pub fn decode_offset_cursor(raw: Option<&str>) -> usize {
         .unwrap_or(0)
 }
 
-/// Builds the root folder page (`folder_id: None`) listing all 5 top-level Hongguo virtual folders.
-pub fn build_root_page(persisted: &PluginPersistedState) -> Result<SourcePage, ErrorCode> {
-    let mut page = PageBuilder::new(SOURCE_ID, "红果短剧").breadcrumb(None, "红果短剧");
-
-    let fav_sub = if persisted.favorites.is_empty() {
-        "尚未收藏短剧".to_string()
-    } else {
-        format!("已收藏 {} 部短剧", persisted.favorites.len())
-    };
-    let hist_sub = if persisted.history.is_empty() {
-        "暂无观看记录".to_string()
-    } else {
-        format!("最近观看 {} 部短剧", persisted.history.len())
-    };
-
-    let entries = [
-        SourceEntryBuilder::folder("home", "首页热播")
-            .subtitle("热门短剧精选推荐分区")
-            .badge("推荐")
-            .build(),
-        SourceEntryBuilder::folder("rank", "热门榜单")
-            .subtitle("全站热榜 · 真人 · 漫剧 · AI短剧")
-            .badge("4 榜")
-            .build(),
-        SourceEntryBuilder::folder("category", "分类精选")
-            .subtitle("按频道与题材标签筛选短剧")
-            .badge("3 频道")
-            .build(),
-        SourceEntryBuilder::folder("favorites", "我的收藏")
-            .subtitle(fav_sub)
-            .badge(format!("{} 部", persisted.favorites.len()))
-            .build(),
-        SourceEntryBuilder::folder("history", "观看记录")
-            .subtitle(hist_sub)
-            .badge(format!("{} 条", persisted.history.len()))
-            .build(),
-    ];
-
-    for entry in entries {
-        let _ = page.try_push(entry)?;
-    }
-    Ok(page.build())
-}
-
 /// Builds the `rank` folder page listing the 4 Hongguo ranking charts.
 pub fn build_rank_root_page() -> Result<SourcePage, ErrorCode> {
     let mut page = PageBuilder::new(SOURCE_ID, "热门榜单")
@@ -441,7 +397,8 @@ pub fn build_drama_episodes_page(
     let folder = drama_entry_id(&detail.series_id);
     let page = PageBuilder::new(SOURCE_ID, title.clone())
         .folder_id(Some(folder.clone()))
-        .parent_id(Some("home".into()))
+        // Back goes to the tab root (推荐 opens at the home feed), whichever tab opened it.
+        .parent_id(None)
         .breadcrumb(None, "红果短剧")
         .breadcrumb(Some(folder), title);
 
@@ -625,7 +582,8 @@ pub fn build_resolved_media<H: Host>(
         let entry = PlaylistEntry {
             source_id: SOURCE_ID.to_string(),
             entry_id: episode_entry_id(&detail.series_id, &item.vid),
-            title: sanitize_single_line(&format!("{drama_title} · 第 {num} 集"), 256),
+            // Ordinal-only titles let Iris lay long dramas out as a numbered grid.
+            title: format!("第 {num} 集"),
             kind: Some(SourceEntryKind::Video),
             duration,
             subtitle: Some(if item.vertical { "竖屏" } else { "横屏" }.to_string()),
@@ -947,8 +905,6 @@ mod tests {
             last_position_ms: 0,
         });
 
-        let root = build_root_page(&persisted).unwrap();
-        assert_eq!(root.entries.len(), 5);
         assert_eq!(build_rank_root_page().unwrap().entries.len(), 4);
         assert_eq!(build_category_root_page().unwrap().entries.len(), 3);
 
@@ -1085,6 +1041,13 @@ mod tests {
         assert!(serde_json::to_vec(&media).unwrap().len() < MESSAGE_LIMIT);
         assert!(!media.playlist.is_empty());
         assert_eq!(media.playlist[0].entry_id, "ep/7001/9001");
+        // Ordinal-only titles: Iris shows long dramas as a numbered episode grid.
+        assert!(
+            media
+                .playlist
+                .iter()
+                .all(|e| e.title.starts_with("第 ") && e.title.ends_with(" 集"))
+        );
 
         let StreamSource::RandomAccess {
             resource_id,

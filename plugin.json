@@ -1,12 +1,12 @@
 {
   "id": "hongguo.drama",
   "name": "红果短剧",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "protocol": 2,
   "abi": 2,
   "api_version": "0.0.1",
   "author": "Community",
-  "description": "红果短剧专用追剧插件：三页一体化侧栏（在看 / 发现 / 我的）一键选剧选集、扫码登录后收藏和观看记录与手机同步、竖屏 9:16 / 横屏 16:9 / 沉浸置顶三套预设、加密 MP4 边下边解与顶部定时弹幕。",
+  "description": "红果短剧专用追剧插件：在 Iris 浏览页按推荐 / 榜单 / 分类 / 收藏 / 历史浏览短剧，播放列表按集号排开；扫码登录后收藏和观看记录与手机同步、竖屏 9:16 / 横屏 16:9 / 沉浸置顶三套预设、加密 MP4 边下边解与顶部定时弹幕。",
   "entry": "plugin.wasm",
   "permissions": [
     "net_http",
@@ -108,11 +108,59 @@
   "sources": [
     {
       "id": "hongguo",
-      "name": "红果短剧",
-      "subtitle": "热门短剧 · 竖屏/横屏自动连播",
+      "name": "红果短剧 · 推荐",
+      "subtitle": "热播短剧推荐 · 竖屏/横屏自动连播",
       "icon": "video",
       "badge": "红果",
       "supports_search": true,
+      "requires_auth": false,
+      "auth_command_id": null,
+      "configurable": true,
+      "removable": false
+    },
+    {
+      "id": "hongguo_rank",
+      "name": "红果短剧 · 榜单",
+      "subtitle": "热播榜 · 真人 · 漫剧 · AI 短剧",
+      "icon": "video",
+      "badge": "红果",
+      "supports_search": true,
+      "requires_auth": false,
+      "auth_command_id": null,
+      "configurable": true,
+      "removable": false
+    },
+    {
+      "id": "hongguo_category",
+      "name": "红果短剧 · 分类",
+      "subtitle": "按频道与题材筛选短剧",
+      "icon": "video",
+      "badge": "红果",
+      "supports_search": true,
+      "requires_auth": false,
+      "auth_command_id": null,
+      "configurable": true,
+      "removable": false
+    },
+    {
+      "id": "hongguo_favorites",
+      "name": "红果短剧 · 收藏",
+      "subtitle": "收藏的短剧，登录后和手机同步",
+      "icon": "video",
+      "badge": "红果",
+      "supports_search": false,
+      "requires_auth": false,
+      "auth_command_id": null,
+      "configurable": true,
+      "removable": false
+    },
+    {
+      "id": "hongguo_history",
+      "name": "红果短剧 · 历史",
+      "subtitle": "看过的短剧，从上次的集数续播",
+      "icon": "video",
+      "badge": "红果",
+      "supports_search": false,
       "requires_auth": false,
       "auth_command_id": null,
       "configurable": true,
@@ -127,95 +175,95 @@
   "settings_command_id": "settings",
   "commands": [
     {
-      "id": "library",
-      "title": "打开红果片库",
-      "subtitle": "浏览推荐、榜单、分类、搜索与我的收藏",
-      "shortcut_hint": "B",
-      "context_menu": true
-    },
-    {
-      "id": "next_episode",
-      "title": "下一集",
-      "subtitle": "切换到当前短剧的下一集",
-      "shortcut_hint": "J",
-      "context_menu": true
-    },
-    {
-      "id": "prev_episode",
-      "title": "上一集",
-      "subtitle": "切换到当前短剧的上一集",
-      "shortcut_hint": "K",
-      "context_menu": true
-    },
-    {
-      "id": "next_drama",
-      "title": "换一部热剧",
-      "subtitle": "按当前片单顺序切换到下一部短剧",
-      "shortcut_hint": "N",
-      "context_menu": true
-    },
-    {
-      "id": "toggle_orientation",
-      "title": "切换竖屏/横屏模式",
-      "subtitle": "在红果竖屏 9:16 与横屏 16:9 预设间一键切换",
-      "shortcut_hint": "V",
-      "context_menu": true
-    },
-    {
-      "id": "toggle_immerse",
-      "title": "切换纯享沉浸置顶",
-      "subtitle": "收起侧栏并置顶窗口，锁定视频原始比例",
-      "shortcut_hint": "I",
-      "context_menu": true
-    },
-    {
-      "id": "toggle_drawer",
-      "title": "展开/收起红果侧栏",
-      "subtitle": "显示或隐藏红果短剧正在播放与选集面板",
-      "shortcut_hint": "E",
-      "context_menu": true
-    },
-    {
-      "id": "search",
-      "title": "搜索红果短剧",
-      "subtitle": "打开片库并定位到搜索",
-      "shortcut_hint": "/",
-      "context_menu": true
-    },
-    {
-      "id": "cycle_speed",
-      "title": "切换倍速 (1.0×–2.0×)",
-      "subtitle": "在 1.0× / 1.25× / 1.5× / 2.0× 之间循环切换",
-      "shortcut_hint": "X",
-      "context_menu": true
-    },
-    {
       "id": "toggle_favorite",
-      "title": "收藏当前短剧",
+      "title": "红果短剧：收藏",
       "subtitle": "收藏或取消收藏正在看的短剧，登录后同步到红果账号",
       "shortcut_hint": "S",
       "context_menu": true
     },
     {
       "id": "toggle_danmaku",
-      "title": "开关短剧弹幕",
-      "subtitle": "切换顶部非遮挡定时弹幕显示",
+      "title": "红果短剧：弹幕",
+      "subtitle": "开关画面顶部的短剧弹幕",
       "shortcut_hint": "D",
       "context_menu": true
+    },
+    {
+      "id": "cycle_speed",
+      "title": "红果短剧：倍速",
+      "subtitle": "在 1.0× / 1.25× / 1.5× / 2.0× 之间循环切换",
+      "shortcut_hint": "X",
+      "context_menu": true
+    },
+    {
+      "id": "toggle_orientation",
+      "title": "红果短剧：切换竖屏/横屏",
+      "subtitle": "在红果竖屏 9:16 与横屏 16:9 布局间切换",
+      "shortcut_hint": "V",
+      "context_menu": true
+    },
+    {
+      "id": "library",
+      "title": "打开红果片库",
+      "subtitle": "在浏览页打开红果：推荐、榜单、分类、收藏和历史",
+      "shortcut_hint": "B",
+      "context_menu": false
+    },
+    {
+      "id": "next_episode",
+      "title": "下一集",
+      "subtitle": "切换到当前短剧的下一集",
+      "shortcut_hint": "J",
+      "context_menu": false
+    },
+    {
+      "id": "prev_episode",
+      "title": "上一集",
+      "subtitle": "切换到当前短剧的上一集",
+      "shortcut_hint": "K",
+      "context_menu": false
+    },
+    {
+      "id": "next_drama",
+      "title": "换一部热剧",
+      "subtitle": "按当前片单顺序切换到下一部短剧",
+      "shortcut_hint": "N",
+      "context_menu": false
+    },
+    {
+      "id": "toggle_immerse",
+      "title": "切换纯享沉浸置顶",
+      "subtitle": "收起侧栏并置顶窗口，锁定视频原始比例",
+      "shortcut_hint": "I",
+      "context_menu": false
+    },
+    {
+      "id": "toggle_drawer",
+      "title": "展开/收起红果侧栏",
+      "subtitle": "显示或隐藏侧栏",
+      "shortcut_hint": "E",
+      "context_menu": false
+    },
+    {
+      "id": "search",
+      "title": "搜索红果短剧",
+      "subtitle": "在浏览页打开红果，用顶部搜索框搜索",
+      "shortcut_hint": "/",
+      "context_menu": false
     },
     {
       "id": "exit_preset",
       "title": "退回 Iris 默认模式",
       "subtitle": "退出红果预设并恢复本地视频播放界面",
       "shortcut_hint": "Alt+Shift+Q",
-      "context_menu": true
+      "context_menu": false
     },
     {
       "id": "settings",
       "title": "红果短剧设置",
-      "subtitle": "调整画质、倍速、弹幕、账号登录与云同步",
+      "subtitle": "红果账号、画质、倍速、弹幕和默认布局",
       "shortcut_hint": "Alt+,",
-      "context_menu": true
+      "context_menu": false
     }
   ],
   "theme": {
@@ -266,7 +314,7 @@
   },
   "preset": {
     "name": "红果竖屏刷剧 9:16",
-    "description": "无边框暗夜竖屏 9:16 追剧布局，右侧常驻红果选剧面板并自动连播",
+    "description": "无边框暗夜竖屏 9:16 追剧布局，右侧侧栏只看红果并自动连播",
     "icon": "video",
     "open_source_id": "hongguo",
     "layout": {
