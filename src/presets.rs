@@ -139,6 +139,8 @@ pub const ACT_PREFIX_PLAY_DRAMA: &str = "play.";
 pub const ACT_PREFIX_PLAY_EP: &str = "ep.";
 pub const ACT_PREFIX_EP_CHUNK: &str = "chunk.";
 pub const ACT_PREFIX_FAV: &str = "fav.";
+pub const ACT_PREFIX_SWITCH_SEASON: &str = "season.";
+pub const ACT_SEARCH_SEASONS: &str = "search_seasons";
 
 /// Supported playback speed steps cycled by `cycle_speed`.
 pub const SPEED_STEPS: [f64; 4] = [1.0, 1.25, 1.5, 2.0];
@@ -337,6 +339,7 @@ mod tests {
             Capability::MediaSource,
             Capability::ReadState,
             Capability::ControlPlayback,
+            Capability::Secrets,
             Capability::UiTheme,
             Capability::UiSidebar,
             Capability::UiModal,
@@ -396,7 +399,7 @@ mod tests {
             // Remote search only; favorites/history have no search yet.
             assert_eq!(src.supports_search, !matches!(tab, "收藏" | "历史"));
             assert!(!src.requires_auth);
-            assert!(src.configurable);
+            assert!(!src.configurable);
             assert!(!src.removable);
         }
 

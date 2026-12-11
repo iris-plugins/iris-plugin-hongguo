@@ -41,9 +41,10 @@ pub const ENTRY_ACT_PLAY_EP1: &str = "play_ep1";
 /// Filter ID for category genre theme chips inside Iris's native Source Browser.
 pub const FILTER_THEME_ID: &str = "theme";
 
-/// Conservative serialized JSON budget for `ResolvedMedia` (including `playlist`),
-/// leaving generous headroom below Iris's 64 KiB `MESSAGE_LIMIT`.
-const RESOLVED_MEDIA_JSON_BUDGET: usize = 48 * 1024;
+/// Serialized JSON budget for `ResolvedMedia` (including `playlist`),
+/// leaving >6 KiB headroom below Iris's 64 KiB `MESSAGE_LIMIT` so slimmed playlist entries
+/// can cover 400–480+ episode dramas in full for native host `RepeatAll` wrap-around.
+const RESOLVED_MEDIA_JSON_BUDGET: usize = 58 * 1024;
 
 /// Maximum playlist entries Iris accepts in `ResolvedMedia.playlist`.
 const MAX_PLAYLIST_ENTRIES: usize = 1_000;
@@ -555,7 +556,7 @@ pub fn build_resolved_media<H: Host>(
         .iter()
         .position(|e| e.vid == ep.vid)
         .unwrap_or(0);
-    let window_start = if detail.episodes.len() <= 240 {
+    let window_start = if detail.episodes.len() <= 450 || current_pos < 360 {
         0
     } else {
         current_pos.saturating_sub(30)
@@ -578,7 +579,7 @@ pub fn build_resolved_media<H: Host>(
         let duration = (item.duration_secs.is_finite()
             && item.duration_secs > 0.0
             && item.duration_secs < 7.0 * 86_400.0)
-            .then_some(item.duration_secs);
+            .then_some(item.duration_secs.round());
         let entry = PlaylistEntry {
             source_id: SOURCE_ID.to_string(),
             entry_id: episode_entry_id(&detail.series_id, &item.vid),
@@ -586,7 +587,7 @@ pub fn build_resolved_media<H: Host>(
             title: format!("第 {num} 集"),
             kind: Some(SourceEntryKind::Video),
             duration,
-            subtitle: Some(if item.vertical { "竖屏" } else { "横屏" }.to_string()),
+            subtitle: None,
         };
         let entry_len = serde_json::to_vec(&entry)
             .map_err(|_| ErrorCode::Internal)?
@@ -903,6 +904,7 @@ mod tests {
             watched_indices: vec![1, 2, 3, 4, 5],
             updated_at_ms: 1000,
             last_position_ms: 0,
+            ..Default::default()
         });
 
         assert_eq!(build_rank_root_page().unwrap().entries.len(), 4);
@@ -930,6 +932,7 @@ mod tests {
                     digg_count: 20,
                 })
                 .collect(),
+            ..Default::default()
         };
 
         let page1 = build_drama_episodes_page(&detail, &persisted, 0).unwrap();
@@ -992,10 +995,10 @@ mod tests {
 
         let detail = DramaDetail {
             series_id: "7001".into(),
-            title: "玫瑰陷阱".into(),
-            episode_count: 350,
+            title: "玫瑰陷阱超长剧名测试第二季".into(),
+            episode_count: 450,
             vertical: true,
-            episodes: (1..=350)
+            episodes: (1..=450)
                 .map(|i| EpisodeInfo {
                     vid: format!("{}", 9000 + i),
                     index: i,
@@ -1039,8 +1042,14 @@ mod tests {
         .unwrap();
 
         assert!(serde_json::to_vec(&media).unwrap().len() < MESSAGE_LIMIT);
-        assert!(!media.playlist.is_empty());
+        assert_eq!(
+            media.playlist.len(),
+            450,
+            "slimmed playlist entries should hold all 450 episodes under MESSAGE_LIMIT"
+        );
         assert_eq!(media.playlist[0].entry_id, "ep/7001/9001");
+        assert_eq!(media.playlist[0].subtitle, None);
+        assert_eq!(media.playlist[449].entry_id, "ep/7001/9450");
         // Ordinal-only titles: Iris shows long dramas as a numbered episode grid.
         assert!(
             media

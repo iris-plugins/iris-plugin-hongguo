@@ -1,7 +1,7 @@
 {
   "id": "hongguo.drama",
   "name": "红果短剧",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "protocol": 2,
   "abi": 2,
   "api_version": "0.0.1",
@@ -13,6 +13,7 @@
     "media_source",
     "read_state",
     "control_playback",
+    "secrets",
     "ui_theme",
     "ui_sidebar",
     "ui_modal",
@@ -115,7 +116,7 @@
       "supports_search": true,
       "requires_auth": false,
       "auth_command_id": null,
-      "configurable": true,
+      "configurable": false,
       "removable": false
     },
     {
@@ -127,7 +128,7 @@
       "supports_search": true,
       "requires_auth": false,
       "auth_command_id": null,
-      "configurable": true,
+      "configurable": false,
       "removable": false
     },
     {
@@ -139,7 +140,7 @@
       "supports_search": true,
       "requires_auth": false,
       "auth_command_id": null,
-      "configurable": true,
+      "configurable": false,
       "removable": false
     },
     {
@@ -151,7 +152,7 @@
       "supports_search": false,
       "requires_auth": false,
       "auth_command_id": null,
-      "configurable": true,
+      "configurable": false,
       "removable": false
     },
     {
@@ -163,7 +164,7 @@
       "supports_search": false,
       "requires_auth": false,
       "auth_command_id": null,
-      "configurable": true,
+      "configurable": false,
       "removable": false
     }
   ],

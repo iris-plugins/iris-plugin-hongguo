@@ -783,6 +783,7 @@ impl HongguoControlPlugin {
             CloudCall::SeriesMeta { ids } => parse_series_meta(&body)
                 .map(|metas| {
                     self.persisted.apply_series_meta(&metas);
+                    self.absorb_seasons_from_metas(&metas);
                     for sid in ids {
                         let resolved = metas
                             .iter()
@@ -954,6 +955,8 @@ impl HongguoControlPlugin {
             episode_count: np.episode_count,
             position_ms,
             duration_ms: (np.duration_secs.max(0.0) * 1000.0) as u64,
+            is_multi_season: np.is_multi_season,
+            season_index: np.season_index.unwrap_or(0),
         };
         self.run_cloud(host, CloudCall::HistoryUpdate(row), None, cmds);
     }

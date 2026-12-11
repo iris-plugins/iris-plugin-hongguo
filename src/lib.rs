@@ -79,17 +79,17 @@ use crate::{
         ACT_LOGIN_POLL, ACT_LOGIN_REFRESH, ACT_LOGOUT, ACT_MINE_FAVORITES, ACT_MINE_HISTORY,
         ACT_OPEN_EPISODES, ACT_PAGE_DISCOVER, ACT_PAGE_MINE, ACT_PAGE_WATCHING,
         ACT_PREFIX_CATEGORY, ACT_PREFIX_CHART, ACT_PREFIX_EP_CHUNK, ACT_PREFIX_FAV,
-        ACT_PREFIX_HOME_SECTION, ACT_PREFIX_PLAY_DRAMA, ACT_PREFIX_PLAY_EP, ACT_PRESET_IMMERSE,
-        ACT_PRESET_LANDSCAPE, ACT_PRESET_PORTRAIT, ACT_REFRESH, ACT_RESET_DEVICE, ACT_SEARCH_CLEAR,
-        ACT_SEARCH_SUBMIT, ACT_SYNC_NOW, ACT_TAB_CATEGORY, ACT_TAB_RANK, ACT_TAB_RECOMMEND,
-        ACT_TAB_SEARCH, ACT_THEME_PICK, CMD_CYCLE_SPEED, CMD_EXIT_PRESET, CMD_LIBRARY,
-        CMD_NEXT_DRAMA, CMD_NEXT_EPISODE, CMD_PREV_EPISODE, CMD_SEARCH, CMD_SETTINGS,
-        CMD_TOGGLE_DANMAKU, CMD_TOGGLE_DRAWER, CMD_TOGGLE_FAVORITE, CMD_TOGGLE_IMMERSE,
-        CMD_TOGGLE_ORIENTATION, DANMAKU_TRACK_ID, MODAL_LOGIN_ID, MODAL_SETTINGS_ID,
-        PRESET_IMMERSE, PRESET_LANDSCAPE, PRESET_PORTRAIT, SOURCE_CATEGORY, SOURCE_FAVORITES,
-        SOURCE_HISTORY, SOURCE_ID, SOURCE_RANK, format_speed_label, is_own_source,
-        next_orientation_preset, next_speed, normalize_preset_id, preset_short_label,
-        recommended_preset_for_orientation,
+        ACT_PREFIX_HOME_SECTION, ACT_PREFIX_PLAY_DRAMA, ACT_PREFIX_PLAY_EP,
+        ACT_PREFIX_SWITCH_SEASON, ACT_PRESET_IMMERSE, ACT_PRESET_LANDSCAPE, ACT_PRESET_PORTRAIT,
+        ACT_REFRESH, ACT_RESET_DEVICE, ACT_SEARCH_CLEAR, ACT_SEARCH_SEASONS, ACT_SEARCH_SUBMIT,
+        ACT_SYNC_NOW, ACT_TAB_CATEGORY, ACT_TAB_RANK, ACT_TAB_RECOMMEND, ACT_TAB_SEARCH,
+        ACT_THEME_PICK, CMD_CYCLE_SPEED, CMD_EXIT_PRESET, CMD_LIBRARY, CMD_NEXT_DRAMA,
+        CMD_NEXT_EPISODE, CMD_PREV_EPISODE, CMD_SEARCH, CMD_SETTINGS, CMD_TOGGLE_DANMAKU,
+        CMD_TOGGLE_DRAWER, CMD_TOGGLE_FAVORITE, CMD_TOGGLE_IMMERSE, CMD_TOGGLE_ORIENTATION,
+        DANMAKU_TRACK_ID, MODAL_LOGIN_ID, MODAL_SETTINGS_ID, PRESET_IMMERSE, PRESET_LANDSCAPE,
+        PRESET_PORTRAIT, SOURCE_CATEGORY, SOURCE_FAVORITES, SOURCE_HISTORY, SOURCE_ID, SOURCE_RANK,
+        format_speed_label, is_own_source, next_orientation_preset, next_speed,
+        normalize_preset_id, preset_short_label, recommended_preset_for_orientation,
     },
     source::{
         ENTRY_ACT_FAV_TOGGLE, ENTRY_ACT_PLAY_EP1, FILTER_THEME_ID, FolderPath, LazyFallbackInfo,
@@ -102,7 +102,7 @@ use crate::{
         AccountProfile, CategorySlug, ChartSlug, CloudView, DeviceSession, DramaDetail,
         DramaSummary, EpisodeInfo, FavoriteEntry, FeedCursor, HistoryEntry, LoginStage, LoginView,
         MineSub, NavTab, NowPlayingState, PluginPersistedState, QualityPref, STATE_STORAGE_KEY,
-        SidebarPage, UiViewState,
+        SeasonRef, SeriesMeta, SidebarPage, UiViewState, extract_series_stem,
     },
     stream::HongguoStreamState,
     ui::{
@@ -110,6 +110,12 @@ use crate::{
         build_sidebar, build_statuses, build_toolbar, slice_danmaku_cues_for_window,
     },
 };
+
+/// Maximum number of cached album->seasons mappings held in memory.
+const MAX_ALBUM_SEASONS_CACHE: usize = 64;
+
+/// Maximum candidate dramas verified per multi-season discovery search.
+const MAX_SEASON_SEARCH_CANDIDATES: usize = 12;
 
 /// Default HTTP body limit for HTML/JSON API responses in `ControlStore` (8 MiB).
 const MAX_API_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -369,6 +375,12 @@ enum HttpJobKind {
         call: CloudCall,
         round: Option<u64>,
     },
+    SeasonSearch {
+        album_id: String,
+    },
+    SeasonMetaVerify {
+        album_id: String,
+    },
 }
 
 impl HttpJobKind {
@@ -484,6 +496,14 @@ enum DeviceWork {
         call: CloudCall,
         round: Option<u64>,
     },
+    SeasonSearch {
+        album_id: String,
+        query: String,
+    },
+    SeasonMetaVerify {
+        album_id: String,
+        ids: Vec<String>,
+    },
 }
 
 /// Complete `ControlStore` plugin state machine.
@@ -528,6 +548,14 @@ pub struct HongguoControlPlugin {
     /// Browse requests for a source other than [`SOURCE_ID`]: their pages are built with
     /// `SOURCE_ID` and get this id written back on the way out (Iris checks it).
     browse_sources: BTreeMap<Id, &'static str>,
+    /// True only while handling a `HostEvent::Window` turn (window-scoped host commands allowed).
+    in_window_turn: bool,
+    /// Multi-season album groups keyed by upstream `related_album_id`.
+    album_seasons: BTreeMap<String, Vec<SeasonRef>>,
+    /// Album IDs whose background season discovery already completed in this session.
+    album_discovered: BTreeSet<String>,
+    /// Album IDs currently running background season discovery.
+    album_discovery_in_flight: BTreeSet<String>,
 }
 
 /// Most browse requests remembered in `browse_sources`; Iris answers or cancels each one.
@@ -574,6 +602,10 @@ impl HongguoControlPlugin {
         self.pending_cloud_calls.clear();
         self.unavailable_meta_ids.clear();
         self.view.cloud.syncing = false;
+        self.in_window_turn = false;
+        self.album_discovery_in_flight.clear();
+        self.view.season_discovery_loading = false;
+        self.view.season_ended_next = None;
     }
 
     pub fn handle_event<H: Host>(
@@ -612,7 +644,9 @@ impl HongguoControlPlugin {
                     .unwrap_or_default();
 
                 let mut cmds = Vec::new();
+                self.in_window_turn = true;
                 self.handle_control_body(host, generation, &mut ctx, *body, &mut cmds);
+                self.in_window_turn = false;
                 self.retarget_source_pages(&mut cmds);
 
                 // Write updated window context back into WindowMap.
@@ -682,8 +716,11 @@ impl HongguoControlPlugin {
                 // Persist watch history & sticky host outside SourceResolve's request_cancel scope.
                 self.save_state(host, false);
                 self.save_progress(host, cmds);
-                // Launch auto-danmaku outside SourceResolve's request_cancel scope (deduplicated).
+                // Launch auto-danmaku & multi-season discovery outside SourceResolve's cancel scope.
                 self.ensure_danmaku_for_now_playing(host, win, cmds);
+                if let Some(detail) = self.playing_detail().cloned() {
+                    self.maybe_discover_seasons_for_detail(host, &detail, cmds);
+                }
                 self.push_ui_refresh(cmds);
             }
             HostEvent::StateChanged {
@@ -711,6 +748,33 @@ impl HongguoControlPlugin {
                     np.position_secs = np.duration_secs;
                 }
                 self.save_progress(host, cmds);
+
+                // If the final episode of a multi-season drama ended and a next season is known,
+                // either auto-advance or surface a one-tap next-season CTA in the sidebar.
+                if let Some(np) = self.view.now_playing.clone()
+                    && np.episode_count > 0
+                    && np.episode_index >= np.episode_count
+                    && let Some(next_season) =
+                        self.next_season_for(&np.series_id, np.album_id.as_deref(), np.season_index)
+                {
+                    self.view.season_ended_next = Some(next_season.clone());
+                    let season_idx = next_season.season_index.max(1);
+                    if self.persisted.settings.auto_next_season && self.in_window_turn {
+                        cmds.push(playback::open_source_entry(
+                            SOURCE_ID,
+                            drama_entry_id(&next_season.series_id),
+                            None,
+                            Some(next_season.title),
+                        ));
+                        cmds.push(playback::show_osd(format!(
+                            "本季已播完，自动切换至第{season_idx}季"
+                        )));
+                    } else if self.in_window_turn {
+                        cmds.push(playback::show_osd(format!(
+                            "本季已播完 · 侧栏可一键继续看第{season_idx}季"
+                        )));
+                    }
+                }
                 self.push_ui_refresh(cmds);
             }
             HostEvent::MediaClosed { .. } => {
@@ -720,6 +784,9 @@ impl HongguoControlPlugin {
                 win.overlay_window = None;
                 self.view.now_playing = None;
                 self.view.danmaku_count = 0;
+                self.view.current_seasons.clear();
+                self.view.season_discovery_loading = false;
+                self.view.season_ended_next = None;
                 self.push_ui_refresh(cmds);
             }
             HostEvent::OverlayWindowChanged {
@@ -1164,6 +1231,43 @@ impl HongguoControlPlugin {
         } else if let Some(series_id) = action_id.strip_prefix(ACT_PREFIX_FAV) {
             let entry = self.build_favorite_entry_for_series(host, series_id);
             self.toggle_favorite_entry(host, entry, cmds);
+        } else if let Some(series_id) = action_id.strip_prefix(ACT_PREFIX_SWITCH_SEASON) {
+            if !series_id.is_empty() {
+                self.view.season_ended_next = None;
+                let title = self
+                    .view
+                    .current_seasons
+                    .iter()
+                    .find(|s| s.series_id == series_id)
+                    .map(|s| s.title.clone())
+                    .or_else(|| self.find_drama_title(series_id));
+                cmds.push(playback::open_source_entry(
+                    SOURCE_ID,
+                    drama_entry_id(series_id),
+                    None,
+                    title,
+                ));
+                self.push_ui_refresh(cmds);
+            }
+        } else if action_id == ACT_SEARCH_SEASONS
+            && let Some(np) = self.view.now_playing.clone()
+        {
+            let query = extract_series_stem(&np.drama_title)
+                .unwrap_or_else(|| np.drama_title.trim().to_string());
+            if !query.is_empty() {
+                self.view.search_query = query.clone();
+                self.view.active_tab = NavTab::Search;
+                cmds.push(HostCommand::FocusSidebar {
+                    open: Some(true),
+                    mode: Some(iris_plugin_sdk::api::SidebarTab::Plugins),
+                });
+                cmds.push(HostCommand::OpenSourceFolder {
+                    source_id: SOURCE_ID.to_string(),
+                    folder_id: None,
+                });
+                self.start_search_fetch(host, query, 1, FeedTarget::Sidebar { append: false });
+                self.push_ui_refresh(cmds);
+            }
         }
     }
 
@@ -1197,6 +1301,9 @@ impl HongguoControlPlugin {
             let prev_cloud_sync = self.persisted.settings.cloud_sync;
             if let Some(cs) = values.get("cloud_sync") {
                 self.persisted.settings.cloud_sync = parse_bool_str(cs);
+            }
+            if let Some(ans) = values.get("auto_next_season") {
+                self.persisted.settings.auto_next_season = parse_bool_str(ans);
             }
             self.save_state(host, true);
             if self.modal == ModalKind::Settings {
@@ -1999,6 +2106,53 @@ impl HongguoControlPlugin {
             DeviceWork::Cloud { call, round } => {
                 self.start_cloud_call(host, device, call, round, cmds);
             }
+            DeviceWork::SeasonSearch { album_id, query } => {
+                let spec = self.with_rng(host, |rng| {
+                    build_app_search_request(device, &query, &FeedCursor::default(), now, rng)
+                });
+                if self
+                    .start_http(
+                        host,
+                        spec,
+                        HttpJobKind::SeasonSearch {
+                            album_id: album_id.clone(),
+                        },
+                        MAX_API_BODY_BYTES,
+                        false,
+                        None,
+                    )
+                    .is_err()
+                {
+                    self.finish_season_verify_if_idle(&album_id, cmds);
+                }
+            }
+            DeviceWork::SeasonMetaVerify { album_id, ids } => {
+                let spec = self.with_rng(host, |rng| {
+                    build_series_meta_request(device, &ids, now, rng)
+                });
+                match spec {
+                    Ok(spec) => {
+                        if self
+                            .start_http(
+                                host,
+                                spec,
+                                HttpJobKind::SeasonMetaVerify {
+                                    album_id: album_id.clone(),
+                                },
+                                MAX_API_BODY_BYTES,
+                                false,
+                                None,
+                            )
+                            .is_err()
+                        {
+                            self.finish_season_verify_if_idle(&album_id, cmds);
+                        }
+                    }
+                    Err(_) => {
+                        self.finish_season_verify_if_idle(&album_id, cmds);
+                    }
+                }
+            }
         }
     }
 
@@ -2061,6 +2215,10 @@ impl HongguoControlPlugin {
                 let failure = (!call.is_best_effort())
                     .then(|| CloudError::Other("device session unavailable".into()));
                 self.cloud_call_done(host, round, failure, cmds);
+            }
+            DeviceWork::SeasonSearch { album_id, .. }
+            | DeviceWork::SeasonMetaVerify { album_id, .. } => {
+                self.finish_season_verify_if_idle(&album_id, cmds);
             }
         }
     }
@@ -3292,6 +3450,12 @@ impl HongguoControlPlugin {
             HttpJobKind::Cloud { call, round } => {
                 self.on_cloud_finished(host, call, round, outcome, cmds);
             }
+            HttpJobKind::SeasonSearch { album_id } => {
+                self.on_season_search_finished(host, &album_id, outcome, cmds);
+            }
+            HttpJobKind::SeasonMetaVerify { album_id } => {
+                self.on_season_meta_verify_finished(&album_id, outcome, cmds);
+            }
         }
     }
 
@@ -3454,8 +3618,12 @@ impl HongguoControlPlugin {
                     duration_secs,
                     paused: false,
                     position_secs: pipeline.start_secs,
+                    is_multi_season: detail.is_multi_season,
+                    season_index: detail.season_index,
+                    album_id: detail.album_id.clone(),
                     ..NowPlayingState::default()
                 });
+                self.view.season_ended_next = None;
                 // The sidebar's episode grid reads the playing catalog from the cache.
                 self.cache_detail(detail.clone());
                 if let Some(pos) = detail.episodes.iter().position(|e| e.vid == ep.vid) {
@@ -3475,6 +3643,9 @@ impl HongguoControlPlugin {
                     watched_indices: vec![ep_num],
                     updated_at_ms: now,
                     last_position_ms: (pipeline.start_secs * 1000.0) as u64,
+                    is_multi_season: detail.is_multi_season,
+                    season_index: detail.season_index,
+                    album_id: detail.album_id.clone(),
                 });
 
                 cmds.push(HostCommand::ResolveStream {
@@ -3838,11 +4009,329 @@ impl HongguoControlPlugin {
             ModalKind::Settings => Some(build_settings_modal(&self.persisted, &self.view)),
             ModalKind::None => None,
         };
-        if let Some(modal) = modal {
+        if let Some(modal) = modal
+            && self.in_window_turn
+        {
             cmds.push(HostCommand::OpenModal {
                 modal: Box::new(modal),
             });
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-Season Discovery & Linking
+    // -----------------------------------------------------------------------
+
+    fn record_season_ref(&mut self, album_id: &str, incoming: SeasonRef) {
+        if album_id.is_empty() || incoming.series_id.is_empty() {
+            return;
+        }
+        if self.album_seasons.len() >= MAX_ALBUM_SEASONS_CACHE
+            && !self.album_seasons.contains_key(album_id)
+            && let Some(first_key) = self.album_seasons.keys().next().cloned()
+        {
+            self.album_seasons.remove(&first_key);
+        }
+        let list = self.album_seasons.entry(album_id.to_string()).or_default();
+        if let Some(existing) = list.iter_mut().find(|s| s.series_id == incoming.series_id) {
+            if !incoming.title.is_empty() {
+                existing.title = incoming.title;
+            }
+            if !incoming.cover.is_empty() {
+                existing.cover = incoming.cover;
+            }
+            if incoming.episode_count > 0 {
+                existing.episode_count = incoming.episode_count;
+            }
+            if incoming.season_index > 0 {
+                existing.season_index = incoming.season_index;
+            }
+            if !incoming.album_id.is_empty() {
+                existing.album_id = incoming.album_id;
+            }
+        } else {
+            list.push(incoming);
+        }
+        list.sort_by(|a, b| {
+            let ak = if a.season_index == 0 {
+                u32::MAX
+            } else {
+                a.season_index
+            };
+            let bk = if b.season_index == 0 {
+                u32::MAX
+            } else {
+                b.season_index
+            };
+            ak.cmp(&bk).then_with(|| a.series_id.cmp(&b.series_id))
+        });
+    }
+
+    pub(crate) fn absorb_seasons_from_metas(&mut self, metas: &[SeriesMeta]) {
+        for m in metas {
+            let Some(album_id) = m.album_id.as_deref().filter(|a| !a.is_empty()) else {
+                continue;
+            };
+            self.record_season_ref(
+                album_id,
+                SeasonRef {
+                    series_id: m.series_id.clone(),
+                    title: m.title.clone(),
+                    cover: m.cover.clone(),
+                    episode_count: m.episode_count,
+                    season_index: m.season_index.unwrap_or(0),
+                    album_id: album_id.to_string(),
+                },
+            );
+        }
+        self.sync_current_seasons_view();
+    }
+
+    fn seed_album_seasons_from_local(&mut self, album_id: &str) {
+        let mut refs = Vec::new();
+        for d in &self.detail_cache {
+            if d.album_id.as_deref() == Some(album_id) {
+                refs.push(SeasonRef {
+                    series_id: d.series_id.clone(),
+                    title: d.title.clone(),
+                    cover: d.cover.clone(),
+                    episode_count: d.total_episodes(),
+                    season_index: d.season_index.unwrap_or(0),
+                    album_id: album_id.to_string(),
+                });
+            }
+        }
+        for f in &self.persisted.favorites {
+            if f.album_id.as_deref() == Some(album_id) {
+                refs.push(SeasonRef {
+                    series_id: f.series_id.clone(),
+                    title: f.title.clone(),
+                    cover: f.cover.clone(),
+                    episode_count: f.episode_count,
+                    season_index: f.season_index.unwrap_or(0),
+                    album_id: album_id.to_string(),
+                });
+            }
+        }
+        for h in &self.persisted.history {
+            if h.album_id.as_deref() == Some(album_id) {
+                refs.push(SeasonRef {
+                    series_id: h.series_id.clone(),
+                    title: h.title.clone(),
+                    cover: h.cover.clone(),
+                    episode_count: h.episode_count,
+                    season_index: h.season_index.unwrap_or(0),
+                    album_id: album_id.to_string(),
+                });
+            }
+        }
+        for r in refs {
+            self.record_season_ref(album_id, r);
+        }
+    }
+
+    fn sync_current_seasons_view(&mut self) {
+        let album_id = self
+            .view
+            .now_playing
+            .as_ref()
+            .and_then(|np| np.album_id.as_deref())
+            .filter(|a| !a.is_empty())
+            .map(str::to_string);
+        match album_id {
+            Some(aid) => {
+                self.view.current_seasons =
+                    self.album_seasons.get(&aid).cloned().unwrap_or_default();
+                self.view.season_discovery_loading = self.album_discovery_in_flight.contains(&aid);
+            }
+            None => {
+                self.view.current_seasons.clear();
+                self.view.season_discovery_loading = false;
+            }
+        }
+    }
+
+    fn maybe_discover_seasons_for_detail<H: Host>(
+        &mut self,
+        host: &mut H,
+        detail: &DramaDetail,
+        cmds: &mut Vec<HostCommand>,
+    ) {
+        let Some(album_id) = detail.album_id.as_deref().filter(|a| !a.is_empty()) else {
+            self.sync_current_seasons_view();
+            return;
+        };
+        self.record_season_ref(
+            album_id,
+            SeasonRef {
+                series_id: detail.series_id.clone(),
+                title: detail.title.clone(),
+                cover: detail.cover.clone(),
+                episode_count: detail.total_episodes(),
+                season_index: detail.season_index.unwrap_or(0),
+                album_id: album_id.to_string(),
+            },
+        );
+        self.seed_album_seasons_from_local(album_id);
+        self.sync_current_seasons_view();
+
+        if (!detail.is_multi_season && detail.season_index.is_none())
+            || self.album_discovered.contains(album_id)
+            || self.album_discovery_in_flight.contains(album_id)
+        {
+            return;
+        }
+        let stem =
+            extract_series_stem(&detail.title).unwrap_or_else(|| detail.title.trim().to_string());
+        if stem.is_empty() {
+            return;
+        }
+        self.album_discovery_in_flight.insert(album_id.to_string());
+        self.sync_current_seasons_view();
+        self.ensure_device_or_run(
+            host,
+            DeviceWork::SeasonSearch {
+                album_id: album_id.to_string(),
+                query: stem,
+            },
+            cmds,
+        );
+    }
+
+    fn on_season_search_finished<H: Host>(
+        &mut self,
+        host: &mut H,
+        album_id: &str,
+        outcome: Result<HttpDone, String>,
+        cmds: &mut Vec<HostCommand>,
+    ) {
+        let items = outcome
+            .and_then(|done| parse_app_search_response(&done.body))
+            .map(|feed| feed.items)
+            .unwrap_or_default();
+
+        let known_ids: BTreeSet<String> = self
+            .album_seasons
+            .get(album_id)
+            .map(|list| list.iter().map(|s| s.series_id.clone()).collect())
+            .unwrap_or_default();
+
+        let mut to_verify = Vec::new();
+        let mut seen = BTreeSet::new();
+        for item in items {
+            if item.series_id.is_empty()
+                || known_ids.contains(&item.series_id)
+                || !seen.insert(item.series_id.clone())
+            {
+                continue;
+            }
+            if let Some(cached) = self.get_cached_detail(&item.series_id) {
+                if cached.album_id.as_deref() == Some(album_id) {
+                    let episode_count = cached.total_episodes();
+                    self.record_season_ref(
+                        album_id,
+                        SeasonRef {
+                            series_id: cached.series_id,
+                            title: cached.title,
+                            cover: cached.cover,
+                            episode_count,
+                            season_index: cached.season_index.unwrap_or(0),
+                            album_id: album_id.to_string(),
+                        },
+                    );
+                }
+                continue;
+            }
+            to_verify.push(item.series_id);
+            if to_verify.len() >= MAX_SEASON_SEARCH_CANDIDATES {
+                break;
+            }
+        }
+
+        if to_verify.is_empty() {
+            self.finish_season_verify_if_idle(album_id, cmds);
+            return;
+        }
+
+        for chunk in to_verify.chunks(META_BATCH) {
+            self.ensure_device_or_run(
+                host,
+                DeviceWork::SeasonMetaVerify {
+                    album_id: album_id.to_string(),
+                    ids: chunk.to_vec(),
+                },
+                cmds,
+            );
+        }
+        self.finish_season_verify_if_idle(album_id, cmds);
+    }
+
+    fn on_season_meta_verify_finished(
+        &mut self,
+        album_id: &str,
+        outcome: Result<HttpDone, String>,
+        cmds: &mut Vec<HostCommand>,
+    ) {
+        if let Ok(done) = outcome
+            && let Ok(metas) = parse_series_meta(&done.body)
+        {
+            self.persisted.apply_series_meta(&metas);
+            self.absorb_seasons_from_metas(&metas);
+        }
+        self.finish_season_verify_if_idle(album_id, cmds);
+    }
+
+    fn finish_season_verify_if_idle(&mut self, album_id: &str, cmds: &mut Vec<HostCommand>) {
+        let still_running = self.in_flight_http.values().any(|job| {
+            matches!(
+                &job.kind,
+                HttpJobKind::SeasonSearch { album_id: a }
+                    | HttpJobKind::SeasonMetaVerify { album_id: a }
+                    if a == album_id
+            )
+        }) || self.pending_after_device.iter().any(|work| {
+            matches!(
+                work,
+                DeviceWork::SeasonSearch { album_id: a, .. }
+                    | DeviceWork::SeasonMetaVerify { album_id: a, .. }
+                    if a == album_id
+            )
+        });
+        if !still_running {
+            self.album_discovery_in_flight.remove(album_id);
+            self.album_discovered.insert(album_id.to_string());
+        }
+        self.sync_current_seasons_view();
+        self.push_ui_refresh(cmds);
+    }
+
+    fn next_season_for(
+        &self,
+        current_series_id: &str,
+        album_id: Option<&str>,
+        current_season_index: Option<u32>,
+    ) -> Option<SeasonRef> {
+        let album_id = album_id.filter(|a| !a.is_empty())?;
+        let seasons = self.album_seasons.get(album_id)?;
+        if seasons.len() < 2 {
+            return None;
+        }
+        if let Some(cur) = current_season_index.filter(|&i| i > 0) {
+            if let Some(exact) = seasons
+                .iter()
+                .find(|s| s.season_index == cur + 1 && s.series_id != current_series_id)
+            {
+                return Some(exact.clone());
+            }
+            return seasons
+                .iter()
+                .find(|s| s.season_index > cur && s.series_id != current_series_id)
+                .cloned();
+        }
+        let pos = seasons
+            .iter()
+            .position(|s| s.series_id == current_series_id)?;
+        seasons.get(pos + 1).cloned()
     }
 
     /// Catalog of the drama that is playing (cover and episode grid in the sidebar).
@@ -3917,6 +4406,9 @@ impl HongguoControlPlugin {
             watched_indices: vec![np.episode_index.max(1)],
             updated_at_ms: now,
             last_position_ms: position_ms,
+            is_multi_season: np.is_multi_season,
+            season_index: np.season_index,
+            album_id: np.album_id,
         });
         self.save_state(host, false);
     }
@@ -3993,6 +4485,9 @@ impl HongguoControlPlugin {
                 episode_count: d.total_episodes(),
                 added_at_ms: now,
                 synced: false,
+                is_multi_season: d.is_multi_season,
+                season_index: d.season_index,
+                album_id: d.album_id.clone(),
             };
         }
         if let Some(np) = self
@@ -4009,6 +4504,9 @@ impl HongguoControlPlugin {
                 episode_count: np.episode_count,
                 added_at_ms: now,
                 synced: false,
+                is_multi_season: np.is_multi_season,
+                season_index: np.season_index,
+                album_id: np.album_id.clone(),
             };
         }
         for summary in self
@@ -4029,6 +4527,7 @@ impl HongguoControlPlugin {
                     episode_count: summary.episode_count,
                     added_at_ms: now,
                     synced: false,
+                    ..FavoriteEntry::default()
                 };
             }
         }
@@ -4041,6 +4540,9 @@ impl HongguoControlPlugin {
                 episode_count: h.episode_count,
                 added_at_ms: now,
                 synced: false,
+                is_multi_season: h.is_multi_season,
+                season_index: h.season_index,
+                album_id: h.album_id.clone(),
             };
         }
         FavoriteEntry {
@@ -4051,6 +4553,7 @@ impl HongguoControlPlugin {
             episode_count: 0,
             added_at_ms: now,
             synced: false,
+            ..FavoriteEntry::default()
         }
     }
 }
@@ -4102,7 +4605,10 @@ fn device_work_request_id(work: &DeviceWork) -> Option<Id> {
         | DeviceWork::AppSearch { target, .. } => target_request_id(target),
         DeviceWork::DetailForBrowse { request_id, .. } => Some(*request_id),
         DeviceWork::Resolve(pipeline) => Some(pipeline.request_id),
-        DeviceWork::Danmaku { .. } | DeviceWork::Cloud { .. } => None,
+        DeviceWork::Danmaku { .. }
+        | DeviceWork::Cloud { .. }
+        | DeviceWork::SeasonSearch { .. }
+        | DeviceWork::SeasonMetaVerify { .. } => None,
     }
 }
 
@@ -6740,5 +7246,85 @@ mod tests {
         assert!(!opens_modal(&cmds, MODAL_SETTINGS_ID));
         assert_eq!(plugin.control.modal, ModalKind::None);
         assert!(!plugin.control.persisted.settings.cloud_sync);
+    }
+
+    #[test]
+    fn multi_season_linking_advances_on_media_ended_and_switches_via_sidebar_action() {
+        let mut plugin = HongguoPlugin::default();
+        let mut host = DualTestHost::default();
+        let gen0 = Generation::default();
+
+        plugin.control.view.now_playing = Some(NowPlayingState {
+            series_id: "7001".into(),
+            drama_title: "初见玫瑰第一季".into(),
+            vid: "9080".into(),
+            episode_index: 80,
+            episode_count: 80,
+            is_multi_season: true,
+            season_index: Some(1),
+            album_id: Some("99001".into()),
+            opened: true,
+            ..NowPlayingState::default()
+        });
+        plugin.control.absorb_seasons_from_metas(&[
+            SeriesMeta {
+                series_id: "7001".into(),
+                title: "初见玫瑰第一季".into(),
+                episode_count: 80,
+                is_multi_season: true,
+                season_index: Some(1),
+                album_id: Some("99001".into()),
+                ..SeriesMeta::default()
+            },
+            SeriesMeta {
+                series_id: "7002".into(),
+                title: "初见玫瑰第二季".into(),
+                episode_count: 60,
+                is_multi_season: true,
+                season_index: Some(2),
+                album_id: Some("99001".into()),
+                ..SeriesMeta::default()
+            },
+            SeriesMeta {
+                series_id: "8888".into(),
+                title: "无关剧".into(),
+                episode_count: 50,
+                is_multi_season: true,
+                season_index: Some(2),
+                album_id: Some("77777".into()),
+                ..SeriesMeta::default()
+            },
+        ]);
+
+        assert_eq!(plugin.control.view.current_seasons.len(), 2);
+        assert_eq!(plugin.control.view.current_seasons[0].series_id, "7001");
+        assert_eq!(plugin.control.view.current_seasons[1].series_id, "7002");
+
+        // Final episode ends with auto_next_season enabled -> auto-opens season 2.
+        let cmds = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            HostEvent::MediaEnded { generation: gen0 },
+        );
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            HostCommand::OpenSourceEntry { source_id, entry_id, .. }
+                if source_id == SOURCE_ID && entry_id == "drama/7002"
+        )));
+
+        // Switching season via sidebar action emits OpenSourceEntry and clears ended banner.
+        let switch_cmds = send(
+            &mut plugin,
+            &mut host,
+            gen0,
+            action(&format!("{ACT_PREFIX_SWITCH_SEASON}7002")),
+        );
+        assert!(switch_cmds.iter().any(|c| matches!(
+            c,
+            HostCommand::OpenSourceEntry { source_id, entry_id, .. }
+                if source_id == SOURCE_ID && entry_id == "drama/7002"
+        )));
+        assert!(plugin.control.view.season_ended_next.is_none());
     }
 }
