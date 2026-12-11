@@ -1004,6 +1004,13 @@ pub fn parse_detail_preload_response(
     let score = format_score_typed(&vd);
     let heat_text = extract_heat_text_typed(&vd);
     let tags = extract_tags_typed(&vd, 6);
+    let album_id = vd.related_album_id.0;
+    let season_index = vd
+        .season_index
+        .0
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0 && n <= 1000);
+    let is_multi_season = vd.is_multi_season.0.unwrap_or(false) || album_id.is_some();
 
     Ok(DramaDetail {
         series_id: expected.to_string(),
@@ -1016,6 +1023,9 @@ pub fn parse_detail_preload_response(
         heat_text,
         tags,
         episodes,
+        is_multi_season,
+        season_index,
+        album_id,
     })
 }
 
@@ -1896,6 +1906,9 @@ struct RawDetailVideoData {
     tags: Option<Vec<RawTagItem>>,
     category_list: Option<Vec<RawTagObject>>,
     category_schema: FlexibleOptString,
+    is_multi_season: FlexibleOptBool,
+    season_index: FlexibleOptU64,
+    related_album_id: FlexibleOptNumericId,
     video_list: Option<Vec<RawMaybeEpisode>>,
 }
 
@@ -3213,6 +3226,9 @@ mod tests {
                         "series_title": "初见玫瑰",
                         "series_cover": "https://p3-reading-sign.fqnovelpic.com/novel-pic/rose~tplv.heic",
                         "episode_cnt": 3,
+                        "is_multi_season": true,
+                        "season_index": 2,
+                        "related_album_id": 7532136688617786430u64,
                         "video_list": [
                             {"vid": "300", "vid_index": 3, "title": "第三集", "duration": 110, "vertical": true, "comment_count": 50, "digged_count": 500},
                             {"vid": "100", "vid_index": 1, "title": "", "duration": 123, "vertical": true, "comment_count": 8511, "digged_count": 168321},
@@ -3226,6 +3242,9 @@ mod tests {
 
         let detail = parse_detail_preload_response(&raw, "7710503618658454553").unwrap();
         assert_eq!(detail.title, "初见玫瑰");
+        assert!(detail.is_multi_season);
+        assert_eq!(detail.season_index, Some(2));
+        assert_eq!(detail.album_id.as_deref(), Some("7532136688617786430"));
         assert_eq!(detail.episodes.len(), 3);
         assert_eq!(detail.episodes[0].index, 1);
         assert_eq!(detail.episodes[0].vid, "100");

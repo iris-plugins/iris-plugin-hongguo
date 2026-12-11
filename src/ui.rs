@@ -26,16 +26,16 @@ use crate::{
     account::{DEFAULT_ACCOUNT_NAME, QR_POLL_INTERVAL_MS},
     presets::{
         ACT_CYCLE_SPEED, ACT_EXIT_PRESET, ACT_LIBRARY, ACT_LOGIN, ACT_LOGIN_CANCEL, ACT_LOGIN_POLL,
-        ACT_LOGIN_REFRESH, ACT_LOGOUT, ACT_NEXT_EPISODE, ACT_OPEN_EPISODES, ACT_PRESET_IMMERSE,
-        ACT_PRESET_LANDSCAPE, ACT_PRESET_PORTRAIT, ACT_PREV_EPISODE, ACT_RESET_DEVICE,
-        ACT_SETTINGS, ACT_SYNC_NOW, ACT_TOGGLE_DANMAKU, ACT_TOGGLE_DRAWER, ACT_TOGGLE_FAVORITE,
-        ACT_TOGGLE_ORIENTATION, MODAL_LOGIN_ID, MODAL_SETTINGS_ID, PRESET_IMMERSE,
-        PRESET_LANDSCAPE, PRESET_PORTRAIT, SPEED_STEPS, format_speed_label, normalize_preset_id,
-        preset_short_label,
+        ACT_LOGIN_REFRESH, ACT_LOGOUT, ACT_NEXT_EPISODE, ACT_OPEN_EPISODES,
+        ACT_PREFIX_SWITCH_SEASON, ACT_PRESET_IMMERSE, ACT_PRESET_LANDSCAPE, ACT_PRESET_PORTRAIT,
+        ACT_PREV_EPISODE, ACT_RESET_DEVICE, ACT_SEARCH_SEASONS, ACT_SETTINGS, ACT_SYNC_NOW,
+        ACT_TOGGLE_DANMAKU, ACT_TOGGLE_DRAWER, ACT_TOGGLE_FAVORITE, ACT_TOGGLE_ORIENTATION,
+        MODAL_LOGIN_ID, MODAL_SETTINGS_ID, PRESET_IMMERSE, PRESET_LANDSCAPE, PRESET_PORTRAIT,
+        SPEED_STEPS, format_speed_label, normalize_preset_id, preset_short_label,
     },
     state::{
         AccountProfile, DanmakuItem, DramaDetail, LoginStage, LoginView, PluginPersistedState,
-        QualityPref, UiViewState,
+        QualityPref, UiViewState, format_season_badge,
     },
 };
 
@@ -83,11 +83,67 @@ pub fn build_sidebar(
     view: &UiViewState,
     _playing: Option<&DramaDetail>,
 ) -> SidebarPanel {
-    SidebarBuilder::new("红果短剧")
+    let mut builder = SidebarBuilder::new("红果短剧")
         .section(account_section(persisted, view))
         .section(playback_settings_section(persisted))
-        .section(layout_section(view))
-        .build()
+        .section(layout_section(view));
+    if let Some(seasons) = seasons_section(view) {
+        builder = builder.section(seasons);
+    }
+    builder.build()
+}
+
+/// Optional linked-seasons section shown only while a multi-season drama is active.
+fn seasons_section(view: &UiViewState) -> Option<SectionBuilder> {
+    let np = view.now_playing.as_ref()?;
+    let has_multiple = view.current_seasons.len() > 1;
+    let has_ended_next = view.season_ended_next.is_some();
+    if !has_multiple && !has_ended_next && !np.is_multi_season {
+        return None;
+    }
+    let mut section = SectionBuilder::new("分季切换");
+    if let Some(next) = view.season_ended_next.as_ref() {
+        let label = format_season_badge(Some(next.season_index))
+            .map(|b| format!("本季已完结 · 继续看{b}"))
+            .unwrap_or_else(|| "本季已完结 · 看下一季".to_string());
+        section = section.button_group(vec![tip(
+            pill(
+                label,
+                format!("{ACT_PREFIX_SWITCH_SEASON}{}", next.series_id),
+                true,
+            ),
+            sanitize_single_line(&next.title, 120),
+        )]);
+    }
+    if has_multiple {
+        let pills: Vec<ButtonSpec> = view
+            .current_seasons
+            .iter()
+            .take(12)
+            .map(|s| {
+                let active = s.series_id == np.series_id;
+                let text = format_season_badge(Some(s.season_index))
+                    .unwrap_or_else(|| sanitize_single_line(&s.title, 20));
+                tip(
+                    pill(
+                        text,
+                        format!("{ACT_PREFIX_SWITCH_SEASON}{}", s.series_id),
+                        active,
+                    ),
+                    sanitize_single_line(&s.title, 120),
+                )
+            })
+            .collect();
+        section = section.button_group(pills);
+    } else if view.season_discovery_loading {
+        section = section.label("正在关联同系列分季…", true, false);
+    } else {
+        section = section.button_group(vec![tip(
+            pill("搜索同系列其他季", ACT_SEARCH_SEASONS, false),
+            "按剧名搜索同系列关联分季",
+        )]);
+    }
+    Some(section)
 }
 
 /// Current quality, speed, danmaku and default layout; edited in the settings dialog.
@@ -550,6 +606,12 @@ pub fn build_settings_modal(persisted: &PluginPersistedState, view: &UiViewState
             "default_portrait",
             "默认使用竖屏 9:16 刷剧布局",
             persisted.settings.default_portrait,
+            None,
+        )
+        .toggle(
+            "auto_next_season",
+            "多季短剧播完本季后自动续播下一季",
+            persisted.settings.auto_next_season,
             None,
         )
         .divider()
@@ -1223,6 +1285,7 @@ mod tests {
                     ..Default::default()
                 })
                 .collect(),
+            ..Default::default()
         }
     }
 
@@ -1275,6 +1338,7 @@ mod tests {
                 episode_count: 78,
                 added_at_ms: 10_000 - i,
                 synced: logged_in,
+                ..Default::default()
             });
         }
         for i in 0..60u64 {
@@ -1293,6 +1357,7 @@ mod tests {
                 watched_indices: vec![1, 2, 12],
                 updated_at_ms: 10_000 - i,
                 last_position_ms: 0,
+                ..Default::default()
             });
         }
         persisted

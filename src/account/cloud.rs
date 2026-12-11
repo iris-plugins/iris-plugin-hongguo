@@ -58,6 +58,8 @@ pub struct HistoryUpload {
     pub episode_count: u32,
     pub position_ms: u64,
     pub duration_ms: u64,
+    pub is_multi_season: bool,
+    pub season_index: u32,
 }
 
 fn is_numeric_id(s: &str) -> bool {
@@ -300,8 +302,8 @@ pub fn build_history_update_request(
             "is_delete": false,
             "is_interactive_game": false,
             "is_listen_mode": false,
-            "is_multi_season": false,
-            "season_index": 0,
+            "is_multi_season": row.is_multi_season,
+            "season_index": row.season_index,
             "digged_count": 0,
             "user_digg": false,
             "origin_novel_book_id": 0,
@@ -497,6 +499,14 @@ pub fn parse_history_list(body: &[u8]) -> Result<Vec<HistoryEntry>, CloudError> 
                 watched_indices: if index > 0 { vec![index] } else { Vec::new() },
                 updated_at_ms: to_ms(json_u64(row.get("read_timestamp_ms")).unwrap_or(0)),
                 last_position_ms: json_u64(row.get("current_play_position")).unwrap_or(0),
+                is_multi_season: row
+                    .get("is_multi_season")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                season_index: json_u64(row.get("season_index"))
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0 && n <= 1000),
+                album_id: json_id(row.get("related_album_id")),
             })
         })
         .collect())
@@ -804,6 +814,9 @@ struct RawVideoDataMeta {
     episode_count: u32,
     vertical: Option<bool>,
     first_ep_vertical: Option<bool>,
+    is_multi_season: Option<bool>,
+    season_index: Option<u32>,
+    related_album_id: Option<String>,
 }
 
 impl<'de> serde::Deserialize<'de> for RawVideoDataMeta {
@@ -828,6 +841,18 @@ impl<'de> serde::Deserialize<'de> for RawVideoDataMeta {
                                 map.next_value::<FlexU64>()?.0.unwrap_or(0).min(100_000) as u32;
                         }
                         "vertical" => out.vertical = map.next_value::<FlexBool>()?.0,
+                        "is_multi_season" => out.is_multi_season = map.next_value::<FlexBool>()?.0,
+                        "season_index" => {
+                            out.season_index = map
+                                .next_value::<FlexU64>()?
+                                .0
+                                .and_then(|n| u32::try_from(n).ok())
+                                .filter(|&n| n > 0 && n <= 1000);
+                        }
+                        "related_album_id" => {
+                            out.related_album_id =
+                                map.next_value::<FlexStr>()?.0.filter(|s| is_numeric_id(s));
+                        }
                         "video_list" => {
                             out.first_ep_vertical = map.next_value::<FirstEpisodeVertical>()?.0;
                         }
@@ -913,12 +938,18 @@ impl<'de> serde::Deserialize<'de> for SeriesMetaDataMap {
                             .unwrap_or_default();
                         let cover =
                             clean_cover(vd.series_cover.or(vd.cover).as_deref().unwrap_or(""));
+                        let album_id = vd.related_album_id;
+                        let is_multi_season =
+                            vd.is_multi_season.unwrap_or(false) || album_id.is_some();
                         out.push(SeriesMeta {
                             series_id: sid,
                             title,
                             cover,
                             episode_count: vd.episode_count,
                             vertical: vd.vertical.or(vd.first_ep_vertical),
+                            is_multi_season,
+                            season_index: vd.season_index,
+                            album_id,
                         });
                     }
                 }
@@ -1063,6 +1094,8 @@ mod tests {
             episode_count: 78,
             position_ms: 0,
             duration_ms: 95_000,
+            is_multi_season: false,
+            season_index: 0,
         };
         let hist =
             build_history_update_request(&device(), &cred(), &upload, 5, &mut rng()).unwrap();

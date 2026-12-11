@@ -10,6 +10,10 @@ use crate::presets::{
     ACT_TAB_CATEGORY, ACT_TAB_RANK, ACT_TAB_RECOMMEND, ACT_TAB_SEARCH, SPEED_STEPS, speed_at,
 };
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Current persisted state schema version.
 pub const PERSISTED_SCHEMA_VERSION: u32 = 1;
 
@@ -306,6 +310,25 @@ pub struct DramaDetail {
     pub heat_text: Option<String>,
     pub tags: Vec<String>,
     pub episodes: Vec<EpisodeInfo>,
+    /// Native upstream multi-season metadata from `multi_video_detail/preload/v1`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_multi_season: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<String>,
+}
+
+/// Compact reference to one season belonging to a multi-season `related_album_id` group.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeasonRef {
+    pub series_id: String,
+    pub title: String,
+    pub cover: String,
+    pub episode_count: u32,
+    pub season_index: u32,
+    pub album_id: String,
 }
 
 impl DramaDetail {
@@ -364,6 +387,12 @@ pub struct HistoryEntry {
     pub updated_at_ms: u64,
     /// Playback position in `last_vid`, in milliseconds (0 = from the start).
     pub last_position_ms: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_multi_season: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<String>,
 }
 
 impl HistoryEntry {
@@ -400,6 +429,12 @@ pub struct FavoriteEntry {
     pub added_at_ms: u64,
     /// `true` once this favorite is known to exist on the logged-in account's cloud bookshelf.
     pub synced: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_multi_season: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<String>,
 }
 
 impl FavoriteEntry {
@@ -433,6 +468,9 @@ pub struct SeriesMeta {
     pub cover: String,
     pub episode_count: u32,
     pub vertical: Option<bool>,
+    pub is_multi_season: bool,
+    pub season_index: Option<u32>,
+    pub album_id: Option<String>,
 }
 
 /// User-configurable plugin settings persisted across sessions.
@@ -446,6 +484,8 @@ pub struct PluginSettings {
     pub auto_next: bool,
     /// Upload watch progress to the logged-in Hongguo account.
     pub cloud_sync: bool,
+    /// Automatically open the next linked season when the final episode of a multi-season drama ends.
+    pub auto_next_season: bool,
 }
 
 impl Default for PluginSettings {
@@ -457,6 +497,7 @@ impl Default for PluginSettings {
             default_portrait: true,
             auto_next: true,
             cloud_sync: true,
+            auto_next_season: true,
         }
     }
 }
@@ -641,7 +682,31 @@ impl PluginPersistedState {
                 if let Some(vertical) = meta.vertical {
                     fav.vertical = vertical;
                 }
+                if meta.is_multi_season {
+                    fav.is_multi_season = true;
+                }
+                if fav.season_index.is_none() {
+                    fav.season_index = meta.season_index;
+                }
+                if fav.album_id.is_none() {
+                    fav.album_id = meta.album_id.clone();
+                }
                 fav.normalize();
+            }
+            if let Some(hist) = self
+                .history
+                .iter_mut()
+                .find(|h| h.series_id == meta.series_id)
+            {
+                if meta.is_multi_season {
+                    hist.is_multi_season = true;
+                }
+                if hist.season_index.is_none() {
+                    hist.season_index = meta.season_index;
+                }
+                if hist.album_id.is_none() {
+                    hist.album_id = meta.album_id.clone();
+                }
             }
         }
     }
@@ -737,6 +802,15 @@ impl PluginPersistedState {
             }
             if entry.episode_count == 0 {
                 entry.episode_count = existing.episode_count;
+            }
+            if !entry.is_multi_season {
+                entry.is_multi_season = existing.is_multi_season;
+            }
+            if entry.season_index.is_none() {
+                entry.season_index = existing.season_index;
+            }
+            if entry.album_id.is_none() {
+                entry.album_id = existing.album_id;
             }
         }
         entry.normalize();
@@ -846,6 +920,9 @@ pub struct NowPlayingState {
     pub opened: bool,
     /// Position last written to history, so unchanged progress is not saved again.
     pub saved_position_ms: Option<u64>,
+    pub is_multi_season: bool,
+    pub season_index: Option<u32>,
+    pub album_id: Option<String>,
 }
 
 /// Pagination cursor shared by rankings, categories, and search feeds.
@@ -923,6 +1000,138 @@ pub struct UiViewState {
     pub loading_label: Option<String>,
     pub error_banner: Option<String>,
     pub danmaku_count: usize,
+    /// Linked seasons sharing `now_playing.album_id`, sorted by `season_index`.
+    pub current_seasons: Vec<SeasonRef>,
+    /// True while background multi-season discovery is running for the active drama.
+    pub season_discovery_loading: bool,
+    /// Set when the final episode ends and a next linked season is available.
+    pub season_ended_next: Option<SeasonRef>,
+}
+
+/// Formats a concise season badge (`"第2季"`) for a positive 1-based season index.
+pub fn format_season_badge(season_index: Option<u32>) -> Option<String> {
+    let idx = season_index.filter(|&n| n > 0 && n <= 1000)?;
+    Some(format!("第{idx}季"))
+}
+
+/// Extracts the common series title stem by stripping trailing season markers
+/// (e.g. `第二季`, `第2部`, `（下）`, ` 2`) while preserving multi-digit years like `1988`.
+pub fn extract_series_stem(title: &str) -> Option<String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut base = trimmed;
+    let mut stripped = false;
+    for (open, close) in [('（', '）'), ('(', ')'), ('【', '】'), ('[', ']')] {
+        if let Some(inner_start) = base.rfind(open)
+            && base.ends_with(close)
+        {
+            let inner = base[inner_start + open.len_utf8()..base.len() - close.len_utf8()].trim();
+            if is_season_marker_token(inner) {
+                base = base[..inner_start].trim_end();
+                stripped = true;
+                break;
+            }
+        }
+    }
+
+    if !stripped {
+        if let Some(stem) = strip_trailing_di_season(base) {
+            base = stem;
+            stripped = true;
+        } else {
+            for suffix in ["上季", "下季", "中季", "上部", "下部", "续集"] {
+                if let Some(stem) = base.strip_suffix(suffix) {
+                    base = stem;
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if !stripped {
+        for roman in [" IV", " III", " II", "·IV", "·III", "·II"] {
+            if let Some(stem) = base.strip_suffix(roman) {
+                base = stem;
+                stripped = true;
+                break;
+            }
+        }
+    }
+    if !stripped
+        && let Some(last) = base.chars().next_back()
+        && ('2'..='9').contains(&last)
+    {
+        let before = &base[..base.len() - last.len_utf8()];
+        let prev_is_digit = before
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_digit());
+        if !prev_is_digit && !before.is_empty() {
+            base = before;
+            stripped = true;
+        }
+    }
+
+    if !stripped {
+        return None;
+    }
+
+    let cleaned = base
+        .trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '·' | '-' | '—' | ':' | '：' | '之' | '，' | ',')
+        })
+        .trim();
+    if cleaned.chars().count() < 2 {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+fn is_season_marker_token(token: &str) -> bool {
+    if matches!(
+        token,
+        "上" | "中" | "下" | "上季" | "下季" | "上部" | "下部" | "续集" | "完结篇"
+    ) {
+        return true;
+    }
+    strip_trailing_di_season(token).is_some_and(|rest| rest.is_empty())
+}
+
+fn strip_trailing_di_season(s: &str) -> Option<&str> {
+    let unit = s.chars().next_back()?;
+    if !matches!(unit, '季' | '部' | '辑' | '卷') {
+        return None;
+    }
+    let before_unit = &s[..s.len() - unit.len_utf8()];
+    let di_pos = before_unit.rfind('第')?;
+    let num_part = before_unit[di_pos + '第'.len_utf8()..].trim();
+    if num_part.is_empty() || num_part.chars().count() > 4 {
+        return None;
+    }
+    let valid_num = num_part.chars().all(|c| {
+        c.is_ascii_digit()
+            || matches!(
+                c,
+                '零' | '〇'
+                    | '一'
+                    | '二'
+                    | '两'
+                    | '三'
+                    | '四'
+                    | '五'
+                    | '六'
+                    | '七'
+                    | '八'
+                    | '九'
+                    | '十'
+                    | '百'
+            )
+    });
+    valid_num.then_some(&s[..di_pos])
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -961,6 +1170,7 @@ mod tests {
                 default_portrait: true,
                 auto_next: true,
                 cloud_sync: true,
+                auto_next_season: true,
             },
             favorites: Vec::new(),
             history: Vec::new(),
@@ -977,6 +1187,7 @@ mod tests {
             episode_count: 78,
             added_at_ms: 100,
             synced: false,
+            ..Default::default()
         }));
         assert!(state.is_favorite("7710503618658454553"));
 
@@ -991,6 +1202,7 @@ mod tests {
             watched_indices: vec![1, 2, 3, 6],
             updated_at_ms: 200,
             last_position_ms: 0,
+            ..Default::default()
         });
 
         let encoded = state.to_json_bounded().unwrap();
@@ -1040,6 +1252,7 @@ mod tests {
                 watched_indices: (1..=200).collect(),
                 updated_at_ms: i * 1000,
                 last_position_ms: 0,
+                ..Default::default()
             });
         }
         // Add duplicate series_id to verify dedup keeps newest.
@@ -1061,6 +1274,7 @@ mod tests {
                 episode_count: 80,
                 added_at_ms: i * 1000,
                 synced: false,
+                ..Default::default()
             });
         }
 
@@ -1132,6 +1346,7 @@ mod tests {
             cover: "https://p3-novel.byteimg.com/novel-pic/x.image".into(),
             episode_count: 80,
             vertical: Some(true),
+            ..Default::default()
         }]);
         assert!(state.favorites_missing_meta().is_empty());
 
@@ -1188,5 +1403,26 @@ mod tests {
         assert_eq!(detail.adjacent_episode("v2", -1).unwrap().vid, "v1");
         assert!(detail.adjacent_episode("v1", -1).is_none());
         assert!(detail.adjacent_episode("v3", 1).is_none());
+    }
+
+    #[test]
+    fn series_stem_extractor_handles_chinese_seasons_and_preserves_years() {
+        assert_eq!(
+            extract_series_stem("一夕错认，两世浮沉我不奉陪了第二季").as_deref(),
+            Some("一夕错认，两世浮沉我不奉陪了")
+        );
+        assert_eq!(
+            extract_series_stem("反向拿捏第2季").as_deref(),
+            Some("反向拿捏")
+        );
+        assert_eq!(
+            extract_series_stem("霸总追妻（下）").as_deref(),
+            Some("霸总追妻")
+        );
+        assert_eq!(extract_series_stem("云渺 2").as_deref(), Some("云渺"));
+        assert_eq!(extract_series_stem("重生1988"), None);
+        assert_eq!(extract_series_stem("第2季"), None);
+        assert_eq!(format_season_badge(Some(2)).as_deref(), Some("第2季"));
+        assert_eq!(format_season_badge(Some(0)), None);
     }
 }
