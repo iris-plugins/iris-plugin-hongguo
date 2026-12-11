@@ -425,6 +425,7 @@ impl HongguoControlPlugin {
         {
             // Another account: the old bookshelf markers do not apply to it.
             self.persisted.forget_account();
+            self.unavailable_meta_ids.clear();
         }
         self.persisted.account = Some(profile);
         self.persisted.prune();
@@ -470,6 +471,7 @@ impl HongguoControlPlugin {
             );
         }
         self.stop_cloud(host, cmds);
+        self.unavailable_meta_ids.clear();
         self.secret_read_op = None;
         self.clear_secret(host);
         self.persisted.forget_account();
@@ -566,9 +568,11 @@ impl HongguoControlPlugin {
         self.close_jobs(host, |job| matches!(job.kind, HttpJobKind::Cloud { .. }));
         self.pending_after_device
             .retain(|work| !matches!(work, DeviceWork::Cloud { .. }));
+        self.pending_cloud_calls.clear();
         self.cloud_round = self.cloud_round.wrapping_add(1);
         self.cloud_round_pending = 0;
         self.cloud_round_error = None;
+        self.view.cloud.syncing = false;
         // Nothing will answer the parked resolves now; let them play from local history.
         self.history_fetch_done(host, cmds);
     }
@@ -609,6 +613,31 @@ impl HongguoControlPlugin {
         }
     }
 
+    pub(super) fn active_cloud_count(&self) -> usize {
+        let in_http = self
+            .in_flight_http
+            .values()
+            .filter(|job| matches!(job.kind, HttpJobKind::Cloud { .. }))
+            .count();
+        let in_dev = self
+            .pending_after_device
+            .iter()
+            .filter(|work| matches!(work, DeviceWork::Cloud { .. }))
+            .count();
+        in_http + in_dev
+    }
+
+    /// Dispatches queued cloud calls up to [`MAX_IN_FLIGHT_CLOUD_HTTP`], keeping non-metadata
+    /// calls prioritized and never exceeding Iris's per-plugin `ControlHttp` quota.
+    pub(super) fn pump_cloud_queue<H: Host>(&mut self, host: &mut H, cmds: &mut Vec<HostCommand>) {
+        while self.active_cloud_count() < MAX_IN_FLIGHT_CLOUD_HTTP {
+            let Some((call, round)) = self.pending_cloud_calls.pop_front() else {
+                break;
+            };
+            self.ensure_device_or_run(host, DeviceWork::Cloud { call, round }, cmds);
+        }
+    }
+
     fn run_cloud<H: Host>(
         &mut self,
         host: &mut H,
@@ -623,7 +652,18 @@ impl HongguoControlPlugin {
             self.history_fetch_in_flight = true;
             self.last_history_fetch_ms = self.now_ms(host);
         }
-        self.ensure_device_or_run(host, DeviceWork::Cloud { call, round }, cmds);
+        if call.is_best_effort() {
+            self.pending_cloud_calls.push_back((call, round));
+        } else if let Some(pos) = self
+            .pending_cloud_calls
+            .iter()
+            .position(|(queued, _)| queued.is_best_effort())
+        {
+            self.pending_cloud_calls.insert(pos, (call, round));
+        } else {
+            self.pending_cloud_calls.push_back((call, round));
+        }
+        self.pump_cloud_queue(host, cmds);
     }
 
     /// Signs and sends one cloud call (the App API needs the anonymous device session).
@@ -636,6 +676,8 @@ impl HongguoControlPlugin {
         cmds: &mut Vec<HostCommand>,
     ) {
         let is_history_list = matches!(call, CloudCall::HistoryList);
+        let label = call.label();
+        let best_effort = call.is_best_effort();
         let Some(cred) = self.credential.clone() else {
             // Logged out while the device session was being registered.
             if is_history_list {
@@ -670,11 +712,12 @@ impl HongguoControlPlugin {
             },
             Err(err) => err,
         };
-        log_warn(cmds, format!("hongguo cloud: {failure}"));
+        log_warn(cmds, format!("hongguo cloud ({label}): {failure}"));
         if is_history_list {
             self.history_fetch_done(host, cmds);
         }
-        self.cloud_call_done(host, round, Some(CloudError::Other(failure)), cmds);
+        let round_failure = (!best_effort).then_some(CloudError::Other(failure));
+        self.cloud_call_done(host, round, round_failure, cmds);
     }
 
     pub(super) fn on_cloud_finished<H: Host>(
@@ -690,6 +733,7 @@ impl HongguoControlPlugin {
         if is_history_list {
             self.history_fetch_done(host, cmds);
         }
+        self.pump_cloud_queue(host, cmds);
     }
 
     fn finish_cloud_call<H: Host>(
@@ -704,14 +748,28 @@ impl HongguoControlPlugin {
             // Logged out while the call was in flight.
             return;
         }
-        let body = match outcome {
-            Ok(done) => done.body,
+        let label = call.label();
+        let best_effort = call.is_best_effort();
+        let done = match outcome {
+            Ok(done) => done,
             Err(err) => {
-                log_warn(cmds, format!("hongguo cloud: {err}"));
-                self.cloud_call_done(host, round, Some(CloudError::Other(err)), cmds);
+                log_warn(cmds, format!("hongguo cloud ({label}): {err}"));
+                let round_failure = (!best_effort).then_some(CloudError::Other(err));
+                self.cloud_call_done(host, round, round_failure, cmds);
                 return;
             }
         };
+        if matches!(call, CloudCall::FavoritesList | CloudCall::HistoryList)
+            && response_header(&done.headers, "x-tt-agw-login") == Some("0")
+        {
+            log_warn(
+                cmds,
+                format!(
+                    "hongguo cloud ({label}): server returned x-tt-agw-login=0 (session treated as anonymous)"
+                ),
+            );
+        }
+        let body = done.body;
         let result = match call {
             CloudCall::FavoritesList => parse_bookshelf_list(&body)
                 .map(|rows| self.merge_cloud_bookshelf(host, &rows, round, cmds)),
@@ -722,16 +780,39 @@ impl HongguoControlPlugin {
                 parse_history_list(&body).map(|rows| self.persisted.merge_cloud_history(rows))
             }
             CloudCall::HistoryUpdate(_) => parse_cloud_ack(&body),
-            CloudCall::SeriesMeta { .. } => parse_series_meta(&body)
-                .map(|metas| self.persisted.apply_series_meta(&metas))
+            CloudCall::SeriesMeta { ids } => parse_series_meta(&body)
+                .map(|metas| {
+                    self.persisted.apply_series_meta(&metas);
+                    for sid in ids {
+                        let resolved = metas
+                            .iter()
+                            .any(|m| m.series_id == sid && !m.title.trim().is_empty());
+                        if !resolved {
+                            self.remember_unavailable_meta(&sid);
+                        }
+                    }
+                })
                 .map_err(CloudError::Other),
         };
-        match &result {
-            Ok(()) => self.save_state(host, false),
-            Err(CloudError::Other(err)) => log_warn(cmds, format!("hongguo cloud: {err}")),
-            Err(CloudError::NotLoggedIn) => {}
+        let round_failure = match result {
+            Ok(()) => {
+                self.save_state(host, false);
+                None
+            }
+            Err(CloudError::NotLoggedIn) => Some(CloudError::NotLoggedIn),
+            Err(CloudError::Other(err)) => {
+                log_warn(cmds, format!("hongguo cloud ({label}): {err}"));
+                (!best_effort).then_some(CloudError::Other(err))
+            }
+        };
+        self.cloud_call_done(host, round, round_failure, cmds);
+    }
+
+    fn remember_unavailable_meta(&mut self, series_id: &str) {
+        if self.unavailable_meta_ids.len() >= MAX_UNAVAILABLE_META_IDS {
+            return;
         }
-        self.cloud_call_done(host, round, result.err(), cmds);
+        self.unavailable_meta_ids.insert(series_id.to_string());
     }
 
     fn merge_cloud_bookshelf<H: Host>(
@@ -754,7 +835,7 @@ impl HongguoControlPlugin {
                 .iter()
                 .map(|sid| (sid.clone(), false)),
         );
-        for chunk in ops.chunks(META_BATCH) {
+        for chunk in ops.chunks(UPDATE_BATCH) {
             self.run_cloud(
                 host,
                 CloudCall::FavoritesUpdate {
@@ -764,7 +845,12 @@ impl HongguoControlPlugin {
                 cmds,
             );
         }
-        let missing = self.persisted.favorites_missing_meta();
+        let missing: Vec<String> = self
+            .persisted
+            .favorites_missing_meta()
+            .into_iter()
+            .filter(|sid| !self.unavailable_meta_ids.contains(sid))
+            .collect();
         for ids in missing.chunks(META_BATCH).take(MAX_META_BATCHES) {
             self.run_cloud(
                 host,
@@ -820,9 +906,9 @@ impl HongguoControlPlugin {
         let current = round.is_some() && round == Some(self.cloud_round);
         match failure {
             Some(CloudError::NotLoggedIn) => self.mark_relogin(),
-            Some(CloudError::Other(_)) if current => {
+            Some(CloudError::Other(detail)) if current => {
                 self.cloud_round_error
-                    .get_or_insert_with(|| SYNC_FAILED_MESSAGE.to_string());
+                    .get_or_insert_with(|| format_sync_error(&detail));
             }
             _ => {}
         }
@@ -906,4 +992,43 @@ impl HongguoControlPlugin {
         }
         self.push_ui_refresh(cmds);
     }
+}
+
+fn response_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
+}
+
+/// Formats a concise, safe user-facing sync failure hint without exposing URLs or credentials.
+fn format_sync_error(detail: &str) -> String {
+    if detail.contains("Timeout") {
+        return "同步没有完成（请求超时），请稍后重试".to_string();
+    }
+    if detail.contains("QuotaExceeded") || detail.contains("Backpressure") {
+        return "同步没有完成（请求繁忙），请稍后重试".to_string();
+    }
+    if detail.contains("device session unavailable") {
+        return "同步没有完成（设备会话初始化失败），请稍后重试".to_string();
+    }
+    if detail.contains("IoError") || detail.contains("Denied") {
+        return "同步没有完成（网络连接失败），请稍后重试".to_string();
+    }
+    if let Some(rest) = detail.strip_prefix("HTTP ") {
+        let code: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !code.is_empty() {
+            return format!("同步没有完成（HTTP {code}），请稍后重试");
+        }
+    }
+    if let Some(rest) = detail.strip_prefix("cloud error ") {
+        let code: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        if !code.is_empty() {
+            return format!("同步没有完成（服务端错误 {code}），请稍后重试");
+        }
+    }
+    SYNC_FAILED_MESSAGE.to_string()
 }

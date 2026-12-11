@@ -2,6 +2,9 @@
 //! Signed App requests and parsers for the logged-in account's bookshelf (favorites) and watch
 //! history, plus the anonymous batch series metadata used to fill imported favorites.
 
+use std::fmt;
+
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 
 use crate::account::StoredCredential;
@@ -14,10 +17,19 @@ use crate::state::{DeviceSession, HistoryEntry, SeriesMeta};
 
 /// App API host for bookshelf / history / batch metadata calls.
 pub const CLOUD_HOST: &str = "api5-normal-lq.fqnovel.com";
+/// Series per batch bookshelf write request.
+pub const UPDATE_BATCH: usize = 20;
 /// Series per batch metadata request.
-pub const META_BATCH: usize = 20;
+///
+/// `/novel/player/multi_video_detail/preload/v1` returns each drama's full `video_list`
+/// uncompressed (up to ~0.7 MiB for a 655–1000 episode drama), so keeping batches small
+/// prevents single responses from exceeding `MAX_API_BODY_BYTES` (8 MiB).
+pub const META_BATCH: usize = 4;
 /// Server code for an anonymous (not logged in) caller.
 pub const CODE_NOT_LOGGED_IN: i64 = 101_144;
+/// Server code returned by `multi_video_detail/preload/v1` when every requested series is
+/// delisted or unavailable (`debug_info: "pack ret empty"`).
+const CODE_SERIES_META_EMPTY: i64 = 101_000;
 const MAX_CLOUD_ROWS: usize = 200;
 
 /// Why a cloud call failed.
@@ -94,6 +106,24 @@ fn cloud_cookie(device: &DeviceSession, cred: Option<&StoredCredential>) -> Stri
     parts.join("; ")
 }
 
+fn push_header(headers: &mut Vec<(String, String)>, name: &str, value: impl Into<String>) {
+    let val = value.into();
+    if let Some((_, existing)) = headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+    {
+        *existing = val;
+    } else {
+        headers.push((name.to_string(), val));
+    }
+}
+
+fn merge_headers(headers: &mut Vec<(String, String)>, extra: Vec<(String, String)>) {
+    for (k, v) in extra {
+        push_header(headers, &k, v);
+    }
+}
+
 fn signed_request(
     device: &DeviceSession,
     cred: Option<&StoredCredential>,
@@ -121,24 +151,31 @@ fn signed_request(
         ("X-SS-DP".to_string(), "8662".to_string()),
         ("Sdk-Version".to_string(), "2".to_string()),
     ];
-    if body.is_some() {
-        headers.push((
-            "Content-Type".to_string(),
-            "application/json; charset=utf-8".to_string(),
-        ));
-    }
     if let Some(cred) = cred {
-        headers.push(("Passport-Sdk-Version".to_string(), "6031190".to_string()));
-        headers.push(("X-Tt-Store-Region".to_string(), "cn".to_string()));
-        headers.push(("X-Tt-Store-Region-Src".to_string(), "did".to_string()));
+        push_header(&mut headers, "Passport-Sdk-Version", "6031190");
+        push_header(&mut headers, "X-Tt-Store-Region", "cn");
+        push_header(&mut headers, "X-Tt-Store-Region-Src", "did");
         if let Some(token) = cred.token.as_deref() {
-            headers.push(("X-Tt-Token".to_string(), token.to_string()));
+            push_header(&mut headers, "X-Tt-Token", token);
         }
     }
-    headers.extend(signed.headers);
+    // `sign_playback_v5` already emits `Content-Type` and `x-ss-stub` for POST bodies;
+    // merging case-insensitively guarantees no duplicate headers on the wire.
+    merge_headers(&mut headers, signed.headers);
+    if body.is_some()
+        && !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    {
+        push_header(
+            &mut headers,
+            "Content-Type",
+            "application/json; charset=utf-8",
+        );
+    }
     let cookie = cloud_cookie(device, cred);
     if !cookie.is_empty() {
-        headers.push(("Cookie".to_string(), cookie));
+        push_header(&mut headers, "Cookie", cookie);
     }
     Ok(HttpRequestSpec {
         url: signed.url,
@@ -306,8 +343,8 @@ pub fn build_series_meta_request(
         "series_id": series_ids.join(","),
         "biz_param": {
             "detail_page_version": 0,
-            "disable_digg_stat": false,
-            "disable_video_relate_book": false,
+            "disable_digg_stat": true,
+            "disable_video_relate_book": true,
             "need_all_video_definition": false,
             "need_mp4_align": false,
             "source": 7,
@@ -465,26 +502,475 @@ pub fn parse_history_list(body: &[u8]) -> Result<Vec<HistoryEntry>, CloudError> 
         .collect())
 }
 
-/// Parses batch series metadata keyed by series id.
+/// Parses batch series metadata keyed by series id using a streaming deserializer that skips
+/// `video_list` episode payloads and other unused fields to stay well within Wasm memory/CPU
+/// budgets even for 1000-episode dramas.
 pub fn parse_series_meta(body: &[u8]) -> Result<Vec<SeriesMeta>, String> {
-    let data = cloud_data(body).map_err(|e| e.to_string())?;
-    let map = data
-        .as_object()
-        .ok_or_else(|| "series metadata missing data map".to_string())?;
-    Ok(map
-        .iter()
-        .filter(|(sid, _)| is_numeric_id(sid))
-        .filter_map(|(sid, entry)| {
-            let vd = entry.get("video_data")?;
-            Some(SeriesMeta {
-                series_id: sid.clone(),
-                title: json_text(vd, &["series_title", "series_name", "title"]),
-                cover: clean_cover(&json_text(vd, &["series_cover", "cover"])),
-                episode_count: json_u64(vd.get("episode_cnt")).unwrap_or(0).min(100_000) as u32,
-                vertical: vd.get("vertical").and_then(Value::as_bool),
-            })
-        })
-        .collect())
+    let env: SeriesMetaEnvelope =
+        serde_json::from_slice(body).map_err(|e| format!("cloud invalid JSON: {e}"))?;
+    let code = env.code.unwrap_or(-1);
+    if code == CODE_NOT_LOGGED_IN {
+        return Err(CloudError::NotLoggedIn.to_string());
+    }
+    // Upstream returns code 101000 ("pack ret empty") when every series ID in the batch is
+    // delisted or unavailable; treat that as an empty metadata result instead of failing sync.
+    if code == CODE_SERIES_META_EMPTY {
+        return Ok(Vec::new());
+    }
+    if code != 0 {
+        let msg: String = env
+            .message
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(60)
+            .collect();
+        return Err(format!("cloud error {code}: {msg}"));
+    }
+    Ok(env.metas)
+}
+
+#[derive(Default)]
+struct FlexI64(Option<i64>);
+
+impl<'de> serde::Deserialize<'de> for FlexI64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexI64;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("integer or numeric string")
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(FlexI64(Some(v)))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(FlexI64(i64::try_from(v).ok()))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(FlexI64(v.trim().parse().ok()))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexI64(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexI64(None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FlexI64(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FlexI64(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FlexI64(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FlexI64(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct FlexU64(Option<u64>);
+
+impl<'de> serde::Deserialize<'de> for FlexU64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexU64;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("unsigned integer or numeric string")
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(FlexU64(Some(v)))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(FlexU64(u64::try_from(v).ok()))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(FlexU64(v.trim().parse().ok()))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexU64(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexU64(None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FlexU64(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FlexU64(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FlexU64(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FlexU64(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct FlexStr(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for FlexStr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexStr;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("string or ignored JSON value")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let trimmed = v.trim();
+                Ok(FlexStr((!trimmed.is_empty()).then(|| trimmed.to_string())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    Ok(FlexStr(None))
+                } else if trimmed.len() == v.len() {
+                    Ok(FlexStr(Some(v)))
+                } else {
+                    Ok(FlexStr(Some(trimmed.to_string())))
+                }
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexStr(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexStr(None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FlexStr(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(FlexStr(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(FlexStr(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FlexStr(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FlexStr(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FlexStr(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct FlexBool(Option<bool>);
+
+impl<'de> serde::Deserialize<'de> for FlexBool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexBool;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("bool or ignored JSON value")
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(FlexBool(Some(v)))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexBool(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexBool(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(FlexBool(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(FlexBool(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FlexBool(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(FlexBool(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FlexBool(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FlexBool(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Peeks only `vertical` from the first element of `video_list` and skips the rest in O(1) memory.
+#[derive(Default)]
+struct FirstEpisodeVertical(Option<bool>);
+
+impl<'de> serde::Deserialize<'de> for FirstEpisodeVertical {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EpVertical(Option<bool>);
+        impl<'de> serde::Deserialize<'de> for EpVertical {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> Visitor<'de> for V {
+                    type Value = EpVertical;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("episode object")
+                    }
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut vertical = None;
+                        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                            if key == "vertical" {
+                                vertical = map.next_value::<FlexBool>()?.0;
+                            } else {
+                                map.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                        Ok(EpVertical(vertical))
+                    }
+                    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(EpVertical(None))
+                    }
+                    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(EpVertical(None))
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        Ok(EpVertical(None))
+                    }
+                }
+                deserializer.deserialize_any(V)
+            }
+        }
+
+        struct SeqV;
+        impl<'de> Visitor<'de> for SeqV {
+            type Value = FirstEpisodeVertical;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("video_list array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let first = seq.next_element::<EpVertical>()?.and_then(|ep| ep.0);
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FirstEpisodeVertical(first))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FirstEpisodeVertical(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FirstEpisodeVertical(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FirstEpisodeVertical(None))
+            }
+        }
+        deserializer.deserialize_any(SeqV)
+    }
+}
+
+#[derive(Default)]
+struct RawVideoDataMeta {
+    series_title: Option<String>,
+    series_name: Option<String>,
+    title: Option<String>,
+    series_cover: Option<String>,
+    cover: Option<String>,
+    episode_count: u32,
+    vertical: Option<bool>,
+    first_ep_vertical: Option<bool>,
+}
+
+impl<'de> serde::Deserialize<'de> for RawVideoDataMeta {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawVideoDataMeta;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("video_data object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = RawVideoDataMeta::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "series_title" => out.series_title = map.next_value::<FlexStr>()?.0,
+                        "series_name" => out.series_name = map.next_value::<FlexStr>()?.0,
+                        "title" => out.title = map.next_value::<FlexStr>()?.0,
+                        "series_cover" => out.series_cover = map.next_value::<FlexStr>()?.0,
+                        "cover" => out.cover = map.next_value::<FlexStr>()?.0,
+                        "episode_cnt" => {
+                            out.episode_count =
+                                map.next_value::<FlexU64>()?.0.unwrap_or(0).min(100_000) as u32;
+                        }
+                        "vertical" => out.vertical = map.next_value::<FlexBool>()?.0,
+                        "video_list" => {
+                            out.first_ep_vertical = map.next_value::<FirstEpisodeVertical>()?.0;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawVideoDataMeta::default())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawVideoDataMeta::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct RawSeriesEntry {
+    video_data: Option<RawVideoDataMeta>,
+}
+
+impl<'de> serde::Deserialize<'de> for RawSeriesEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawSeriesEntry;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("series metadata entry")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut video_data = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "video_data" {
+                        video_data = map.next_value::<Option<RawVideoDataMeta>>()?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(RawSeriesEntry { video_data })
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawSeriesEntry { video_data: None })
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawSeriesEntry { video_data: None })
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawSeriesEntry { video_data: None })
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct SeriesMetaDataMap(Vec<SeriesMeta>);
+
+impl<'de> serde::Deserialize<'de> for SeriesMetaDataMap {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = SeriesMetaDataMap;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("series metadata map or null")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(sid) = map.next_key::<String>()? {
+                    if !is_numeric_id(&sid) {
+                        map.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
+                    let entry = map.next_value::<RawSeriesEntry>()?;
+                    if let Some(vd) = entry.video_data {
+                        let title = vd
+                            .series_title
+                            .or(vd.series_name)
+                            .or(vd.title)
+                            .unwrap_or_default();
+                        let cover =
+                            clean_cover(vd.series_cover.or(vd.cover).as_deref().unwrap_or(""));
+                        out.push(SeriesMeta {
+                            series_id: sid,
+                            title,
+                            cover,
+                            episode_count: vd.episode_count,
+                            vertical: vd.vertical.or(vd.first_ep_vertical),
+                        });
+                    }
+                }
+                Ok(SeriesMetaDataMap(out))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(SeriesMetaDataMap(Vec::new()))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(SeriesMetaDataMap(Vec::new()))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(SeriesMetaDataMap(Vec::new()))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct SeriesMetaEnvelope {
+    code: Option<i64>,
+    message: Option<String>,
+    metas: Vec<SeriesMeta>,
+}
+
+impl<'de> serde::Deserialize<'de> for SeriesMetaEnvelope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = SeriesMetaEnvelope;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("series metadata response object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = SeriesMetaEnvelope::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "code" => out.code = map.next_value::<FlexI64>()?.0,
+                        "message" => out.message = map.next_value::<FlexStr>()?.0,
+                        "data" => out.metas = map.next_value::<SeriesMetaDataMap>()?.0,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
 }
 
 #[cfg(test)]
@@ -591,7 +1077,14 @@ mod tests {
         assert_eq!(body["series_id"], "1,2");
         assert!(header(&meta, "X-Tt-Token").is_none());
         assert!(!header(&meta, "Cookie").unwrap().contains("sessionid"));
-        let too_many: Vec<String> = (0..21).map(|i| i.to_string()).collect();
+        for spec in [&list, &update, &hist, &meta] {
+            let mut seen = std::collections::BTreeSet::new();
+            for (k, _) in &spec.headers {
+                let lower = k.to_ascii_lowercase();
+                assert!(seen.insert(lower.clone()), "duplicate header {lower}");
+            }
+        }
+        let too_many: Vec<String> = (0..=META_BATCH).map(|i| (i + 1).to_string()).collect();
         assert!(build_series_meta_request(&device(), &too_many, 5, &mut rng()).is_err());
     }
 
@@ -632,11 +1125,36 @@ mod tests {
         assert!(rows[0].cover.starts_with("https://"));
         assert!(rows[1].cover.is_empty());
 
-        let meta = r#"{"code":0,"data":{"7710503618658454553":{"video_data":{"series_title":"初见玫瑰","series_cover":"https://p3-novel.byteimg.com/novel-pic/abc~tplv-shrink:640:0.image","episode_cnt":78,"vertical":true}},"bogus":{"video_data":{}}}}"#.as_bytes();
+        let meta = r#"{"code":0,"data":{"7710503618658454553":{"video_data":{"series_title":"初见玫瑰","series_cover":"https://p3-novel.byteimg.com/novel-pic/abc~tplv-shrink:640:0.image","episode_cnt":78,"vertical":true,"video_list":[{"vid":"1","vertical":false},{"vid":"2"}]}},"7710503618658454554":{"video_data":{"series_title":"流式测试","series_cover":"https://p3-novel.byteimg.com/novel-pic/def~tplv-shrink:640:0.image","episode_cnt":"120","video_list":[{"vid":"1","vertical":false},{"vid":"2","vertical":true}]}},"bogus":{"video_data":{}}}}"#.as_bytes();
         let metas = parse_series_meta(meta).unwrap();
-        assert_eq!(metas.len(), 1);
-        assert_eq!(metas[0].title, "初见玫瑰");
-        assert_eq!(metas[0].episode_count, 78);
-        assert_eq!(metas[0].vertical, Some(true));
+        assert_eq!(metas.len(), 2);
+        let first = metas
+            .iter()
+            .find(|m| m.series_id == "7710503618658454553")
+            .unwrap();
+        assert_eq!(first.title, "初见玫瑰");
+        assert_eq!(first.episode_count, 78);
+        assert_eq!(first.vertical, Some(true));
+        let second = metas
+            .iter()
+            .find(|m| m.series_id == "7710503618658454554")
+            .unwrap();
+        assert_eq!(second.title, "流式测试");
+        assert_eq!(second.episode_count, 120);
+        assert_eq!(second.vertical, Some(false));
+
+        // Delisted/empty batch code 101000 and null data map resolve to empty metadata.
+        assert_eq!(
+            parse_series_meta(
+                r#"{"code":101000,"data":{},"debug_info":"pack ret empty","message":"服务异常"}"#
+                    .as_bytes()
+            )
+            .unwrap(),
+            Vec::new()
+        );
+        assert_eq!(
+            parse_series_meta(br#"{"code":0,"data":null}"#).unwrap(),
+            Vec::new()
+        );
     }
 }

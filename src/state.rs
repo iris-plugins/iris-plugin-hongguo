@@ -594,8 +594,31 @@ impl PluginPersistedState {
             });
             imported.push(sid.clone());
         }
+        self.fill_favorite_meta_from_history();
         self.prune();
         imported
+    }
+
+    /// Backfills missing title / cover / episode count on favorites from already-known local
+    /// watch history so imported cloud favorites avoid unnecessary metadata fetches.
+    pub fn fill_favorite_meta_from_history(&mut self) {
+        for fav in &mut self.favorites {
+            if !fav.title.trim().is_empty() && !fav.cover.trim().is_empty() {
+                continue;
+            }
+            if let Some(hist) = self.history.iter().find(|h| h.series_id == fav.series_id) {
+                if fav.title.trim().is_empty() && !hist.title.trim().is_empty() {
+                    fav.title = hist.title.clone();
+                }
+                if fav.cover.trim().is_empty() && !hist.cover.trim().is_empty() {
+                    fav.cover = hist.cover.clone();
+                }
+                if fav.episode_count == 0 {
+                    fav.episode_count = hist.episode_count;
+                }
+                fav.normalize();
+            }
+        }
     }
 
     /// Fills missing title / cover / episode count on favorites and history from cloud metadata.
@@ -675,6 +698,7 @@ impl PluginPersistedState {
                 None => self.history.push(row),
             }
         }
+        self.fill_favorite_meta_from_history();
         self.prune();
     }
 
@@ -717,6 +741,7 @@ impl PluginPersistedState {
         }
         entry.normalize();
         self.history.insert(0, entry);
+        self.fill_favorite_meta_from_history();
         self.prune();
     }
 

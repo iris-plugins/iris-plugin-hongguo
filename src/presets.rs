@@ -325,7 +325,7 @@ mod tests {
 
         assert_eq!(manifest.id, PLUGIN_ID);
         assert_eq!(manifest.name, "红果短剧");
-        assert_eq!(manifest.version, "0.2.0");
+        assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(manifest.api_version.as_deref(), Some("0.0.1"));
         assert_eq!(manifest.protocol, 2);
         assert_eq!(manifest.abi, 2);

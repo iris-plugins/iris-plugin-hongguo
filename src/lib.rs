@@ -45,7 +45,7 @@ use crate::{
         build_check_qrconnect_request, build_get_qrcode_request, build_login_hop_request,
         build_logout_request,
         cloud::{
-            CloudError, HistoryUpload, META_BATCH, build_bookshelf_list_request,
+            CloudError, HistoryUpload, META_BATCH, UPDATE_BATCH, build_bookshelf_list_request,
             build_bookshelf_update_request, build_history_list_request,
             build_history_update_request, build_series_meta_request, parse_bookshelf_list,
             parse_cloud_ack, parse_history_list, parse_series_meta,
@@ -155,8 +155,16 @@ const FALLBACK_EPOCH_MS: u64 = 1_796_800_000_000;
 /// Longest search query sent to the catalog APIs (characters).
 const MAX_SEARCH_QUERY_CHARS: usize = 64;
 
-/// Cap on metadata batches fetched for imported favorites per sync round.
-const MAX_META_BATCHES: usize = 10;
+/// Cap on metadata batches fetched for imported favorites per sync round
+/// (`25 * META_BATCH(4) = 100 = MAX_FAVORITE_ENTRIES`).
+const MAX_META_BATCHES: usize = 25;
+
+/// Maximum concurrent cloud HTTP requests kept in flight at once so sync never hits Iris's
+/// per-plugin `ControlHttp` quota (`8`) or starves browsing / playback requests.
+const MAX_IN_FLIGHT_CLOUD_HTTP: usize = 2;
+
+/// Cap on remembered unavailable series metadata IDs in memory.
+const MAX_UNAVAILABLE_META_IDS: usize = 500;
 
 /// Shown on the account line when the stored login no longer works.
 const RELOGIN_MESSAGE: &str = "登录已失效，请重新扫码登录";
@@ -394,6 +402,23 @@ enum CloudCall {
     },
 }
 
+impl CloudCall {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::FavoritesList => "favorites_list",
+            Self::FavoritesUpdate { .. } => "favorites_update",
+            Self::HistoryList => "history_list",
+            Self::HistoryUpdate(_) => "history_update",
+            Self::SeriesMeta { .. } => "series_meta",
+        }
+    }
+
+    /// Metadata backfill is best-effort UI enrichment; a single delisted drama must not fail sync.
+    fn is_best_effort(&self) -> bool {
+        matches!(self, Self::SeriesMeta { .. })
+    }
+}
+
 /// Plugin modal the host is showing for us. Refreshes re-send the login and settings modals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ModalKind {
@@ -491,6 +516,10 @@ pub struct HongguoControlPlugin {
     cloud_round: u64,
     cloud_round_pending: usize,
     cloud_round_error: Option<String>,
+    /// Bounded queue for cloud calls waiting for a free concurrency slot.
+    pending_cloud_calls: VecDeque<(CloudCall, Option<u64>)>,
+    /// Series IDs whose metadata could not be resolved (e.g. delisted); skipped within this session.
+    unavailable_meta_ids: BTreeSet<String>,
     /// A watch-history download is in flight; resolves wait for it to pick the episode.
     history_fetch_in_flight: bool,
     last_history_fetch_ms: u64,
@@ -541,6 +570,9 @@ impl HongguoControlPlugin {
         self.view.login = None;
         self.cloud_round = self.cloud_round.wrapping_add(1);
         self.cloud_round_pending = 0;
+        self.cloud_round_error = None;
+        self.pending_cloud_calls.clear();
+        self.unavailable_meta_ids.clear();
         self.view.cloud.syncing = false;
     }
 
@@ -2019,13 +2051,16 @@ impl HongguoControlPlugin {
                 if matches!(call, CloudCall::HistoryList) {
                     self.history_fetch_done(host, cmds);
                 }
-                log_warn(cmds, "hongguo cloud: anonymous device session unavailable");
-                self.cloud_call_done(
-                    host,
-                    round,
-                    Some(CloudError::Other("device session unavailable".into())),
+                log_warn(
                     cmds,
+                    format!(
+                        "hongguo cloud ({}): anonymous device session unavailable",
+                        call.label()
+                    ),
                 );
+                let failure = (!call.is_best_effort())
+                    .then(|| CloudError::Other("device session unavailable".into()));
+                self.cloud_call_done(host, round, failure, cmds);
             }
         }
     }
@@ -2883,12 +2918,15 @@ impl HongguoControlPlugin {
                         for work in queued {
                             self.execute_device_work(host, &dev, work, cmds);
                         }
+                        self.pump_cloud_queue(host, cmds);
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        log_warn(cmds, format!("hongguo device_register: {err}"));
                         self.device_reg_cooldown_until_ms = now.saturating_add(DEVICE_COOLDOWN_MS);
                         for work in queued {
                             self.fallback_device_work_on_unavailable(host, work, cmds);
                         }
+                        self.pump_cloud_queue(host, cmds);
                     }
                 }
             }
@@ -6427,6 +6465,187 @@ mod tests {
         );
         assert!(plugin.control.view.cloud.error.is_none());
         assert!(plugin.control.persisted.last_cloud_sync_ms > 0);
+    }
+
+    #[test]
+    fn sync_round_bounds_cloud_concurrency_and_survives_unavailable_series_meta() {
+        let (mut plugin, mut host, gen0) = logged_in_plugin();
+        // 25 local unsynced favorites -> 2 FavoritesUpdate batches (20 + 5).
+        for i in 0..25u64 {
+            plugin.control.persisted.toggle_favorite(FavoriteEntry {
+                series_id: format!("{}", 1000 + i),
+                title: format!("本机剧 {i}"),
+                cover: "https://p3-novel.byteimg.com/novel-pic/local.image".into(),
+                added_at_ms: 100 + i,
+                ..Default::default()
+            });
+        }
+
+        let _ = send(&mut plugin, &mut host, gen0, action(ACT_SYNC_NOW));
+        assert_eq!(plugin.control.active_cloud_count(), 2);
+        let shelf = take_http(&mut host, "/bookshelf/video/list/");
+        let history = take_http(&mut host, "/read_history/list/");
+
+        // HistoryList includes drama 2000 so it should backfill without needing SeriesMeta.
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            history.op,
+            200,
+            vec![],
+            r#"{"code":0,"data":{"has_more":false,"data_list":[{"book_id_str":"2000","book_name":"历史已带标题","thumb_url":"https://p3-novel.byteimg.com/novel-pic/h.image","episode_cnt":30,"vid":"200001","vid_index":2,"read_timestamp_ms":1796800000000,"is_delete":false}]}}"#.as_bytes(),
+            true,
+        );
+
+        // Bookshelf returns 13 cloud dramas (2000..=2012); 2000 is filled from history,
+        // leaving 12 IDs -> 3 SeriesMeta batches of 4, plus 2 FavoritesUpdate batches = 5 calls.
+        let shelf_rows: Vec<String> = (2000..=2012)
+            .map(|id| format!(r#"{{"series_id":"{id}","collect_time":1796800000}}"#))
+            .collect();
+        let shelf_body = format!(
+            r#"{{"code":0,"message":"success","data":{{"video_shelf_info":[{}]}}}}"#,
+            shelf_rows.join(",")
+        );
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            shelf.op,
+            200,
+            vec![],
+            shelf_body.as_bytes(),
+            true,
+        );
+
+        // Never exceeds MAX_IN_FLIGHT_CLOUD_HTTP (2); high-priority FavoritesUpdate runs first.
+        assert_eq!(
+            plugin.control.active_cloud_count(),
+            MAX_IN_FLIGHT_CLOUD_HTTP
+        );
+        let upd1 = take_http(&mut host, "/bookshelf/video/update/");
+        let upd2 = take_http(&mut host, "/bookshelf/video/update/");
+        assert_eq!(count_http(&host, "/multi_video_detail/preload/"), 0);
+
+        for op in [upd1.op, upd2.op] {
+            let _ = deliver_http_response(
+                &mut plugin,
+                &mut host,
+                gen0,
+                op,
+                200,
+                vec![],
+                br#"{"code":0,"data":{}}"#,
+                true,
+            );
+            assert!(plugin.control.active_cloud_count() <= MAX_IN_FLIGHT_CLOUD_HTTP);
+        }
+
+        // Now SeriesMeta batches drain at most 2 at a time (3 batches of 4).
+        let meta1 = take_http(&mut host, "/multi_video_detail/preload/");
+        let meta2 = take_http(&mut host, "/multi_video_detail/preload/");
+        assert_eq!(
+            plugin.control.active_cloud_count(),
+            MAX_IN_FLIGHT_CLOUD_HTTP
+        );
+        // Batch 1 returns code 101000 (all delisted); batch 2 fails with HTTP 500; batch 3 succeeds.
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            meta1.op,
+            200,
+            vec![],
+            r#"{"code":101000,"data":{},"debug_info":"pack ret empty","message":"服务异常"}"#
+                .as_bytes(),
+            true,
+        );
+        let meta3 = take_http(&mut host, "/multi_video_detail/preload/");
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            meta2.op,
+            500,
+            vec![],
+            b"upstream error",
+            true,
+        );
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            meta3.op,
+            200,
+            vec![],
+            r#"{"code":0,"data":{"2009":{"video_data":{"series_title":"成功剧","series_cover":"https://p3-novel.byteimg.com/novel-pic/ok.image","episode_cnt":60,"video_list":[{"vertical":true}]}}}}"#.as_bytes(),
+            true,
+        );
+
+        assert!(!plugin.control.view.cloud.syncing);
+        assert!(
+            plugin.control.view.cloud.error.is_none(),
+            "best-effort series_meta failures must not fail the sync round"
+        );
+        assert!(plugin.control.persisted.last_cloud_sync_ms > 0);
+        let from_hist = plugin
+            .control
+            .persisted
+            .favorites
+            .iter()
+            .find(|f| f.series_id == "2000")
+            .unwrap();
+        assert_eq!(from_hist.title, "历史已带标题");
+        let resolved = plugin
+            .control
+            .persisted
+            .favorites
+            .iter()
+            .find(|f| f.series_id == "2009")
+            .unwrap();
+        assert_eq!(resolved.title, "成功剧");
+        // Delisted IDs from batch 1 are remembered so subsequent syncs skip them.
+        assert!(!plugin.control.unavailable_meta_ids.is_empty());
+    }
+
+    #[test]
+    fn sync_round_reports_concise_error_and_call_label_when_bookshelf_fails() {
+        let (mut plugin, mut host, gen0) = logged_in_plugin();
+        let _ = send(&mut plugin, &mut host, gen0, action(ACT_SYNC_NOW));
+        let shelf = take_http(&mut host, "/bookshelf/video/list/");
+        let history = take_http(&mut host, "/read_history/list/");
+
+        let cmds = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            shelf.op,
+            200,
+            vec![],
+            br#"{"code":100103,"message":"PARAM_INVALID"}"#,
+            true,
+        );
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            HostCommand::Log { message, .. }
+                if message.contains("hongguo cloud (favorites_list)")
+                    && message.contains("100103")
+        )));
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            history.op,
+            200,
+            vec![],
+            br#"{"code":0,"data":{"has_more":false,"data_list":[]}}"#,
+            true,
+        );
+        assert!(!plugin.control.view.cloud.syncing);
+        assert_eq!(
+            plugin.control.view.cloud.error.as_deref(),
+            Some("同步没有完成（服务端错误 100103），请稍后重试")
+        );
     }
 
     #[test]
