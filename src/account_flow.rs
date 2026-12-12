@@ -1006,6 +1006,11 @@ fn response_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'
 
 /// Formats a concise, safe user-facing sync failure hint without exposing URLs or credentials.
 fn format_sync_error(detail: &str) -> String {
+    match detail {
+        "cloud error 100103" => return "同步请求参数被拒绝（100103），请检查红果插件更新".into(),
+        "cloud error 101000" => return "红果服务暂时不可用（101000），请稍后再同步".into(),
+        _ => {}
+    }
     if detail.contains("Timeout") {
         return "同步没有完成（请求超时），请稍后重试".to_string();
     }
