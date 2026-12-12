@@ -30,7 +30,7 @@ pub const CODE_NOT_LOGGED_IN: i64 = 101_144;
 /// Server code returned by `multi_video_detail/preload/v1` when every requested series is
 /// delisted or unavailable (`debug_info: "pack ret empty"`).
 const CODE_SERIES_META_EMPTY: i64 = 101_000;
-const MAX_CLOUD_ROWS: usize = 200;
+pub(crate) const MAX_CLOUD_ROWS: usize = 200;
 
 /// Why a cloud call failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -419,7 +419,7 @@ fn to_ms(ts: u64) -> u64 {
 
 /// Checks the App `{code, message, data}` envelope and returns `data`.
 fn cloud_data(body: &[u8]) -> Result<Value, CloudError> {
-    let root: Value = serde_json::from_slice(body)
+    let mut root: Value = serde_json::from_slice(body)
         .map_err(|e| CloudError::Other(format!("cloud invalid JSON: {e}")))?;
     let code = json_i64(root.get("code")).unwrap_or(-1);
     if code == CODE_NOT_LOGGED_IN {
@@ -429,7 +429,7 @@ fn cloud_data(body: &[u8]) -> Result<Value, CloudError> {
         // Server messages can echo request values. Only pass the numeric code to logs.
         return Err(CloudError::Other(format!("cloud error {code}")));
     }
-    Ok(root.get("data").cloned().unwrap_or(Value::Null))
+    Ok(root.get_mut("data").map(Value::take).unwrap_or(Value::Null))
 }
 
 /// Parses a write acknowledgement.
@@ -437,24 +437,28 @@ pub fn parse_cloud_ack(body: &[u8]) -> Result<(), CloudError> {
     cloud_data(body).map(|_| ())
 }
 
+// A bookshelf read drives subsequent writes. Only an explicit empty list or null
+// may stand for zero rows, never an absent key or a different response shape.
+fn cloud_rows<'a>(data: &'a Value, key: &str) -> Result<&'a [Value], CloudError> {
+    match data.get(key) {
+        Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(rows)) if rows.len() <= MAX_CLOUD_ROWS => Ok(rows),
+        Some(Value::Array(_)) => Err(CloudError::Other(format!("oversized cloud list: {key}"))),
+        _ => Err(CloudError::Other(format!("invalid cloud list: {key}"))),
+    }
+}
+
 /// Parses the bookshelf into `(series_id, collected_at_ms)`, newest first.
 pub fn parse_bookshelf_list(body: &[u8]) -> Result<Vec<(String, u64)>, CloudError> {
     let data = cloud_data(body)?;
-    let mut out: Vec<(String, u64)> = data
-        .get("video_shelf_info")
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .take(MAX_CLOUD_ROWS)
-                .filter_map(|row| {
-                    let sid =
-                        json_id(row.get("series_id")).or_else(|| json_id(row.get("book_id")))?;
-                    let at = to_ms(json_u64(row.get("collect_time")).unwrap_or(0));
-                    Some((sid, at))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut out = Vec::new();
+    for row in cloud_rows(&data, "video_shelf_info")? {
+        let sid = json_id(row.get("series_id"))
+            .or_else(|| json_id(row.get("book_id")))
+            .ok_or_else(|| CloudError::Other("invalid cloud list: bookshelf row".into()))?;
+        let at = to_ms(json_u64(row.get("collect_time")).unwrap_or(0));
+        out.push((sid, at));
+    }
     out.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
     let mut seen = std::collections::BTreeSet::new();
     out.retain(|(sid, _)| seen.insert(sid.clone()));
@@ -464,24 +468,19 @@ pub fn parse_bookshelf_list(body: &[u8]) -> Result<Vec<(String, u64)>, CloudErro
 /// Parses the first history page into local history rows (deleted rows skipped).
 pub fn parse_history_list(body: &[u8]) -> Result<Vec<HistoryEntry>, CloudError> {
     let data = cloud_data(body)?;
-    let rows = data
-        .get("data_list")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    Ok(rows
+    cloud_rows(&data, "data_list")?
         .iter()
-        .take(MAX_CLOUD_ROWS)
         .filter(|row| {
             !row.get("is_delete")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
         })
-        .filter_map(|row| {
-            let series_id =
-                json_id(row.get("book_id_str")).or_else(|| json_id(row.get("book_id")))?;
+        .map(|row| {
+            let series_id = json_id(row.get("book_id_str"))
+                .or_else(|| json_id(row.get("book_id")))
+                .ok_or_else(|| CloudError::Other("invalid cloud list: history row".into()))?;
             let index = json_u64(row.get("vid_index")).unwrap_or(0).min(100_000) as u32;
-            Some(HistoryEntry {
+            Ok(HistoryEntry {
                 series_id,
                 title: json_text(row, &["book_name", "series_title"]),
                 cover: clean_cover(&json_text(row, &["thumb_url", "cover"])),
@@ -502,28 +501,33 @@ pub fn parse_history_list(body: &[u8]) -> Result<Vec<HistoryEntry>, CloudError> 
                 album_id: json_id(row.get("related_album_id")),
             })
         })
-        .collect())
+        .collect()
 }
 
 /// Parses batch series metadata keyed by series id using a streaming deserializer that skips
 /// `video_list` episode payloads and other unused fields to stay well within Wasm memory/CPU
 /// budgets even for 1000-episode dramas.
 pub fn parse_series_meta(body: &[u8]) -> Result<Vec<SeriesMeta>, String> {
+    // Serde's type diagnostics can contain raw values returned by the server.
     let env: SeriesMetaEnvelope =
-        serde_json::from_slice(body).map_err(|e| format!("cloud invalid JSON: {e}"))?;
+        serde_json::from_slice(body).map_err(|_| "invalid cloud metadata".to_string())?;
     let code = env.code.unwrap_or(-1);
     if code == CODE_NOT_LOGGED_IN {
         return Err(CloudError::NotLoggedIn.to_string());
     }
     // Upstream returns code 101000 ("pack ret empty") when every series ID in the batch is
     // delisted or unavailable; treat that as an empty metadata result instead of failing sync.
-    if code == CODE_SERIES_META_EMPTY && env.empty_batch && env.metas.is_empty() {
+    if code == CODE_SERIES_META_EMPTY
+        && env.empty_batch
+        && env.metas.as_ref().is_none_or(Vec::is_empty)
+    {
         return Ok(Vec::new());
     }
     if code != 0 {
         return Err(format!("cloud error {code}"));
     }
-    Ok(env.metas)
+    env.metas
+        .ok_or_else(|| "missing cloud metadata".to_string())
 }
 
 #[derive(Default)]
@@ -874,12 +878,17 @@ impl<'de> serde::Deserialize<'de> for RawSeriesEntry {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut video_data = None;
+                let mut unknown_keys = false;
                 while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
                     if key == "video_data" {
                         video_data = map.next_value::<Option<RawVideoDataMeta>>()?;
                     } else {
+                        unknown_keys = true;
                         map.next_value::<IgnoredAny>()?;
                     }
+                }
+                if unknown_keys && video_data.is_none() {
+                    return Err(de::Error::custom("missing series video data"));
                 }
                 Ok(RawSeriesEntry { video_data })
             }
@@ -890,7 +899,9 @@ impl<'de> serde::Deserialize<'de> for RawSeriesEntry {
                 Ok(RawSeriesEntry { video_data: None })
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom("invalid series metadata entry"));
+                }
                 Ok(RawSeriesEntry { video_data: None })
             }
         }
@@ -910,8 +921,10 @@ impl<'de> serde::Deserialize<'de> for SeriesMetaDataMap {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut out = Vec::new();
+                let mut unknown_keys = false;
                 while let Some(sid) = map.next_key::<String>()? {
                     if !is_numeric_id(&sid) {
+                        unknown_keys = true;
                         map.next_value::<IgnoredAny>()?;
                         continue;
                     }
@@ -939,6 +952,9 @@ impl<'de> serde::Deserialize<'de> for SeriesMetaDataMap {
                         });
                     }
                 }
+                if unknown_keys && out.is_empty() {
+                    return Err(de::Error::custom("missing series metadata entries"));
+                }
                 Ok(SeriesMetaDataMap(out))
             }
             fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
@@ -948,7 +964,9 @@ impl<'de> serde::Deserialize<'de> for SeriesMetaDataMap {
                 Ok(SeriesMetaDataMap(Vec::new()))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom("invalid series metadata map"));
+                }
                 Ok(SeriesMetaDataMap(Vec::new()))
             }
         }
@@ -960,7 +978,7 @@ impl<'de> serde::Deserialize<'de> for SeriesMetaDataMap {
 struct SeriesMetaEnvelope {
     code: Option<i64>,
     empty_batch: bool,
-    metas: Vec<SeriesMeta>,
+    metas: Option<Vec<SeriesMeta>>,
 }
 
 impl<'de> serde::Deserialize<'de> for SeriesMetaEnvelope {
@@ -980,7 +998,7 @@ impl<'de> serde::Deserialize<'de> for SeriesMetaEnvelope {
                             out.empty_batch =
                                 map.next_value::<FlexStr>()?.0.as_deref() == Some("pack ret empty");
                         }
-                        "data" => out.metas = map.next_value::<SeriesMetaDataMap>()?.0,
+                        "data" => out.metas = Some(map.next_value::<SeriesMetaDataMap>()?.0),
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
@@ -1108,6 +1126,64 @@ mod tests {
         }
         let too_many: Vec<String> = (0..=META_BATCH).map(|i| (i + 1).to_string()).collect();
         assert!(build_series_meta_request(&device(), &too_many, 5, &mut rng()).is_err());
+    }
+
+    #[test]
+    fn cloud_lists_require_a_known_shape_but_accept_empty_rows() {
+        for empty in ["[]", "null"] {
+            let catalog = format!(r#"{{"code":0,"data":{{"video_shelf_info":{empty}}}}}"#);
+            let history = format!(r#"{{"code":0,"data":{{"data_list":{empty}}}}}"#);
+            assert!(parse_bookshelf_list(catalog.as_bytes()).unwrap().is_empty());
+            assert!(parse_history_list(history.as_bytes()).unwrap().is_empty());
+        }
+        for malformed in [
+            r#"{"code":0}"#,
+            r#"{"code":0,"data":{}}"#,
+            r#"{"code":0,"data":{"video_shelf_info":"private","data_list":{}}}"#,
+            r#"{"code":0,"data":{"video_shelf_info":[42],"data_list":[false]}}"#,
+        ] {
+            assert!(parse_bookshelf_list(malformed.as_bytes()).is_err());
+            assert!(parse_history_list(malformed.as_bytes()).is_err());
+        }
+        assert_eq!(parse_cloud_ack(br#"{"code":0}"#), Ok(()));
+    }
+
+    #[test]
+    fn cloud_list_limit_rejects_partial_merges_before_row_filtering() {
+        for count in [MAX_CLOUD_ROWS, MAX_CLOUD_ROWS + 1] {
+            let rows: Vec<_> = (1..=count).map(|id| json!({"book_id": id})).collect();
+            let body = serde_json::to_vec(&json!({
+                "code": 0,
+                "data": {"video_shelf_info": rows, "data_list": rows},
+            }))
+            .unwrap();
+            if count == MAX_CLOUD_ROWS {
+                assert_eq!(parse_bookshelf_list(&body).unwrap().len(), count);
+                assert_eq!(parse_history_list(&body).unwrap().len(), count);
+            } else {
+                assert!(parse_bookshelf_list(&body).is_err());
+                assert!(parse_history_list(&body).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn cloud_metadata_does_not_treat_unexpected_payloads_as_delisted() {
+        for empty in ["{}", "[]", "null"] {
+            let body = format!(r#"{{"code":0,"data":{empty}}}"#);
+            assert!(parse_series_meta(body.as_bytes()).unwrap().is_empty());
+        }
+        for malformed in [
+            r#"{"code":0}"#,
+            r#"{"code":0,"data":[{"series_id":"42"}]}"#,
+            r#"{"code":0,"data":{"unexpected":"private"}}"#,
+            r#"{"code":0,"data":{"42":{"unexpected":"private"}}}"#,
+            r#"{"code":0,"data":{"42":["private"]}}"#,
+            r#"{"code":0,"data":"private"}"#,
+        ] {
+            let error = parse_series_meta(malformed.as_bytes()).unwrap_err();
+            assert!(!error.contains("private"));
+        }
     }
 
     #[test]

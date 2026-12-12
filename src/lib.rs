@@ -7120,6 +7120,188 @@ mod tests {
     }
 
     #[test]
+    fn invalid_cloud_shelf_preserves_local_changes_without_uploading() {
+        let mut rows: Vec<_> = (1..=account::cloud::MAX_CLOUD_ROWS)
+            .map(|id| json!({"series_id": id}))
+            .collect();
+        // Truncating would hide the already present local favorite and upload it again.
+        rows.push(json!({"series_id": "1001"}));
+        for (payload, hint) in [
+            (json!("private"), "列表格式异常"),
+            (json!(rows), "条数超过"),
+        ] {
+            let (mut plugin, mut host, gen0) = logged_in_plugin();
+            plugin.control.persisted.last_cloud_sync_ms = 123;
+            plugin.control.persisted.toggle_favorite(FavoriteEntry {
+                series_id: "1001".into(),
+                title: "本机收藏".into(),
+                ..Default::default()
+            });
+            plugin.control.persisted.remember_unfavorite("1002");
+            let _ = send(&mut plugin, &mut host, gen0, action(ACT_SYNC_NOW));
+            let shelf = take_http(&mut host, "/bookshelf/video/list/");
+            let history = take_http(&mut host, "/read_history/list/");
+            let body = serde_json::to_vec(&json!({
+                "code": 0, "data": {"video_shelf_info": payload},
+            }))
+            .unwrap();
+            let cmds = deliver_http_response(
+                &mut plugin,
+                &mut host,
+                gen0,
+                shelf.op,
+                200,
+                vec![],
+                &body,
+                true,
+            );
+            assert!(!cmds.iter().any(
+                |c| matches!(c, HostCommand::Log { message, .. } if message.contains("private"))
+            ));
+            let _ = deliver_http_response(
+                &mut plugin,
+                &mut host,
+                gen0,
+                history.op,
+                200,
+                vec![],
+                br#"{"code":0,"data":{"data_list":[]}}"#,
+                true,
+            );
+            assert_eq!(count_http(&host, "/bookshelf/video/update/"), 0);
+            assert_eq!(count_http(&host, "/multi_video_detail/preload/"), 0);
+            assert_eq!(plugin.control.persisted.favorites.len(), 1);
+            assert_eq!(plugin.control.persisted.unsynced_favorites(), ["1001"]);
+            assert_eq!(plugin.control.persisted.pending_unfavorites, ["1002"]);
+            assert!(!plugin.control.view.cloud.syncing);
+            assert!(
+                plugin
+                    .control
+                    .view
+                    .cloud
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains(hint)
+            );
+            assert_eq!(plugin.control.persisted.last_cloud_sync_ms, 123);
+        }
+    }
+
+    #[test]
+    fn malformed_cloud_history_does_not_undo_valid_shelf_sync_or_mark_the_round_successful() {
+        for history_first in [true, false] {
+            let (mut plugin, mut host, gen0) = logged_in_plugin();
+            plugin.control.persisted.last_cloud_sync_ms = 123;
+            plugin.control.persisted.toggle_favorite(FavoriteEntry {
+                series_id: "1001".into(),
+                title: "本机收藏".into(),
+                cover: "https://p3-novel.byteimg.com/novel-pic/local.image".into(),
+                ..Default::default()
+            });
+            plugin.control.persisted.record_watch(HistoryEntry {
+                series_id: "1001".into(),
+                last_position_ms: 2345,
+                ..Default::default()
+            });
+            let _ = send(&mut plugin, &mut host, gen0, action(ACT_SYNC_NOW));
+            let mut replies = [
+                (
+                    "/bookshelf/video/list/",
+                    r#"{"code":0,"data":{"video_shelf_info":[]}}"#,
+                ),
+                (
+                    "/read_history/list/",
+                    r#"{"code":0,"data":{"data_list":{}}}"#,
+                ),
+            ];
+            if history_first {
+                replies.reverse();
+            }
+            for (path, body) in replies {
+                let call = take_http(&mut host, path);
+                let _ = deliver_http_response(
+                    &mut plugin,
+                    &mut host,
+                    gen0,
+                    call.op,
+                    200,
+                    vec![],
+                    body.as_bytes(),
+                    true,
+                );
+            }
+            let update = take_http(&mut host, "/bookshelf/video/update/");
+            assert!(update.body.unwrap().contains(r#""book_id":"1001""#));
+            assert!(plugin.control.view.cloud.syncing);
+            let _ = deliver_http_response(
+                &mut plugin,
+                &mut host,
+                gen0,
+                update.op,
+                200,
+                vec![],
+                br#"{"code":0}"#,
+                true,
+            );
+            assert!(plugin.control.persisted.favorites[0].synced);
+            assert_eq!(
+                plugin
+                    .control
+                    .persisted
+                    .history_for("1001")
+                    .unwrap()
+                    .last_position_ms,
+                2345
+            );
+            assert!(!plugin.control.view.cloud.syncing);
+            assert_eq!(
+                plugin.control.view.cloud.error.as_deref(),
+                Some("同步没有完成（红果返回的列表格式异常），请稍后重试")
+            );
+            assert_eq!(plugin.control.persisted.last_cloud_sync_ms, 123);
+        }
+    }
+
+    #[test]
+    fn malformed_cloud_metadata_can_be_retried_next_sync() {
+        let (mut plugin, mut host, gen0) = logged_in_plugin();
+        for meta in [
+            r#"{"code":0,"data":[{"series_id":"42"}]}"#,
+            r#"{"code":0,"data":{"42":{"video_data":{"series_title":"Recovered"}}}}"#,
+        ] {
+            let _ = send(&mut plugin, &mut host, gen0, action(ACT_SYNC_NOW));
+            for (path, body) in [
+                (
+                    "/read_history/list/",
+                    r#"{"code":0,"data":{"data_list":[]}}"#,
+                ),
+                (
+                    "/bookshelf/video/list/",
+                    r#"{"code":0,"data":{"video_shelf_info":[{"series_id":"42"}]}}"#,
+                ),
+                ("/multi_video_detail/preload/", meta),
+            ] {
+                let call = take_http(&mut host, path);
+                let _ = deliver_http_response(
+                    &mut plugin,
+                    &mut host,
+                    gen0,
+                    call.op,
+                    200,
+                    vec![],
+                    body.as_bytes(),
+                    true,
+                );
+            }
+            assert!(!plugin.control.view.cloud.syncing);
+            assert!(plugin.control.view.cloud.error.is_none());
+            assert!(!plugin.control.unavailable_meta_ids.contains("42"));
+        }
+        assert_eq!(plugin.control.persisted.favorites[0].title, "Recovered");
+    }
+
+    #[test]
     fn sync_round_reports_concise_error_and_call_label_when_bookshelf_fails() {
         for (code, hint) in [
             (100103, "同步请求参数被拒绝（100103），请检查红果插件更新"),
