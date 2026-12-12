@@ -7054,7 +7054,7 @@ mod tests {
             plugin.control.active_cloud_count(),
             MAX_IN_FLIGHT_CLOUD_HTTP
         );
-        // Batch 1 returns code 101000 (all delisted); batch 2 fails with HTTP 500; batch 3 succeeds.
+        // The same code identifies both an explicitly empty batch and a temporary failure.
         let _ = deliver_http_response(
             &mut plugin,
             &mut host,
@@ -7067,15 +7067,21 @@ mod tests {
             true,
         );
         let meta3 = take_http(&mut host, "/multi_video_detail/preload/");
+        let delisted = plugin.control.unavailable_meta_ids.clone();
+        assert_eq!(delisted.len(), META_BATCH);
         let _ = deliver_http_response(
             &mut plugin,
             &mut host,
             gen0,
             meta2.op,
-            500,
+            200,
             vec![],
-            b"upstream error",
+            br#"{"code":101000,"data":{},"message":"service unavailable"}"#,
             true,
+        );
+        assert_eq!(
+            plugin.control.unavailable_meta_ids, delisted,
+            "the temporary failure must leave the whole second batch retryable"
         );
         let _ = deliver_http_response(
             &mut plugin,
@@ -7110,48 +7116,52 @@ mod tests {
             .find(|f| f.series_id == "2009")
             .unwrap();
         assert_eq!(resolved.title, "成功剧");
-        // Delisted IDs from batch 1 are remembered so subsequent syncs skip them.
-        assert!(!plugin.control.unavailable_meta_ids.is_empty());
+        assert!(delisted.is_subset(&plugin.control.unavailable_meta_ids));
     }
 
     #[test]
     fn sync_round_reports_concise_error_and_call_label_when_bookshelf_fails() {
-        let (mut plugin, mut host, gen0) = logged_in_plugin();
-        let _ = send(&mut plugin, &mut host, gen0, action(ACT_SYNC_NOW));
-        let shelf = take_http(&mut host, "/bookshelf/video/list/");
-        let history = take_http(&mut host, "/read_history/list/");
-
-        let cmds = deliver_http_response(
-            &mut plugin,
-            &mut host,
-            gen0,
-            shelf.op,
-            200,
-            vec![],
-            br#"{"code":100103,"message":"PARAM_INVALID"}"#,
-            true,
-        );
-        assert!(cmds.iter().any(|c| matches!(
+        for (code, hint) in [
+            (100103, "同步请求参数被拒绝（100103），请检查红果插件更新"),
+            (101000, "红果服务暂时不可用（101000），请稍后再同步"),
+        ] {
+            let (mut plugin, mut host, gen0) = logged_in_plugin();
+            let previous_sync = plugin.control.persisted.last_cloud_sync_ms;
+            let _ = send(&mut plugin, &mut host, gen0, action(ACT_SYNC_NOW));
+            let shelf = take_http(&mut host, "/bookshelf/video/list/");
+            let history = take_http(&mut host, "/read_history/list/");
+            let body =
+                serde_json::json!({"code":code, "message":"private server diagnostic"}).to_string();
+            let cmds = deliver_http_response(
+                &mut plugin,
+                &mut host,
+                gen0,
+                shelf.op,
+                200,
+                vec![],
+                body.as_bytes(),
+                true,
+            );
+            assert!(cmds.iter().any(|c| matches!(
             c,
             HostCommand::Log { message, .. }
                 if message.contains("hongguo cloud (favorites_list)")
-                    && message.contains("100103")
+                    && message.contains(&code.to_string()) && !message.contains("private server diagnostic")
         )));
-        let _ = deliver_http_response(
-            &mut plugin,
-            &mut host,
-            gen0,
-            history.op,
-            200,
-            vec![],
-            br#"{"code":0,"data":{"has_more":false,"data_list":[]}}"#,
-            true,
-        );
-        assert!(!plugin.control.view.cloud.syncing);
-        assert_eq!(
-            plugin.control.view.cloud.error.as_deref(),
-            Some("同步没有完成（服务端错误 100103），请稍后重试")
-        );
+            let _ = deliver_http_response(
+                &mut plugin,
+                &mut host,
+                gen0,
+                history.op,
+                200,
+                vec![],
+                br#"{"code":0,"data":{"has_more":false,"data_list":[]}}"#,
+                true,
+            );
+            assert!(!plugin.control.view.cloud.syncing);
+            assert_eq!(plugin.control.view.cloud.error.as_deref(), Some(hint));
+            assert_eq!(plugin.control.persisted.last_cloud_sync_ms, previous_sync);
+        }
     }
 
     #[test]
