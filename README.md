@@ -2,13 +2,13 @@
 
 # 红果短剧 · Iris 专用刷剧插件 (`iris-plugin-hongguo`)
 
-面向 **Iris Media Player (`v0.0.24+`，Protocol v2 / ABI v2)** 打造的红果短剧专用追剧 Wasm 插件：纯 Rust 编译至 `wasm32-unknown-unknown`（零 WASI、零外部进程依赖），无需 VIP，开箱支持在 Iris 浏览页按推荐 / 榜单 / 分类 / 收藏 / 历史挑剧、全集 1080p 加密 MP4 边下边解、无边框暗夜追剧界面、竖屏 9:16 / 横屏 16:9 / 沉浸置顶三套工作区预设与顶部非遮挡定时弹幕；登录可选，扫码登录后收藏和观看记录与手机上的红果短剧互通。
+面向 **Iris Media Player（`v0.0.41+`，Protocol v2 / ABI v2，插件接口 `0.0.2`；v0.0.40 及更早请用 [v0.3.0](https://github.com/iris-plugins/iris-plugin-hongguo/releases/tag/v0.3.0)）** 打造的红果短剧专用追剧 Wasm 插件：纯 Rust 编译至 `wasm32-unknown-unknown`（零 WASI、零外部进程依赖），无需 VIP，开箱支持在 Iris 浏览页按推荐 / 榜单 / 分类 / 收藏 / 历史挑剧、全集 1080p 加密 MP4 边下边解、无边框暗夜追剧界面、竖屏 9:16 / 横屏 16:9 / 沉浸置顶三套工作区预设与顶部非遮挡定时弹幕；登录可选，扫码登录后收藏和观看记录与手机上的红果短剧互通。
 
 ---
 
 ## 核心特性
 
-- **极简无边框「红果暗夜极简」主题**：深曜石底色（`#090A0E`）搭配红果珊瑚红强调色（`#FF4D5A` / `#FF6B76`），隐藏标题栏、零分割线（`hide_dividers: true`）、视口拖拽移动窗口、底缘悬浮控制条（`bottom_hover`）。
+- **极简无边框「红果暗夜极简」主题**：深曜石底色（`#090A0E`）搭配红果珊瑚红强调色（`#FF4D5A` / `#FF6B76`），零分割线（`hide_dividers: true`）；三套预设切到无边框窗口（`window_frame: frameless`）与悬浮控制栏（`dock_style: floating`）。
 - **三套专用刷剧工作区预设**：一键切入竖屏 9:16、横屏 16:9 或纯享沉浸置顶模式；播放中检测到横/竖屏与当前预设不匹配时，侧栏直接给出「一键切换」提示；点击**退回默认**即可完整恢复 Iris 原生本地视频播放界面（不污染 `settings.conf`）。
 - **全集加密 MP4 流式解密 (`StreamSource::RandomAccess`)**：通过匿名设备注册 + v5 签名拉取完整剧集列表与直链，自动避开 libmpv 不支持的 `bytevc2` 私有编码（优先选择 `h264` / `hevc` 高清流；某一集只有 `bytevc2` 时会直接提示这一集暂时放不了），在 `StreamStore` 中按 Range 分片完成 `moov` 快启重排与 AES-128-CTR 实时解密，全程常驻内存仅 1–2 MiB。
 - **适配 Iris 两页侧栏（需要带「播放列表 / 浏览」两页侧栏的 Iris 版本）**：
@@ -41,7 +41,7 @@
 
 ### 方式一：在 Iris 内通过 GitHub 仓库安装（推荐）
 
-1. 打开 **Iris Media Player (`v0.0.24+`)**，进入 **设置 → 插件 → 发现 → 手动安装 → GitHub 仓库…**。
+1. 打开 **Iris Media Player（`v0.0.41+`）**，进入 **设置 → 插件 → 发现 → 手动安装 → GitHub 仓库…**。
 2. 输入 `iris-plugins/iris-plugin-hongguo`，Iris 会自动校验 Release 的 `SHA256SUMS` 并弹出权限审阅确认安装。
 3. 在侧栏 **浏览** 页的「位置」里点 **红果短剧**，或通过 Iris 工作区预设选择器切换到 **红果竖屏刷剧 9:16** 即可开始刷剧。
 

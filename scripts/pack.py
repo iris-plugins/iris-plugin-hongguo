@@ -132,7 +132,7 @@ def validate_manifest(manifest: dict) -> None:
     if entry is None and not (manifest.get("theme") or manifest.get("preset") or manifest.get("presets")):
         raise ValueError("declarative manifest (entry: null) must define 'theme' or 'preset'")
     if "chrome" in manifest:
-        raise ValueError("manifest 'chrome' field has been retired; use theme.preferred_chrome_style")
+        raise ValueError("manifest 'chrome' field has been retired; use preset.layout.window_frame / dock_style")
     permissions = manifest.get("permissions", [])
     if not isinstance(permissions, list) or not all(isinstance(p, str) for p in permissions):
         raise ValueError("manifest 'permissions' must be a list of capability strings")

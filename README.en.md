@@ -2,11 +2,11 @@
 
 # Hongguo Short Drama Plugin (`hongguo.drama` · Protocol 2 / ABI 2)
 
-A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player](https://github.com/Alpenl/iris) (`v0.0.27+`, Plugin API `0.0.1`; recommended with the two-page `Playlist / Browse` sidebar in `v0.0.29+`). Compiled in pure Rust to `wasm32-unknown-unknown` with zero WASI and zero external processes, it brings native browse tabs, streaming encrypted MP4 playback, binge-watching presets, multi-season linking, optional QR account sync, and top timed danmaku.
+A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player](https://github.com/Alpenl/iris) (`v0.0.41+`, Plugin API `0.0.2`; for Iris `v0.0.40` and earlier use [v0.3.0](https://github.com/iris-plugins/iris-plugin-hongguo/releases/tag/v0.3.0)). Compiled in pure Rust to `wasm32-unknown-unknown` with zero WASI and zero external processes, it brings native browse tabs, streaming encrypted MP4 playback, binge-watching presets, multi-season linking, optional QR account sync, and top timed danmaku.
 
 ## Features
 
-- **Borderless Dark Theme (`红果暗夜极简`)**: Obsidian background (`#090A0E`) with coral-red accents (`#FF4D5A` / `#FF6B76`), hidden titlebar, divider-free layout, viewport drag-to-move, and bottom-hover playback dock.
+- **Borderless Dark Theme (`红果暗夜极简`)**: Obsidian background (`#090A0E`) with coral-red accents (`#FF4D5A` / `#FF6B76`), divider-free layout; the three presets switch to a frameless window (`window_frame: frameless`) with floating controls (`dock_style: floating`).
 - **Three Binge-Watching Workspace Presets**: Portrait `9:16` (`binge-portrait`), Landscape `16:9` (`binge-landscape`), and Always-on-Top Immersive (`binge-immerse`) with `exclusive_sidebar: true` so the sidebar stays focused on Hongguo until you exit the preset.
 - **Streaming Encrypted MP4 Decryption (`StreamSource::RandomAccess`)**: Uses anonymous device registration and v5 signed API requests to fetch complete episode catalogs and direct streams, automatically skipping unsupported `bytevc2` tracks in favor of `h264`/`hevc`, and performing `moov` faststart remuxing + AES-128-CTR decryption on demand inside ~1–2 MiB of memory.
 - **Two-Page Sidebar Integration (`Playlist / Browse`)**:
@@ -47,7 +47,7 @@ A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player]
 
 ## Compatibility & Verified Platforms
 
-- **Iris version**: Protocol 2 / ABI 2, Plugin API `0.0.1` (`Iris v0.0.27+`; best with `v0.0.29+` / `v0.0.30+`).
+- **Iris version**: Protocol 2 / ABI 2, Plugin API `0.0.2` (`Iris v0.0.41+`).
 - **Verified platforms**: Unit tests, Clippy (native + `wasm32-unknown-unknown`), manifest validation, and reproducible Wasm packaging verified on macOS, Windows, and Linux CI (`ubuntu-24.04`).
 
 ## Local Development & Reproducible Packaging
