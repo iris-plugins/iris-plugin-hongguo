@@ -129,10 +129,10 @@ def validate_manifest(manifest: dict) -> None:
     entry = manifest.get("entry")
     if entry is not None and entry != "plugin.wasm":
         raise ValueError(f"manifest 'entry' must be null or 'plugin.wasm', got {entry!r}")
-    if entry is None and not (manifest.get("theme") or manifest.get("preset") or manifest.get("presets")):
+    if entry is None and not (manifest.get("theme") or manifest.get("preset")):
         raise ValueError("declarative manifest (entry: null) must define 'theme' or 'preset'")
     if "chrome" in manifest:
-        raise ValueError("manifest 'chrome' field has been retired; use theme.preferred_chrome_style")
+        raise ValueError("manifest 'chrome' field has been retired")
     permissions = manifest.get("permissions", [])
     if not isinstance(permissions, list) or not all(isinstance(p, str) for p in permissions):
         raise ValueError("manifest 'permissions' must be a list of capability strings")

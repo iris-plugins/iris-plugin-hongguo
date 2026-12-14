@@ -242,6 +242,7 @@ fn account_section(persisted: &PluginPersistedState, view: &UiViewState) -> Sect
             status_label(status, alert),
         ],
         gap: Some(2.0),
+        visible_when: None,
     });
     let action = if view.cloud.relogin {
         tip(
@@ -499,6 +500,7 @@ pub fn build_login_modal(login: &LoginView) -> PluginModal {
             ],
             gap: Some(8.0),
             wrap: false,
+            visible_when: None,
         })
         .build()
 }
@@ -766,6 +768,7 @@ fn styled_label(
         color,
         size,
         bold,
+        visible_when: None,
     }
 }
 
@@ -782,6 +785,7 @@ fn note(children: Vec<Widget>) -> Widget {
     Widget::Column {
         children,
         gap: Some(4.0),
+        visible_when: None,
     }
 }
 
@@ -1109,7 +1113,7 @@ mod tests {
                         assert_button_spec(sec);
                     }
                 }
-                Widget::Row { children, gap, .. } | Widget::Column { children, gap } => {
+                Widget::Row { children, gap, .. } | Widget::Column { children, gap, .. } => {
                     if let Some(gap) = gap {
                         assert!((0.0..=64.0).contains(gap));
                     }

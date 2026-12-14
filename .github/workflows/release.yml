@@ -130,7 +130,7 @@ jobs:
               "",
               "### 兼容与沙箱信息",
               f"- **插件 ID**: `{manifest['id']}`",
-              f"- **协议 / ABI**: Protocol `{manifest['protocol']}` / ABI `{manifest['abi']}`（适配 Iris `v0.0.24+`，独占侧栏需 `v0.0.26+`）",
+              f"- **协议 / ABI / API**: Protocol `{manifest['protocol']}` / ABI `{manifest['abi']}` / API `{manifest['api_version']}`（适配 Iris `v0.0.41+`）",
               f"- **申请权限**: {perms}",
               "",
               "### 安装方式",

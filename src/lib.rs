@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use iris_plugin_sdk::{
     api::{
-        SidebarTab,
+        SidebarTab, SourceErrorKind,
         v2::{
             ErrorCode, Generation, HostCommand, HostEvent, Id, LogLevel, Role,
             enhance::OverlayWindow,
@@ -840,7 +840,7 @@ impl HongguoControlPlugin {
                 }
                 self.handle_user_command(host, win, &id, value.as_deref(), cmds);
             }
-            HostEvent::ModalSubmit { id, values } => {
+            HostEvent::ModalSubmit { id, values, .. } => {
                 self.handle_modal_submit(host, win, &id, &values, cmds);
             }
             HostEvent::ModalCancel { id } => {
@@ -956,10 +956,10 @@ impl HongguoControlPlugin {
             CMD_TOGGLE_DRAWER => {
                 let next_open = !win.sidebar_open;
                 win.sidebar_open = next_open;
-                win.sidebar_mode = Some(SidebarTab::Plugins);
+                win.sidebar_mode = Some(SidebarTab::Browse);
                 cmds.push(playback::focus_sidebar(
                     Some(next_open),
-                    Some(SidebarTab::Plugins),
+                    Some(SidebarTab::Browse),
                 ));
             }
             ACT_OPEN_EPISODES => {
@@ -1259,7 +1259,7 @@ impl HongguoControlPlugin {
                 self.view.active_tab = NavTab::Search;
                 cmds.push(HostCommand::FocusSidebar {
                     open: Some(true),
-                    mode: Some(iris_plugin_sdk::api::SidebarTab::Plugins),
+                    mode: Some(iris_plugin_sdk::api::SidebarTab::Browse),
                 });
                 cmds.push(HostCommand::OpenSourceFolder {
                     source_id: SOURCE_ID.to_string(),
@@ -1380,10 +1380,10 @@ impl HongguoControlPlugin {
 
     fn focus_plugin_sidebar(&self, win: &mut WindowCtx, cmds: &mut Vec<HostCommand>) {
         win.sidebar_open = true;
-        win.sidebar_mode = Some(SidebarTab::Plugins);
+        win.sidebar_mode = Some(SidebarTab::Browse);
         cmds.push(playback::focus_sidebar(
             Some(true),
-            Some(SidebarTab::Plugins),
+            Some(SidebarTab::Browse),
         ));
     }
 
@@ -4588,6 +4588,8 @@ fn source_error(request_id: Id, message: impl Into<String>) -> HostCommand {
     HostCommand::SourceError {
         request_id,
         message: message.into(),
+        kind: SourceErrorKind::Network,
+        focus_field: None,
     }
 }
 
@@ -5045,7 +5047,7 @@ mod tests {
             c,
             HostCommand::FocusSidebar {
                 open: Some(true),
-                mode: Some(SidebarTab::Plugins)
+                mode: Some(SidebarTab::Browse)
             }
         )));
 
@@ -5141,6 +5143,7 @@ mod tests {
                     HostEvent::ModalSubmit {
                         id: MODAL_SETTINGS_ID.into(),
                         values: settings_vals,
+                        action: None,
                     },
                 ),
                 &mut host,
@@ -6082,6 +6085,7 @@ mod tests {
                     HostEvent::ModalSubmit {
                         id: MODAL_SETTINGS_ID.into(),
                         values: settings_vals,
+                        action: None,
                     },
                 ),
                 &mut host,
@@ -6210,6 +6214,7 @@ mod tests {
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect(),
+            action: None,
         }
     }
 
@@ -7167,7 +7172,7 @@ mod tests {
             c,
             HostCommand::FocusSidebar {
                 open: Some(true),
-                mode: Some(SidebarTab::Plugins)
+                mode: Some(SidebarTab::Browse)
             }
         )));
         let _ = host.inner.take_all_tasks();
@@ -7204,7 +7209,7 @@ mod tests {
             c,
             HostCommand::FocusSidebar {
                 open: Some(true),
-                mode: Some(SidebarTab::Plugins)
+                mode: Some(SidebarTab::Browse)
             }
         )));
         assert!(

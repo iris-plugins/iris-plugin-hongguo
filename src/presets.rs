@@ -188,10 +188,10 @@ pub fn normalize_preset_id(raw: &str) -> Option<&'static str> {
 }
 
 /// Builds the runtime [`PresetSpec`] corresponding to one of Hongguo's binge layouts
-/// (for dynamic switching via `HostCommand::SetPreset` under Plugin API `0.0.1`).
+/// (for dynamic switching via `HostCommand::SetPreset` under Plugin API `0.0.2`).
 pub fn build_preset_spec(preset_id: &str) -> iris_plugin_sdk::api::PresetSpec {
     use iris_plugin_sdk::api::{
-        AspectMode, PresetChromeStyle, PresetFitWindow, PresetOnEof, PresetOsdAnchor, PresetSide,
+        AspectMode, PresetDockStyle, PresetOnEof, PresetOsdAnchor, PresetSide, PresetWindowFrame,
         SidebarTab,
     };
     use iris_plugin_sdk::preset::{PresetBuilder, PresetLayoutBuilder, PresetPlaybackBuilder};
@@ -210,13 +210,14 @@ pub fn build_preset_spec(preset_id: &str) -> iris_plugin_sdk::api::PresetSpec {
             .layout(
                 PresetLayoutBuilder::new()
                     .self_theme()
-                    .chrome_style(PresetChromeStyle::Auto)
-                    .fit_window_to_video(PresetFitWindow::On)
+                    .window_frame(PresetWindowFrame::Frameless)
+                    .dock_style(PresetDockStyle::Standard)
+                    .fit_window_to_video(true)
                     .window_size(1280.0, 540.0)
                     .directory_side(PresetSide::Right)
                     .directory_width(320.0)
                     .directory_open(true)
-                    .sidebar_mode(SidebarTab::Plugins)
+                    .sidebar_mode(SidebarTab::Browse)
                     .exclusive_sidebar(true)
                     .osd_anchor(PresetOsdAnchor::TopCenter),
             )
@@ -229,11 +230,12 @@ pub fn build_preset_spec(preset_id: &str) -> iris_plugin_sdk::api::PresetSpec {
             .layout(
                 PresetLayoutBuilder::new()
                     .self_theme()
-                    .chrome_style(PresetChromeStyle::Auto)
-                    .fit_window_to_video(PresetFitWindow::On)
+                    .window_frame(PresetWindowFrame::Frameless)
+                    .dock_style(PresetDockStyle::Standard)
+                    .fit_window_to_video(true)
                     .window_size(480.0, 854.0)
                     .directory_open(false)
-                    .sidebar_mode(SidebarTab::Plugins)
+                    .sidebar_mode(SidebarTab::Browse)
                     .exclusive_sidebar(true)
                     .always_on_top(true)
                     .osd_anchor(PresetOsdAnchor::TopCenter),
@@ -247,13 +249,14 @@ pub fn build_preset_spec(preset_id: &str) -> iris_plugin_sdk::api::PresetSpec {
             .layout(
                 PresetLayoutBuilder::new()
                     .self_theme()
-                    .chrome_style(PresetChromeStyle::Auto)
-                    .fit_window_to_video(PresetFitWindow::On)
+                    .window_frame(PresetWindowFrame::Frameless)
+                    .dock_style(PresetDockStyle::Standard)
+                    .fit_window_to_video(true)
                     .window_size(800.0, 854.0)
                     .directory_side(PresetSide::Right)
                     .directory_width(320.0)
                     .directory_open(true)
-                    .sidebar_mode(SidebarTab::Plugins)
+                    .sidebar_mode(SidebarTab::Browse)
                     .exclusive_sidebar(true)
                     .osd_anchor(PresetOsdAnchor::TopCenter),
             )
@@ -308,9 +311,8 @@ pub fn is_portrait_preset(current: Option<&str>) -> bool {
 mod tests {
     use super::*;
     use iris_plugin_sdk::api::{
-        AspectMode, ChromeStyle, ControlDensity, DockMode, PresetChromeStyle, PresetFitWindow,
-        PresetOnEof, PresetOsdAnchor, PresetSide, PresetThemeSpec, SidebarEntryPlacement,
-        SidebarTab, ThemeMode, TitlebarMode, is_valid_hex_color, is_valid_id,
+        AspectMode, PresetDockStyle, PresetOnEof, PresetOsdAnchor, PresetSide, PresetThemeSpec,
+        PresetWindowFrame, SidebarTab, ThemeMode, is_valid_hex_color, is_valid_id,
         v2::{Capability, Manifest},
     };
     use std::collections::BTreeSet;
@@ -328,7 +330,7 @@ mod tests {
         assert_eq!(manifest.id, PLUGIN_ID);
         assert_eq!(manifest.name, "红果短剧");
         assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(manifest.api_version.as_deref(), Some("0.0.1"));
+        assert_eq!(manifest.api_version.as_deref(), Some("0.0.2"));
         assert_eq!(manifest.protocol, 2);
         assert_eq!(manifest.abi, 2);
         assert_eq!(manifest.entry.as_deref(), Some("plugin.wasm"));
@@ -440,8 +442,6 @@ mod tests {
         let manifest: Manifest = serde_json::from_str(MANIFEST_JSON).unwrap();
         let theme = manifest.theme.as_ref().expect("theme must be declared");
         assert_eq!(theme.mode, Some(ThemeMode::Dark));
-        assert_eq!(theme.preferred_chrome_style, Some(ChromeStyle::Minimal));
-        assert_eq!(theme.density, Some(ControlDensity::Compact));
         assert_eq!(theme.corner_radius, Some(0.0));
         assert_eq!(theme.line.as_deref(), Some("#00000000"));
         assert_eq!(theme.accent.as_deref(), Some("#FF4D5A"));
@@ -479,13 +479,7 @@ mod tests {
         }
 
         let shell = theme.shell.as_ref().expect("theme.shell must be declared");
-        assert_eq!(shell.titlebar, Some(TitlebarMode::Hidden));
-        assert_eq!(shell.dock, Some(DockMode::BottomHover));
         assert_eq!(shell.hide_dividers, Some(true));
-        assert_eq!(shell.sidebar_entries, Some(SidebarEntryPlacement::Bottom));
-        assert_eq!(shell.viewport_drag_window, Some(true));
-        assert_eq!(shell.fit_window_to_video, Some(true));
-        assert_eq!(shell.sidebar_width, Some(320.0));
         assert_eq!(shell.floating_dock_max_width, Some(0.0));
         assert_eq!(shell.dock_margin, Some(0.0));
 
@@ -505,13 +499,10 @@ mod tests {
 
             let layout = preset.layout.as_ref().expect("preset layout required");
             assert_eq!(layout.theme, Some(PresetThemeSpec::SelfTheme));
-            assert_eq!(
-                layout.chrome_style,
-                Some(PresetChromeStyle::Auto),
-                "chrome_style MUST be auto so theme.shell is preserved"
-            );
-            assert_eq!(layout.fit_window_to_video, Some(PresetFitWindow::On));
-            assert_eq!(layout.sidebar_mode, Some(SidebarTab::Plugins));
+            assert_eq!(layout.window_frame, Some(PresetWindowFrame::Frameless));
+            assert_eq!(layout.dock_style, Some(PresetDockStyle::Standard));
+            assert_eq!(layout.fit_window_to_video, Some(true));
+            assert_eq!(layout.sidebar_mode, Some(SidebarTab::Browse));
             assert_eq!(layout.exclusive_sidebar, Some(true));
             assert_eq!(layout.osd_anchor, Some(PresetOsdAnchor::TopCenter));
             if let Some([w, h]) = layout.window_size {
