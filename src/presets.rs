@@ -188,7 +188,7 @@ pub fn normalize_preset_id(raw: &str) -> Option<&'static str> {
 }
 
 /// Builds the runtime [`PresetSpec`] corresponding to one of Hongguo's binge layouts
-/// (for dynamic switching via `HostCommand::SetPreset` under Plugin API `0.0.2`).
+/// (for dynamic switching via `HostCommand::SetPreset` under Plugin API `0.0.3`).
 pub fn build_preset_spec(preset_id: &str) -> iris_plugin_sdk::api::PresetSpec {
     use iris_plugin_sdk::api::{
         AspectMode, PresetDockStyle, PresetOnEof, PresetOsdAnchor, PresetSide, PresetWindowFrame,
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(manifest.id, PLUGIN_ID);
         assert_eq!(manifest.name, "红果短剧");
         assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(manifest.api_version.as_deref(), Some("0.0.2"));
+        assert_eq!(manifest.api_version.as_deref(), Some("0.0.3"));
         assert_eq!(manifest.protocol, 2);
         assert_eq!(manifest.abi, 2);
         assert_eq!(manifest.entry.as_deref(), Some("plugin.wasm"));

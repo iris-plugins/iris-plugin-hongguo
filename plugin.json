@@ -1,10 +1,10 @@
 {
   "id": "hongguo.drama",
   "name": "红果短剧",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "protocol": 2,
   "abi": 2,
-  "api_version": "0.0.2",
+  "api_version": "0.0.3",
   "author": "Community",
   "description": "红果短剧专用追剧插件：在 Iris 浏览页按推荐 / 榜单 / 分类 / 收藏 / 历史浏览短剧，播放列表按集号排开；扫码登录后收藏和观看记录与手机同步、竖屏 9:16 / 横屏 16:9 / 沉浸置顶三套预设、加密 MP4 边下边解与顶部定时弹幕。",
   "entry": "plugin.wasm",
