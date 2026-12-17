@@ -8,7 +8,7 @@ A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player]
 
 ## Features
 
-- **Borderless Dark Theme (`红果暗夜极简`)**: Obsidian background (`#090A0E`) with coral-red accents (`#FF4D5A` / `#FF6B76`), hidden titlebar, divider-free layout, viewport drag-to-move, and bottom-hover playback dock.
+- **Borderless Dark Theme (`红果暗夜极简`)**: Obsidian background (`#090A0E`) with coral-red accents (`#FF4D5A` / `#FF6B76`) and no dividers. The workspace presets add a frameless window that you move by dragging the picture.
 - **Three Binge-Watching Workspace Presets**: Portrait `9:16` (`binge-portrait`), Landscape `16:9` (`binge-landscape`), and Always-on-Top Immersive (`binge-immerse`) with `exclusive_sidebar: true` so the sidebar stays focused on Hongguo until you exit the preset.
 - **Streaming Encrypted MP4 Decryption (`StreamSource::RandomAccess`)**: Uses anonymous device registration and v5 signed API requests to fetch complete episode catalogs and direct streams, automatically skipping unsupported `bytevc2` tracks in favor of `h264`/`hevc`, and performing `moov` faststart remuxing + AES-128-CTR decryption on demand inside ~1–2 MiB of memory.
 - **Two-Page Sidebar Integration (`Playlist / Browse`)**:
@@ -39,13 +39,13 @@ A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player]
 ## Installation
 
 ### Option 1: Install from GitHub inside Iris (Recommended)
-1. Open **Iris → Settings → Plugins → Discover → Manual Install → GitHub Repo…**.
+1. Open **Iris → Settings → Plugins → Discover → Manual Install → GitHub Repository…**.
 2. Enter `iris-plugins/iris-plugin-hongguo`. Iris verifies `SHA256SUMS` from Releases and opens the permission review prompt.
 3. Click **红果短剧** under `Browse → Locations`, or switch to the **红果竖屏刷剧 9:16** preset.
 
 ### Option 2: Manual `.irisplugin` Install
 1. Download the latest `hongguo.drama.irisplugin` (and `SHA256SUMS`) from **GitHub Releases**.
-2. Open **Iris → Settings → Plugins → Install Plugin Package**, select the file, and confirm permissions.
+2. Open **Iris → Settings → Plugins → Discover → Manual Install → Local Package…**, select the file, and confirm permissions.
 
 ## Compatibility & Verified Platforms
 

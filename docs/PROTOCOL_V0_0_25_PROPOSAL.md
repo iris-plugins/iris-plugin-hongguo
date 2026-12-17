@@ -1,6 +1,8 @@
 # RFC: Iris Plugin Protocol `v0.0.25` Additive Extensions for Specialized Media Modes
 
-- **Status**: Draft Proposal (Motivated by `iris-plugin-hongguo` on Iris `v0.0.24`)
+> **Historical document.** Written against Iris v0.0.24 and not a description of the current plugin API. Iris v0.0.43 uses plugin API `0.0.3`, which decodes manifests strictly and no longer has `Init.features` or `Manifest.presets`; the focused sidebar proposed here exists as `layout.exclusive_sidebar`. See the [current plugin docs](https://iris-plugins.github.io/iris-website/en/plugins/overview/).
+
+- **Status**: Archived draft (Motivated by `iris-plugin-hongguo` on Iris `v0.0.24`)
 - **Baseline Audited**: Iris tag `v0.0.24` (`db92f7da`) & `main` (`fed7a9ba`)
 - **Compatibility**: 100% additive & backwards-compatible with `protocol = 2`, `abi = 2` (leverages existing open-key tolerant decoding on `PresetLayoutSpec`, `PresetPlaybackSpec`, and `UiShellSpec`, gated by `Init.features`).
 
