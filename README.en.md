@@ -2,7 +2,9 @@
 
 # Hongguo Short Drama Plugin (`hongguo.drama` · Protocol 2 / ABI 2)
 
-A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player](https://github.com/Alpenl/iris) (`v0.0.27+`, Plugin API `0.0.1`; recommended with the two-page `Playlist / Browse` sidebar in `v0.0.29+`). Compiled in pure Rust to `wasm32-unknown-unknown` with zero WASI and zero external processes, it brings native browse tabs, streaming encrypted MP4 playback, binge-watching presets, multi-season linking, optional QR account sync, and top timed danmaku.
+For Iris v0.0.43, use release 0.3.2 (API `0.0.3`). If already installed from GitHub, check for updates in Settings → Plugins to keep your existing data.
+
+A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player](https://github.com/Alpenl/iris) (`v0.0.43`, Plugin API `0.0.3`). Compiled in pure Rust to `wasm32-unknown-unknown` with zero WASI and zero external processes, it brings native browse tabs, streaming encrypted MP4 playback, binge-watching presets, multi-season linking, optional QR account sync, and top timed danmaku.
 
 ## Features
 
@@ -47,7 +49,7 @@ A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player]
 
 ## Compatibility & Verified Platforms
 
-- **Iris version**: Protocol 2 / ABI 2, Plugin API `0.0.1` (`Iris v0.0.27+`; best with `v0.0.29+` / `v0.0.30+`).
+- **Iris v0.0.43** · Protocol 2 / ABI 2 · API `0.0.3`.
 - **Verified platforms**: Unit tests, Clippy (native + `wasm32-unknown-unknown`), manifest validation, and reproducible Wasm packaging verified on macOS, Windows, and Linux CI (`ubuntu-24.04`).
 
 ## Local Development & Reproducible Packaging
