@@ -4,6 +4,24 @@
 pub mod parser;
 pub mod requests;
 
+/// Keep status and host codes available for callers that need to classify failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpFailure {
+    Status(u16),
+    Operation(&'static str, iris_plugin_sdk::api::v2::ErrorCode),
+    Response(String),
+}
+
+impl std::fmt::Display for HttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(status) => write!(f, "HTTP {status}"),
+            Self::Operation(op, code) => write!(f, "{op} error: {code}"),
+            Self::Response(message) => f.write_str(message),
+        }
+    }
+}
+
 /// Fully prepared HTTP request ready for Iris `Task::HttpStart`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequestSpec {

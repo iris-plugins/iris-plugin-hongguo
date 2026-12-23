@@ -708,15 +708,15 @@ impl HongguoControlPlugin {
                 None,
             ) {
                 Ok(_) => return,
-                Err(code) => format!("not submitted ({code:?})"),
+                Err(code) => CloudError::Http(HttpFailure::Operation("http_start", code)),
             },
-            Err(err) => err,
+            Err(err) => CloudError::Other(err),
         };
         log_warn(cmds, format!("hongguo cloud ({label}): {failure}"));
         if is_history_list {
             self.history_fetch_done(host, cmds);
         }
-        let round_failure = (!best_effort).then_some(CloudError::Other(failure));
+        let round_failure = (!best_effort).then_some(failure);
         self.cloud_call_done(host, round, round_failure, cmds);
     }
 
@@ -725,7 +725,7 @@ impl HongguoControlPlugin {
         host: &mut H,
         call: CloudCall,
         round: Option<u64>,
-        outcome: Result<HttpDone, String>,
+        outcome: Result<HttpDone, HttpFailure>,
         cmds: &mut Vec<HostCommand>,
     ) {
         let is_history_list = matches!(call, CloudCall::HistoryList);
@@ -741,7 +741,7 @@ impl HongguoControlPlugin {
         host: &mut H,
         call: CloudCall,
         round: Option<u64>,
-        outcome: Result<HttpDone, String>,
+        outcome: Result<HttpDone, HttpFailure>,
         cmds: &mut Vec<HostCommand>,
     ) {
         if self.credential.is_none() {
@@ -754,7 +754,7 @@ impl HongguoControlPlugin {
             Ok(done) => done,
             Err(err) => {
                 log_warn(cmds, format!("hongguo cloud ({label}): {err}"));
-                let round_failure = (!best_effort).then_some(CloudError::Other(err));
+                let round_failure = (!best_effort).then_some(CloudError::Http(err));
                 self.cloud_call_done(host, round, round_failure, cmds);
                 return;
             }
@@ -780,20 +780,18 @@ impl HongguoControlPlugin {
                 parse_history_list(&body).map(|rows| self.persisted.merge_cloud_history(rows))
             }
             CloudCall::HistoryUpdate(_) => parse_cloud_ack(&body),
-            CloudCall::SeriesMeta { ids } => parse_series_meta(&body)
-                .map(|metas| {
-                    self.persisted.apply_series_meta(&metas);
-                    self.absorb_seasons_from_metas(&metas);
-                    for sid in ids {
-                        let resolved = metas
-                            .iter()
-                            .any(|m| m.series_id == sid && !m.title.trim().is_empty());
-                        if !resolved {
-                            self.remember_unavailable_meta(&sid);
-                        }
+            CloudCall::SeriesMeta { ids } => parse_series_meta(&body).map(|metas| {
+                self.persisted.apply_series_meta(&metas);
+                self.absorb_seasons_from_metas(&metas);
+                for sid in ids {
+                    let resolved = metas
+                        .iter()
+                        .any(|m| m.series_id == sid && !m.title.trim().is_empty());
+                    if !resolved {
+                        self.remember_unavailable_meta(&sid);
                     }
-                })
-                .map_err(CloudError::Other),
+                }
+            }),
         };
         let round_failure = match result {
             Ok(()) => {
@@ -801,9 +799,9 @@ impl HongguoControlPlugin {
                 None
             }
             Err(CloudError::NotLoggedIn) => Some(CloudError::NotLoggedIn),
-            Err(CloudError::Other(err)) => {
+            Err(err) => {
                 log_warn(cmds, format!("hongguo cloud ({label}): {err}"));
-                (!best_effort).then_some(CloudError::Other(err))
+                (!best_effort).then_some(err)
             }
         };
         self.cloud_call_done(host, round, round_failure, cmds);
@@ -907,7 +905,7 @@ impl HongguoControlPlugin {
         let current = round.is_some() && round == Some(self.cloud_round);
         match failure {
             Some(CloudError::NotLoggedIn) => self.mark_relogin(),
-            Some(CloudError::Other(detail)) if current => {
+            Some(detail) if current => {
                 self.cloud_round_error
                     .get_or_insert_with(|| format_sync_error(&detail));
             }
@@ -1005,47 +1003,59 @@ fn response_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'
 }
 
 /// Formats a concise, safe user-facing sync failure hint without exposing URLs or credentials.
-fn format_sync_error(detail: &str) -> String {
-    match detail {
-        detail if detail.starts_with("oversized cloud list:") => {
-            return format!(
-                "同步没有完成（红果返回的列表条数超过 {} 条上限），请检查插件更新",
-                crate::account::cloud::MAX_CLOUD_ROWS
+fn format_sync_error(error: &CloudError) -> String {
+    match error {
+        CloudError::OversizedList(_) => format!(
+            "同步没有完成（红果返回的列表条数超过 {} 条上限），请检查插件更新",
+            crate::account::cloud::MAX_CLOUD_ROWS
+        ),
+        CloudError::InvalidList(_) => "同步没有完成（红果返回的列表格式异常），请稍后重试".into(),
+        CloudError::IncompleteBookshelf => {
+            "同步没有完成（红果返回的书架不完整），请稍后重试".into()
+        }
+        CloudError::Service(100103) => "同步请求参数被拒绝（100103），请检查红果插件更新".into(),
+        CloudError::Service(101000) => "红果服务暂时不可用（101000），请稍后再同步".into(),
+        CloudError::Service(code) => format!("同步没有完成（服务端错误 {code}），请稍后重试"),
+        CloudError::DeviceUnavailable => "同步没有完成（设备会话初始化失败），请稍后重试".into(),
+        CloudError::Http(HttpFailure::Status(code)) => {
+            format!("同步没有完成（HTTP {code}），请稍后重试")
+        }
+        CloudError::Http(HttpFailure::Operation(_, ErrorCode::Timeout)) => {
+            "同步没有完成（请求超时），请稍后重试".into()
+        }
+        CloudError::Http(HttpFailure::Operation(
+            _,
+            ErrorCode::QuotaExceeded | ErrorCode::Backpressure,
+        )) => "同步没有完成（请求繁忙），请稍后重试".into(),
+        CloudError::Http(HttpFailure::Operation(_, ErrorCode::IoError | ErrorCode::Denied)) => {
+            "同步没有完成（网络连接失败），请稍后重试".into()
+        }
+        _ => SYNC_FAILED_MESSAGE.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_hints_use_typed_codes_and_ignore_diagnostic_text() {
+        assert_eq!(
+            format_sync_error(&CloudError::Http(HttpFailure::Status(503))),
+            "同步没有完成（HTTP 503），请稍后重试"
+        );
+        assert_eq!(
+            format_sync_error(&CloudError::Http(HttpFailure::Operation(
+                "http_read",
+                ErrorCode::Timeout
+            ))),
+            "同步没有完成（请求超时），请稍后重试"
+        );
+        for detail in ["cloud error 100103", "HTTP 503", "private Timeout"] {
+            assert_eq!(
+                format_sync_error(&CloudError::Other(detail.into())),
+                SYNC_FAILED_MESSAGE
             );
         }
-        detail if detail.starts_with("invalid cloud list:") => {
-            return "同步没有完成（红果返回的列表格式异常），请稍后重试".into();
-        }
-        "cloud error 100103" => return "同步请求参数被拒绝（100103），请检查红果插件更新".into(),
-        "cloud error 101000" => return "红果服务暂时不可用（101000），请稍后再同步".into(),
-        _ => {}
     }
-    if detail.contains("Timeout") {
-        return "同步没有完成（请求超时），请稍后重试".to_string();
-    }
-    if detail.contains("QuotaExceeded") || detail.contains("Backpressure") {
-        return "同步没有完成（请求繁忙），请稍后重试".to_string();
-    }
-    if detail.contains("device session unavailable") {
-        return "同步没有完成（设备会话初始化失败），请稍后重试".to_string();
-    }
-    if detail.contains("IoError") || detail.contains("Denied") {
-        return "同步没有完成（网络连接失败），请稍后重试".to_string();
-    }
-    if let Some(rest) = detail.strip_prefix("HTTP ") {
-        let code: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !code.is_empty() {
-            return format!("同步没有完成（HTTP {code}），请稍后重试");
-        }
-    }
-    if let Some(rest) = detail.strip_prefix("cloud error ") {
-        let code: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '-')
-            .collect();
-        if !code.is_empty() {
-            return format!("同步没有完成（服务端错误 {code}），请稍后重试");
-        }
-    }
-    SYNC_FAILED_MESSAGE.to_string()
 }

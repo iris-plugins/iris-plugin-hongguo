@@ -56,7 +56,7 @@ use crate::{
         resolve_location, response_location, response_tt_token,
     },
     api::{
-        DETAIL_HOSTS, HttpRequestSpec, VIDEO_TAB_HOSTS,
+        DETAIL_HOSTS, HttpFailure, HttpRequestSpec, VIDEO_TAB_HOSTS,
         parser::{
             FeedPageResult, ResolvedPlayModel, SelectedStream, maybe_decompress_body,
             parse_app_category_response, parse_app_rank_response, parse_app_search_response,
@@ -2212,8 +2212,7 @@ impl HongguoControlPlugin {
                         call.label()
                     ),
                 );
-                let failure = (!call.is_best_effort())
-                    .then(|| CloudError::Other("device session unavailable".into()));
+                let failure = (!call.is_best_effort()).then_some(CloudError::DeviceUnavailable);
                 self.cloud_call_done(host, round, failure, cmds);
             }
             DeviceWork::SeasonSearch { album_id, .. }
@@ -2907,7 +2906,7 @@ impl HongguoControlPlugin {
                             host,
                             win,
                             job.kind,
-                            Err(format!("HTTP {status}")),
+                            Err(HttpFailure::Status(status)),
                             cmds,
                         );
                         return;
@@ -2926,7 +2925,7 @@ impl HongguoControlPlugin {
                                 host,
                                 win,
                                 job.kind,
-                                Err(format!("http_read error: {code:?}")),
+                                Err(HttpFailure::Operation("http_read", code)),
                                 cmds,
                             );
                         }
@@ -2938,7 +2937,7 @@ impl HongguoControlPlugin {
                         host,
                         win,
                         job.kind,
-                        Err("unexpected upload response".into()),
+                        Err(HttpFailure::Response("unexpected upload response".into())),
                         cmds,
                     );
                 }
@@ -2947,7 +2946,7 @@ impl HongguoControlPlugin {
                         host,
                         win,
                         job.kind,
-                        Err(format!("http_start error: {code:?}")),
+                        Err(HttpFailure::Operation("http_start", code)),
                         cmds,
                     );
                 }
@@ -2964,7 +2963,7 @@ impl HongguoControlPlugin {
                                 host,
                                 win,
                                 job.kind,
-                                Err(format!("take_blob error: {code:?}")),
+                                Err(HttpFailure::Operation("take_blob", code)),
                                 cmds,
                             );
                             return;
@@ -2978,7 +2977,7 @@ impl HongguoControlPlugin {
                             host,
                             win,
                             job.kind,
-                            Err("response body exceeds limit".into()),
+                            Err(HttpFailure::Response("response body exceeds limit".into())),
                             cmds,
                         );
                         return;
@@ -3009,7 +3008,13 @@ impl HongguoControlPlugin {
                                 );
                             }
                             Err(err) => {
-                                self.on_http_finished(host, win, job.kind, Err(err), cmds);
+                                self.on_http_finished(
+                                    host,
+                                    win,
+                                    job.kind,
+                                    Err(HttpFailure::Response(err)),
+                                    cmds,
+                                );
                             }
                         }
                     } else if let Some(handle) = job.handle {
@@ -3023,7 +3028,7 @@ impl HongguoControlPlugin {
                                     host,
                                     win,
                                     job.kind,
-                                    Err(format!("http_read error: {code:?}")),
+                                    Err(HttpFailure::Operation("http_read", code)),
                                     cmds,
                                 );
                             }
@@ -3038,7 +3043,7 @@ impl HongguoControlPlugin {
                         host,
                         win,
                         job.kind,
-                        Err(format!("http_read error: {code:?}")),
+                        Err(HttpFailure::Operation("http_read", code)),
                         cmds,
                     );
                 }
@@ -3051,14 +3056,15 @@ impl HongguoControlPlugin {
         host: &mut H,
         win: &mut WindowCtx,
         kind: HttpJobKind,
-        outcome: Result<HttpDone, String>,
+        outcome: Result<HttpDone, HttpFailure>,
         cmds: &mut Vec<HostCommand>,
     ) {
+        let diagnostic = |e: HttpFailure| e.to_string();
         match kind {
             HttpJobKind::DeviceRegister { cdid } => {
                 self.device_reg_in_flight = false;
                 let now = self.now_ms(host);
-                let parsed = outcome.and_then(|done| {
+                let parsed = outcome.map_err(diagnostic).and_then(|done| {
                     let set_cookies: Vec<String> = done
                         .headers
                         .iter()
@@ -3090,7 +3096,7 @@ impl HongguoControlPlugin {
             }
             HttpJobKind::WebHome { source_request_id } => {
                 self.view.loading_label = None;
-                let parsed = outcome.and_then(|done| {
+                let parsed = outcome.map_err(diagnostic).and_then(|done| {
                     let html = std::str::from_utf8(&done.body)
                         .map_err(|_| "home HTML is not valid UTF-8".to_string())?;
                     parse_web_home_html(html)
@@ -3123,6 +3129,7 @@ impl HongguoControlPlugin {
                 target,
             } => {
                 let parsed = outcome
+                    .map_err(diagnostic)
                     .and_then(|done| parse_app_rank_response(&done.body, chart))
                     .and_then(|res| {
                         if res.items.is_empty() {
@@ -3139,7 +3146,7 @@ impl HongguoControlPlugin {
                 }
             }
             HttpJobKind::WebRank { chart, target, .. } => {
-                let parsed = outcome.and_then(|done| {
+                let parsed = outcome.map_err(diagnostic).and_then(|done| {
                     let html = std::str::from_utf8(&done.body)
                         .map_err(|_| "rank HTML is not valid UTF-8".to_string())?;
                     parse_web_rank_html(html, chart)
@@ -3159,6 +3166,7 @@ impl HongguoControlPlugin {
                 target,
             } => {
                 let parsed = outcome
+                    .map_err(diagnostic)
                     .and_then(|done| parse_app_category_response(&done.body))
                     .and_then(|res| {
                         if res.items.is_empty() {
@@ -3183,7 +3191,7 @@ impl HongguoControlPlugin {
             HttpJobKind::WebCategory {
                 category, target, ..
             } => {
-                let parsed = outcome.and_then(|done| {
+                let parsed = outcome.map_err(diagnostic).and_then(|done| {
                     let html = std::str::from_utf8(&done.body)
                         .map_err(|_| "category HTML is not valid UTF-8".to_string())?;
                     parse_web_category_html(html)
@@ -3202,6 +3210,7 @@ impl HongguoControlPlugin {
                 target,
             } => {
                 let parsed = outcome
+                    .map_err(diagnostic)
                     .and_then(|done| parse_web_search_response(&done.body, &query))
                     .and_then(|res| {
                         if res.items.is_empty() {
@@ -3230,7 +3239,9 @@ impl HongguoControlPlugin {
                 }
             }
             HttpJobKind::AppSearch { query, target, .. } => {
-                let parsed = outcome.and_then(|done| parse_app_search_response(&done.body));
+                let parsed = outcome
+                    .map_err(diagnostic)
+                    .and_then(|done| parse_app_search_response(&done.body));
                 match parsed {
                     Ok(feed) => self.deliver_search_feed(&query, feed, target, cmds),
                     Err(err) => {
@@ -3249,8 +3260,9 @@ impl HongguoControlPlugin {
                 offset,
                 host_idx,
             } => {
-                let parsed =
-                    outcome.and_then(|done| parse_detail_preload_response(&done.body, &series_id));
+                let parsed = outcome
+                    .map_err(diagnostic)
+                    .and_then(|done| parse_detail_preload_response(&done.body, &series_id));
                 match parsed {
                     Ok(detail) => {
                         self.cache_detail(detail.clone());
@@ -3283,7 +3295,7 @@ impl HongguoControlPlugin {
                 }
             }
             HttpJobKind::ResolveDetail(mut pipeline) => {
-                let parsed = outcome.and_then(|done| {
+                let parsed = outcome.map_err(diagnostic).and_then(|done| {
                     parse_detail_preload_response(&done.body, &pipeline.series_id)
                 });
                 match parsed {
@@ -3316,8 +3328,9 @@ impl HongguoControlPlugin {
                     .video_tab_hosts
                     .get(pipeline.video_tab_idx)
                     .cloned();
-                let parsed: Result<ResolvedPlayModel, String> =
-                    outcome.and_then(|done| parse_video_tab_response(&done.body, &vid));
+                let parsed: Result<ResolvedPlayModel, String> = outcome
+                    .map_err(diagnostic)
+                    .and_then(|done| parse_video_tab_response(&done.body, &vid));
 
                 match parsed {
                     Ok(model) => {
@@ -3361,6 +3374,7 @@ impl HongguoControlPlugin {
             }
             HttpJobKind::ResolveFallbackPlay(mut pipeline) => {
                 let parsed = outcome
+                    .map_err(diagnostic)
                     .and_then(|done| parse_fallback_play_response(&done.body))
                     .and_then(|model| select_best_stream(&model, pipeline.quality));
                 match parsed {
@@ -3383,7 +3397,12 @@ impl HongguoControlPlugin {
                 }
             }
             HttpJobKind::ResolveMp4Probe(mut pipeline) => {
-                self.handle_mp4_probe_completion(host, &mut pipeline, outcome, cmds);
+                self.handle_mp4_probe_completion(
+                    host,
+                    &mut pipeline,
+                    outcome.map_err(diagnostic),
+                    cmds,
+                );
             }
             HttpJobKind::Danmaku {
                 series_id,
@@ -3443,7 +3462,7 @@ impl HongguoControlPlugin {
             | HttpJobKind::LoginPoll { .. }
             | HttpJobKind::LoginHop { .. }
             | HttpJobKind::AccountInfo { .. }) => {
-                self.on_login_http(host, kind, outcome, cmds);
+                self.on_login_http(host, kind, outcome.map_err(diagnostic), cmds);
             }
             // Best effort; the local logout already happened.
             HttpJobKind::Logout => {}
@@ -3451,10 +3470,10 @@ impl HongguoControlPlugin {
                 self.on_cloud_finished(host, call, round, outcome, cmds);
             }
             HttpJobKind::SeasonSearch { album_id } => {
-                self.on_season_search_finished(host, &album_id, outcome, cmds);
+                self.on_season_search_finished(host, &album_id, outcome.map_err(diagnostic), cmds);
             }
             HttpJobKind::SeasonMetaVerify { album_id } => {
-                self.on_season_meta_verify_finished(&album_id, outcome, cmds);
+                self.on_season_meta_verify_finished(&album_id, outcome.map_err(diagnostic), cmds);
             }
         }
     }
@@ -7131,9 +7150,13 @@ mod tests {
             .collect();
         // Truncating would hide the already present local favorite and upload it again.
         rows.push(json!({"series_id": "1001"}));
-        for (payload, hint) in [
-            (json!("private"), "列表格式异常"),
-            (json!(rows), "条数超过"),
+        for (data, hint) in [
+            (json!({"video_shelf_info": "private"}), "列表格式异常"),
+            (json!({"video_shelf_info": rows}), "条数超过"),
+            (
+                json!({"video_shelf_info": [], "has_more": true}),
+                "书架不完整",
+            ),
         ] {
             let (mut plugin, mut host, gen0) = logged_in_plugin();
             plugin.control.persisted.last_cloud_sync_ms = 123;
@@ -7147,7 +7170,7 @@ mod tests {
             let shelf = take_http(&mut host, "/bookshelf/video/list/");
             let history = take_http(&mut host, "/read_history/list/");
             let body = serde_json::to_vec(&json!({
-                "code": 0, "data": {"video_shelf_info": payload},
+                "code": 0, "data": data,
             }))
             .unwrap();
             let cmds = deliver_http_response(

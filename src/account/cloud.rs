@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::account::StoredCredential;
 use crate::api::{
-    HttpRequestSpec, V5_PLAYBACK_UA, is_allowed_cover_url, normalize_cover_url,
+    HttpFailure, HttpRequestSpec, V5_PLAYBACK_UA, is_allowed_cover_url, normalize_cover_url,
     sanitize_set_cookies,
 };
 use crate::crypto::sign_v5::sign_playback_v5;
@@ -37,6 +37,12 @@ pub(crate) const MAX_CLOUD_ROWS: usize = 200;
 pub enum CloudError {
     /// The account session was not accepted (expired or never valid for the App API).
     NotLoggedIn,
+    Service(i64),
+    InvalidList(&'static str),
+    OversizedList(&'static str),
+    IncompleteBookshelf,
+    DeviceUnavailable,
+    Http(HttpFailure),
     Other(String),
 }
 
@@ -44,6 +50,12 @@ impl std::fmt::Display for CloudError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotLoggedIn => f.write_str("not logged in"),
+            Self::Service(code) => write!(f, "cloud error {code}"),
+            Self::InvalidList(key) => write!(f, "invalid cloud list: {key}"),
+            Self::OversizedList(key) => write!(f, "oversized cloud list: {key}"),
+            Self::IncompleteBookshelf => f.write_str("incomplete bookshelf"),
+            Self::DeviceUnavailable => f.write_str("device session unavailable"),
+            Self::Http(err) => err.fmt(f),
             Self::Other(msg) => f.write_str(msg),
         }
     }
@@ -419,15 +431,15 @@ fn to_ms(ts: u64) -> u64 {
 
 /// Checks the App `{code, message, data}` envelope and returns `data`.
 fn cloud_data(body: &[u8]) -> Result<Value, CloudError> {
-    let mut root: Value = serde_json::from_slice(body)
-        .map_err(|e| CloudError::Other(format!("cloud invalid JSON: {e}")))?;
+    let mut root: Value =
+        serde_json::from_slice(body).map_err(|_| CloudError::Other("invalid cloud JSON".into()))?;
     let code = json_i64(root.get("code")).unwrap_or(-1);
     if code == CODE_NOT_LOGGED_IN {
         return Err(CloudError::NotLoggedIn);
     }
     if code != 0 {
         // Server messages can echo request values. Only pass the numeric code to logs.
-        return Err(CloudError::Other(format!("cloud error {code}")));
+        return Err(CloudError::Service(code));
     }
     Ok(root.get_mut("data").map(Value::take).unwrap_or(Value::Null))
 }
@@ -439,23 +451,32 @@ pub fn parse_cloud_ack(body: &[u8]) -> Result<(), CloudError> {
 
 // A bookshelf read drives subsequent writes. Only an explicit empty list or null
 // may stand for zero rows, never an absent key or a different response shape.
-fn cloud_rows<'a>(data: &'a Value, key: &str) -> Result<&'a [Value], CloudError> {
+fn cloud_rows<'a>(data: &'a Value, key: &'static str) -> Result<&'a [Value], CloudError> {
     match data.get(key) {
         Some(Value::Null) => Ok(&[]),
         Some(Value::Array(rows)) if rows.len() <= MAX_CLOUD_ROWS => Ok(rows),
-        Some(Value::Array(_)) => Err(CloudError::Other(format!("oversized cloud list: {key}"))),
-        _ => Err(CloudError::Other(format!("invalid cloud list: {key}"))),
+        Some(Value::Array(_)) => Err(CloudError::OversizedList(key)),
+        _ => Err(CloudError::InvalidList(key)),
     }
 }
 
 /// Parses the bookshelf into `(series_id, collected_at_ms)`, newest first.
 pub fn parse_bookshelf_list(body: &[u8]) -> Result<Vec<(String, u64)>, CloudError> {
     let data = cloud_data(body)?;
+    // Reconciliation infers removals from absence. A page cannot establish
+    // that a series is missing from the full shelf.
+    if let Some(more) = data.get("has_more") {
+        match more.as_bool() {
+            Some(false) => {}
+            Some(true) => return Err(CloudError::IncompleteBookshelf),
+            None => return Err(CloudError::InvalidList("has_more")),
+        }
+    }
     let mut out = Vec::new();
     for row in cloud_rows(&data, "video_shelf_info")? {
         let sid = json_id(row.get("series_id"))
             .or_else(|| json_id(row.get("book_id")))
-            .ok_or_else(|| CloudError::Other("invalid cloud list: bookshelf row".into()))?;
+            .ok_or(CloudError::InvalidList("bookshelf row"))?;
         let at = to_ms(json_u64(row.get("collect_time")).unwrap_or(0));
         out.push((sid, at));
     }
@@ -478,7 +499,7 @@ pub fn parse_history_list(body: &[u8]) -> Result<Vec<HistoryEntry>, CloudError> 
         .map(|row| {
             let series_id = json_id(row.get("book_id_str"))
                 .or_else(|| json_id(row.get("book_id")))
-                .ok_or_else(|| CloudError::Other("invalid cloud list: history row".into()))?;
+                .ok_or(CloudError::InvalidList("history row"))?;
             let index = json_u64(row.get("vid_index")).unwrap_or(0).min(100_000) as u32;
             Ok(HistoryEntry {
                 series_id,
@@ -507,14 +528,12 @@ pub fn parse_history_list(body: &[u8]) -> Result<Vec<HistoryEntry>, CloudError> 
 /// Parses batch series metadata keyed by series id using a streaming deserializer that skips
 /// `video_list` episode payloads and other unused fields to stay well within Wasm memory/CPU
 /// budgets even for 1000-episode dramas.
-pub fn parse_series_meta(body: &[u8]) -> Result<Vec<SeriesMeta>, String> {
+pub fn parse_series_meta(body: &[u8]) -> Result<Vec<SeriesMeta>, CloudError> {
     // Serde's type diagnostics can contain raw values returned by the server.
-    let env: SeriesMetaEnvelope =
-        serde_json::from_slice(body).map_err(|_| "invalid cloud metadata".to_string())?;
+    let env: SeriesMetaEnvelope = serde_json::from_slice(body)
+        .map_err(|_| CloudError::Other("invalid cloud metadata".into()))?;
     let code = env.code.unwrap_or(-1);
-    if code == CODE_NOT_LOGGED_IN {
-        return Err(CloudError::NotLoggedIn.to_string());
-    }
+    // Metadata is fetched anonymously. Its errors cannot expire the user's session.
     // Upstream returns code 101000 ("pack ret empty") when every series ID in the batch is
     // delisted or unavailable; treat that as an empty metadata result instead of failing sync.
     if code == CODE_SERIES_META_EMPTY
@@ -524,10 +543,10 @@ pub fn parse_series_meta(body: &[u8]) -> Result<Vec<SeriesMeta>, String> {
         return Ok(Vec::new());
     }
     if code != 0 {
-        return Err(format!("cloud error {code}"));
+        return Err(CloudError::Service(code));
     }
     env.metas
-        .ok_or_else(|| "missing cloud metadata".to_string())
+        .ok_or_else(|| CloudError::Other("missing cloud metadata".into()))
 }
 
 #[derive(Default)]
@@ -1145,6 +1164,23 @@ mod tests {
             assert!(parse_bookshelf_list(malformed.as_bytes()).is_err());
             assert!(parse_history_list(malformed.as_bytes()).is_err());
         }
+        let page = br#"{"code":0,"data":{"video_shelf_info":[],"data_list":[],"has_more":true}}"#;
+        assert_eq!(
+            parse_bookshelf_list(page),
+            Err(CloudError::IncompleteBookshelf)
+        );
+        assert!(parse_history_list(page).unwrap().is_empty());
+        assert!(
+            parse_bookshelf_list(br#"{"code":0,"data":{"video_shelf_info":[],"has_more":false}}"#)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_bookshelf_list(
+                br#"{"code":0,"data":{"video_shelf_info":[],"has_more":"false"}}"#
+            )
+            .is_err()
+        );
         assert_eq!(parse_cloud_ack(br#"{"code":0}"#), Ok(()));
     }
 
@@ -1182,7 +1218,7 @@ mod tests {
             r#"{"code":0,"data":"private"}"#,
         ] {
             let error = parse_series_meta(malformed.as_bytes()).unwrap_err();
-            assert!(!error.contains("private"));
+            assert!(!error.to_string().contains("private"));
         }
     }
 
@@ -1207,7 +1243,7 @@ mod tests {
         );
         assert!(matches!(
             parse_cloud_ack(br#"{"code":5,"message":"bad"}"#),
-            Err(CloudError::Other(_))
+            Err(CloudError::Service(5))
         ));
         assert_eq!(parse_cloud_ack(br#"{"code":0,"data":{}}"#), Ok(()));
 
@@ -1243,9 +1279,10 @@ mod tests {
 
         // A service error must not mark every ID in the batch as unavailable.
         let failure = br#"{"code":101000,"data":{},"message":"private server diagnostic"}"#;
+        assert_eq!(parse_series_meta(failure), Err(CloudError::Service(101000)));
         assert_eq!(
-            parse_series_meta(failure).unwrap_err(),
-            "cloud error 101000"
+            parse_series_meta(br#"{"code":101144}"#),
+            Err(CloudError::Service(CODE_NOT_LOGGED_IN))
         );
         assert_eq!(
             parse_cloud_ack(failure).unwrap_err().to_string(),
