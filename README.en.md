@@ -4,12 +4,12 @@
 
 For Iris v0.0.43, use release 0.3.2 (API `0.0.3`). If already installed from GitHub, check for updates in Settings → Plugins to keep your existing data.
 
-A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player](https://github.com/Alpenl/iris) (`v0.0.43`, Plugin API `0.0.3`). Compiled in pure Rust to `wasm32-unknown-unknown` with zero WASI and zero external processes, it brings native browse tabs, streaming encrypted MP4 playback, binge-watching presets, multi-season linking, optional QR account sync, and top timed danmaku.
+A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player](https://github.com/Alpenl/iris) (`v0.0.43`, Plugin API `0.0.3`). Compiled in pure Rust to `wasm32-unknown-unknown` with zero WASI and zero external processes, it brings native browse tabs, streaming encrypted MP4 playback, a binge-watching preset with three layouts, multi-season linking, optional QR account sync, and top timed danmaku.
 
 ## Features
 
 - **Borderless Dark Theme (`红果暗夜极简`)**: Obsidian background (`#090A0E`) with coral-red accents (`#FF4D5A` / `#FF6B76`) and no dividers. The workspace presets add a frameless window that you move by dragging the picture.
-- **Three Binge-Watching Workspace Presets**: Portrait `9:16` (`binge-portrait`), Landscape `16:9` (`binge-landscape`), and Always-on-Top Immersive (`binge-immerse`) with `exclusive_sidebar: true` so the sidebar stays focused on Hongguo until you exit the preset.
+- **One Binge-Watching Preset, Three Layouts**: Iris's preset menu lists one preset, **红果竖屏刷剧 9:16** (portrait). The plugin switches between portrait `9:16`, landscape `16:9` and always-on-top immersive layouts, from its settings panel or its commands. All three set `exclusive_sidebar: true`, so the sidebar stays on Hongguo until you leave the preset.
 - **Streaming Encrypted MP4 Decryption (`StreamSource::RandomAccess`)**: Uses anonymous device registration and v5 signed API requests to fetch complete episode catalogs and direct streams, automatically skipping unsupported `bytevc2` tracks in favor of `h264`/`hevc`, and performing `moov` faststart remuxing + AES-128-CTR decryption on demand inside ~1–2 MiB of memory.
 - **Two-Page Sidebar Integration (`Playlist / Browse`)**:
   - **Browse**: Single **红果短剧** location entry with five tabs (`Recommend / Rank / Category / Favorites / History`), remote search on Recommend/Rank/Category, and resume-from-last-episode playback.
