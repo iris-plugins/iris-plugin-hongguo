@@ -426,15 +426,8 @@ fn cloud_data(body: &[u8]) -> Result<Value, CloudError> {
         return Err(CloudError::NotLoggedIn);
     }
     if code != 0 {
-        let msg: String = root
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(60)
-            .collect();
-        return Err(CloudError::Other(format!("cloud error {code}: {msg}")));
+        // Server messages can echo request values. Only pass the numeric code to logs.
+        return Err(CloudError::Other(format!("cloud error {code}")));
     }
     Ok(root.get("data").cloned().unwrap_or(Value::Null))
 }
@@ -524,18 +517,11 @@ pub fn parse_series_meta(body: &[u8]) -> Result<Vec<SeriesMeta>, String> {
     }
     // Upstream returns code 101000 ("pack ret empty") when every series ID in the batch is
     // delisted or unavailable; treat that as an empty metadata result instead of failing sync.
-    if code == CODE_SERIES_META_EMPTY {
+    if code == CODE_SERIES_META_EMPTY && env.empty_batch && env.metas.is_empty() {
         return Ok(Vec::new());
     }
     if code != 0 {
-        let msg: String = env
-            .message
-            .unwrap_or_default()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(60)
-            .collect();
-        return Err(format!("cloud error {code}: {msg}"));
+        return Err(format!("cloud error {code}"));
     }
     Ok(env.metas)
 }
@@ -973,7 +959,7 @@ impl<'de> serde::Deserialize<'de> for SeriesMetaDataMap {
 #[derive(Default)]
 struct SeriesMetaEnvelope {
     code: Option<i64>,
-    message: Option<String>,
+    empty_batch: bool,
     metas: Vec<SeriesMeta>,
 }
 
@@ -990,7 +976,10 @@ impl<'de> serde::Deserialize<'de> for SeriesMetaEnvelope {
                 while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
                     match key.as_ref() {
                         "code" => out.code = map.next_value::<FlexI64>()?.0,
-                        "message" => out.message = map.next_value::<FlexStr>()?.0,
+                        "debug_info" => {
+                            out.empty_batch =
+                                map.next_value::<FlexStr>()?.0.as_deref() == Some("pack ret empty");
+                        }
                         "data" => out.metas = map.next_value::<SeriesMetaDataMap>()?.0,
                         _ => {
                             map.next_value::<IgnoredAny>()?;
@@ -1175,6 +1164,17 @@ mod tests {
         assert_eq!(second.title, "流式测试");
         assert_eq!(second.episode_count, 120);
         assert_eq!(second.vertical, Some(false));
+
+        // A service error must not mark every ID in the batch as unavailable.
+        let failure = br#"{"code":101000,"data":{},"message":"private server diagnostic"}"#;
+        assert_eq!(
+            parse_series_meta(failure).unwrap_err(),
+            "cloud error 101000"
+        );
+        assert_eq!(
+            parse_cloud_ack(failure).unwrap_err().to_string(),
+            "cloud error 101000"
+        );
 
         // Delisted/empty batch code 101000 and null data map resolve to empty metadata.
         assert_eq!(
