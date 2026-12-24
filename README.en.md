@@ -2,7 +2,7 @@
 
 # Hongguo Short Drama Plugin (`hongguo.drama` · Protocol 2 / ABI 2)
 
-For Iris v0.0.43 and later, including v0.0.59, use release 0.3.3 (API `0.0.3`). If already installed from GitHub, check for updates in Settings → Plugins to keep your existing data.
+For Iris v0.0.43 and later, including v0.0.59, use release 0.3.4 (API `0.0.3`). If already installed from GitHub, check for updates in Settings → Plugins to keep your existing data.
 
 A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player](https://github.com/Alpenl/iris) (`v0.0.43` or later, Plugin API `0.0.3`). Compiled in pure Rust to `wasm32-unknown-unknown` with zero WASI and zero external processes, it brings native browse tabs, streaming encrypted MP4 playback, a binge-watching preset with three layouts, multi-season linking, optional QR account sync, and top timed danmaku.
 
