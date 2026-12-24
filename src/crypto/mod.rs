@@ -2,6 +2,7 @@
 //! Pure-Rust, zero-WASI cryptography and ByteDance/Hongguo request signing suite.
 
 pub mod sign_danmaku;
+pub mod sign_player;
 pub mod sign_v3;
 pub mod sign_v5;
 pub mod sm3;

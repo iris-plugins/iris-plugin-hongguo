@@ -6,10 +6,12 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::api::{
-    CATALOG_UA, CHROME_UA, FALLBACK_VIDEO_UA, HttpRequestSpec, REGISTER_UA, SEARCH_UA,
-    V5_PLAYBACK_UA, generate_uuid_v4, is_allowed_api_host, sanitize_set_cookies,
+    CHROME_UA, DeviceProfile, FALLBACK_VIDEO_UA, HttpRequestSpec, V5_PLAYBACK_UA,
+    device_profile_by_id, generate_uuid_v4, is_allowed_api_host, sanitize_set_cookies,
 };
+use crate::crypto::encode_query_pairs;
 use crate::crypto::sign_danmaku::sign_danmaku_request;
+use crate::crypto::sign_player::sign_player_headers;
 use crate::crypto::sign_v3::sign_v3_request;
 use crate::crypto::sign_v5::sign_playback_v5;
 use crate::crypto::tt_encrypt::{
@@ -19,7 +21,7 @@ use crate::crypto::url_encode_query_component;
 use crate::state::{CategorySlug, ChartSlug, DeviceSession, FeedCursor};
 
 const SITE_ORIGIN: &str = "https://hongguoduanju.com";
-const DEVICE_REGISTER_URL: &str = "https://log5-applog-lf.fqnovel.com/service/2/device_register/?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1";
+const DEVICE_REGISTER_PATH: &str = "/service/2/device_register/?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1";
 const APP_RANK_URL: &str =
     "https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/bookmall/cell/change/v";
 const APP_CATEGORY_URL: &str =
@@ -96,6 +98,7 @@ fn append_v3_device_query(
     version_code: &str,
     version_name: &str,
 ) {
+    let profile = device_profile_by_id(&device.profile_id);
     let fixed: [(&str, &str); 23] = [
         ("ac", "wifi"),
         ("channel", "update_64"),
@@ -106,14 +109,14 @@ fn append_v3_device_query(
         ("device_platform", "android"),
         ("os", "android"),
         ("ssmix", "a"),
-        ("device_type", "25053RT47C"),
-        ("device_brand", "Redmi"),
+        ("device_type", profile.model),
+        ("device_brand", profile.brand),
         ("language", "zh"),
-        ("os_api", "36"),
-        ("os_version", "16"),
+        ("os_api", profile.os_api),
+        ("os_version", profile.os_version),
         ("manifest_version_code", version_code),
-        ("resolution", "1280*2772"),
-        ("dpi", "520"),
+        ("resolution", profile.resolution_star),
+        ("dpi", profile.dpi),
         ("update_version_code", version_code),
         ("host_abi", "arm64-v8a"),
         ("dragon_device_type", "phone"),
@@ -217,20 +220,29 @@ struct DeviceRegisterPayload<'a> {
     _gen_time: u64,
 }
 
-/// Builds the encrypted `POST /service/2/device_register/` request for anonymous device bootstrap.
+/// Builds the encrypted `POST /service/2/device_register/` request for anonymous device bootstrap
+/// against an allowlisted registration `host` and Android [`DeviceProfile`].
 ///
-/// Returns `(HttpRequestSpec, cdid)` so the caller persists `cdid` alongside the server-issued
-/// `device_id` and `install_id`.
+/// Returns `(HttpRequestSpec, cdid)` so the caller persists `cdid` and `profile.id` alongside the
+/// server-issued `device_id` and `install_id`.
 pub fn build_device_register_request(
+    host: &str,
+    profile: &DeviceProfile,
     now_ms: u64,
     rng: &mut dyn FnMut(&mut [u8]),
 ) -> Result<(HttpRequestSpec, String), String> {
+    let clean_host = host.trim().to_ascii_lowercase();
+    if !is_allowed_api_host(&clean_host) {
+        return Err(format!("disallowed device_register host: {host}"));
+    }
     let cdid = generate_uuid_v4(rng);
     let mut openudid_raw = [0u8; 8];
     rng(&mut openudid_raw);
     let openudid = encode_hex_lower(&openudid_raw);
     let clientudid = generate_uuid_v4(rng);
     let req_id = generate_uuid_v4(rng);
+    let os_api: u32 = profile.os_api.parse().unwrap_or(35);
+    let density_dpi: u32 = profile.dpi.parse().unwrap_or(480);
 
     let payload = DeviceRegisterPayload {
         magic_tag: "ss_app_log",
@@ -248,24 +260,24 @@ pub fn build_device_register_request(
             sdk_target_version: 29,
             git_hash: "3a88f4e",
             os: "Android",
-            os_version: "16",
-            os_api: 36,
-            device_model: "25053RT47C",
-            device_brand: "Redmi",
-            device_manufacturer: "Redmi",
+            os_version: profile.os_version,
+            os_api,
+            device_model: profile.model,
+            device_brand: profile.brand,
+            device_manufacturer: profile.manufacturer,
             cpu_abi: "arm64-v8a",
             release_build: "b5e187f",
-            density_dpi: 520,
+            density_dpi,
             display_density: "mdpi",
-            resolution: "1280x2772",
+            resolution: profile.resolution_x,
             language: "zh",
             timezone: 8,
             access: "wifi",
             not_request_sender: 0,
             carrier: "CHINA MOBILE",
             mcc_mnc: "46000",
-            rom: "eng.root.20231116.160340",
-            rom_version: "W528JS release-keys",
+            rom: profile.rom,
+            rom_version: profile.rom_version,
             cdid: &cdid,
             sig_hash: "56a962410c494bbaf0b58dba20cae56f",
             openudid: &openudid,
@@ -302,7 +314,7 @@ pub fn build_device_register_request(
     let stub = md5_upper_hex(&body);
 
     let headers = vec![
-        ("User-Agent".to_string(), REGISTER_UA.to_string()),
+        ("User-Agent".to_string(), profile.cronet_ua("74332")),
         ("Accept".to_string(), "application/json".to_string()),
         ("Accept-Encoding".to_string(), "identity".to_string()),
         (
@@ -328,7 +340,7 @@ pub fn build_device_register_request(
 
     Ok((
         HttpRequestSpec {
-            url: DEVICE_REGISTER_URL.to_string(),
+            url: format!("https://{clean_host}{DEVICE_REGISTER_PATH}"),
             method: "POST",
             headers,
             body: Some(body),
@@ -420,8 +432,9 @@ pub fn build_app_rank_request(
     append_v3_device_query(&mut pairs, device, "73532", "7.3.5.32");
 
     let signed = sign_v3_request(APP_RANK_URL, &pairs, None, now_ms, rng);
+    let profile = device_profile_by_id(&device.profile_id);
     let mut headers = vec![
-        ("User-Agent".to_string(), CATALOG_UA.to_string()),
+        ("User-Agent".to_string(), profile.cronet_ua("73532")),
         ("Accept".to_string(), "application/json".to_string()),
         ("Accept-Encoding".to_string(), "identity".to_string()),
         ("x-ss-dp".to_string(), "8662".to_string()),
@@ -489,8 +502,9 @@ pub fn build_app_category_request(
     append_v3_device_query(&mut pairs, device, "73532", "7.3.5.32");
 
     let signed = sign_v3_request(APP_CATEGORY_URL, &pairs, Some(&body), now_ms, rng);
+    let profile = device_profile_by_id(&device.profile_id);
     let mut headers = vec![
-        ("User-Agent".to_string(), CATALOG_UA.to_string()),
+        ("User-Agent".to_string(), profile.cronet_ua("73532")),
         ("Accept".to_string(), "application/json".to_string()),
         ("Accept-Encoding".to_string(), "identity".to_string()),
         ("x-ss-dp".to_string(), "8662".to_string()),
@@ -508,31 +522,7 @@ pub fn build_app_category_request(
     })
 }
 
-/// Builds the unsigned web search request (`GET https://hongguoduanju.com/api/search/result`).
-pub fn build_web_search_request(query: &str, page: u32) -> HttpRequestSpec {
-    let kw: String = query.trim().chars().take(200).collect();
-    let pg = page.clamp(1, 50);
-    let encoded = url_encode_query_component(&kw);
-    let url = format!("{SITE_ORIGIN}/api/search/result?aid=8662&query={encoded}&page={pg}");
-    let headers = vec![
-        ("User-Agent".to_string(), CHROME_UA.to_string()),
-        (
-            "Accept".to_string(),
-            "application/json, text/plain, */*".to_string(),
-        ),
-        ("Accept-Language".to_string(), "zh-CN,zh;q=0.9".to_string()),
-        ("Accept-Encoding".to_string(), "identity".to_string()),
-        ("Referer".to_string(), format!("{SITE_ORIGIN}/")),
-    ];
-    HttpRequestSpec {
-        url,
-        method: "GET",
-        headers,
-        body: None,
-    }
-}
-
-/// Builds a v3-signed App search request (`GET /reading/bookapi/search/tab/v`).
+/// Builds a v3-signed App search request (`GET /reading/bookapi/search/tab/v`, `7.3.9.32`, `tab_type=29`).
 pub fn build_app_search_request(
     device: &DeviceSession,
     query: &str,
@@ -541,13 +531,16 @@ pub fn build_app_search_request(
     rng: &mut dyn FnMut(&mut [u8]),
 ) -> HttpRequestSpec {
     let kw: String = query.trim().chars().take(80).collect();
-    let mut pairs = Vec::with_capacity(38);
-    append_v3_device_query(&mut pairs, device, "72232", "7.2.2.32");
+    let mut pairs = Vec::with_capacity(42);
+    append_v3_device_query(&mut pairs, device, "73932", "7.3.9.32");
 
     pairs.push(("query".to_string(), kw));
     pairs.push(("count".to_string(), "20".to_string()));
-    pairs.push(("tab_type".to_string(), "11".to_string()));
+    pairs.push(("tab_type".to_string(), "29".to_string()));
     pairs.push(("bookshelf_search_plan".to_string(), "4".to_string()));
+    pairs.push(("search_source".to_string(), "1".to_string()));
+    pairs.push(("tab_name".to_string(), "feed".to_string()));
+    pairs.push(("bookstore_tab".to_string(), "16".to_string()));
     pairs.push(("use_correct".to_string(), "true".to_string()));
     pairs.push(("user_is_login".to_string(), "0".to_string()));
     if !cursor.search_id.is_empty() {
@@ -565,8 +558,9 @@ pub fn build_app_search_request(
     pairs.push(("offset".to_string(), offset.to_string()));
 
     let signed = sign_v3_request(APP_SEARCH_URL, &pairs, None, now_ms, rng);
+    let profile = device_profile_by_id(&device.profile_id);
     let mut headers = vec![
-        ("User-Agent".to_string(), SEARCH_UA.to_string()),
+        ("User-Agent".to_string(), profile.simple_ua("73932")),
         (
             "Accept".to_string(),
             "application/json; charset=utf-8,application/x-protobuf".to_string(),
@@ -586,8 +580,82 @@ pub fn build_app_search_request(
     }
 }
 
-/// Builds a v5-signed gzipped `POST /novel/player/multi_video_detail/preload/v1` request
+/// Builds an Argus 551 + Ladon signed `POST /novel/player/video_detail/v1/` (`7.4.5.32`) request
 /// to fetch the complete episode catalog and social counts for `series_id`.
+pub fn build_video_detail_request(
+    device: &DeviceSession,
+    host: &str,
+    series_id: &str,
+    now_ms: u64,
+    rng: &mut dyn FnMut(&mut [u8]),
+) -> Result<HttpRequestSpec, String> {
+    let sid = series_id.trim();
+    if !is_valid_numeric_id(sid) {
+        return Err(format!("invalid numeric series_id: {series_id}"));
+    }
+    let clean_host = host.trim().to_ascii_lowercase();
+    if !is_allowed_api_host(&clean_host) {
+        return Err(format!("disallowed detail host: {host}"));
+    }
+
+    let profile = device_profile_by_id(&device.profile_id);
+    let payload = json!({
+        "biz_param": {
+            "caller_scene": "single_col",
+            "source": 4,
+            "video_id_type": 1
+        },
+        "series_id": sid
+    });
+    let body = serde_json::to_vec(&payload)
+        .map_err(|e| format!("failed to serialize video_detail payload: {e}"))?;
+
+    let ts = (now_ms / 1000) as u32;
+    let query_pairs = vec![
+        ("aid".to_string(), "8662".to_string()),
+        ("app_name".to_string(), "dragon_app".to_string()),
+        ("version_code".to_string(), "74532".to_string()),
+        ("version_name".to_string(), "7.4.5.32".to_string()),
+        ("channel".to_string(), profile.channel.to_string()),
+        ("device_platform".to_string(), "android".to_string()),
+        ("os".to_string(), "android".to_string()),
+        ("device_type".to_string(), profile.model.to_string()),
+        ("device_brand".to_string(), profile.brand.to_string()),
+        ("os_version".to_string(), profile.os_version.to_string()),
+        ("iid".to_string(), device.install_id.clone()),
+        ("cdid".to_string(), device.cdid.clone()),
+        ("device_id".to_string(), device.device_id.clone()),
+        ("ts".to_string(), ts.to_string()),
+        ("_rticket".to_string(), now_ms.to_string()),
+    ];
+    let query = encode_query_pairs(&query_pairs);
+    let sig_headers = sign_player_headers(&query, Some(&body), ts, rng);
+
+    let mut headers = vec![
+        ("User-Agent".to_string(), profile.cronet_ua("74532")),
+        ("Accept".to_string(), "application/json".to_string()),
+        ("Accept-Encoding".to_string(), "identity".to_string()),
+        (
+            "Content-Type".to_string(),
+            "application/json; charset=utf-8".to_string(),
+        ),
+        ("sdk-version".to_string(), "2".to_string()),
+        ("x-xs-from-web".to_string(), "0".to_string()),
+        ("passport-sdk-version".to_string(), "5051452".to_string()),
+        ("x-ss-dp".to_string(), "8662".to_string()),
+    ];
+    merge_headers(&mut headers, sig_headers);
+
+    Ok(HttpRequestSpec {
+        url: format!("https://{clean_host}/novel/player/video_detail/v1/?{query}"),
+        method: "POST",
+        headers,
+        body: Some(body),
+    })
+}
+
+/// Builds a real-device v5-signed gzipped `POST /novel/player/multi_video_detail/preload/v1`
+/// fallback request to fetch the complete episode catalog for `series_id`.
 pub fn build_detail_preload_request(
     device: &DeviceSession,
     host: &str,
@@ -604,6 +672,7 @@ pub fn build_detail_preload_request(
         return Err(format!("disallowed detail host: {host}"));
     }
 
+    let profile = device_profile_by_id(&device.profile_id);
     let payload = json!({
         "biz_param": {
             "detail_page_version": 0,
@@ -628,10 +697,11 @@ pub fn build_detail_preload_request(
         ("app_name".to_string(), "novelread".to_string()),
         ("version_code".to_string(), "74332".to_string()),
         ("version_name".to_string(), "7.4.3.32".to_string()),
-        ("channel".to_string(), "vivo_8662_64".to_string()),
+        ("channel".to_string(), profile.channel.to_string()),
         ("device_platform".to_string(), "android".to_string()),
-        ("device_type".to_string(), "PGT-AN10".to_string()),
-        ("os_version".to_string(), "12".to_string()),
+        ("device_type".to_string(), profile.model.to_string()),
+        ("device_brand".to_string(), profile.brand.to_string()),
+        ("os_version".to_string(), profile.os_version.to_string()),
         ("update_version_code".to_string(), "74332".to_string()),
         ("iid".to_string(), device.install_id.clone()),
         ("cdid".to_string(), device.cdid.clone()),
@@ -642,7 +712,7 @@ pub fn build_detail_preload_request(
     let signed = sign_playback_v5(&base_url, &query_pairs, Some(&body), now_ms, rng);
 
     let mut headers = vec![
-        ("User-Agent".to_string(), V5_PLAYBACK_UA.to_string()),
+        ("User-Agent".to_string(), profile.cronet_ua("74332")),
         ("Accept".to_string(), "application/json".to_string()),
         ("Accept-Encoding".to_string(), "identity".to_string()),
         ("Content-Encoding".to_string(), "gzip".to_string()),
@@ -658,8 +728,8 @@ pub fn build_detail_preload_request(
     })
 }
 
-/// Builds a v5-signed `GET /reading/bookapi/video_tab/multi_video_model/v1/` playback resolution
-/// request (`7.3.9.32`, `body = None`).
+/// Builds an Argus 551 + Ladon signed `GET /reading/bookapi/video_tab/multi_video_model/v1/`
+/// playback resolution request (`7.4.3.32`, `body = None`).
 pub fn build_video_tab_request(
     device: &DeviceSession,
     host: &str,
@@ -668,18 +738,22 @@ pub fn build_video_tab_request(
     rng: &mut dyn FnMut(&mut [u8]),
 ) -> HttpRequestSpec {
     let clean_host = host.trim().to_ascii_lowercase();
+    let profile = device_profile_by_id(&device.profile_id);
+    let ts = (now_ms / 1000) as u32;
     let query_pairs = vec![
         ("aid".to_string(), "8662".to_string()),
         ("app_name".to_string(), "novelread".to_string()),
-        ("version_code".to_string(), "73932".to_string()),
-        ("version_name".to_string(), "7.3.9.32".to_string()),
-        ("channel".to_string(), "vivo_8662_64".to_string()),
+        ("version_code".to_string(), "74332".to_string()),
+        ("version_name".to_string(), "7.4.3.32".to_string()),
+        ("channel".to_string(), profile.channel.to_string()),
         ("device_platform".to_string(), "android".to_string()),
-        ("device_type".to_string(), "PGT-AN10".to_string()),
-        ("os_version".to_string(), "12".to_string()),
-        ("update_version_code".to_string(), "73932".to_string()),
-        ("manifest_version_code".to_string(), "73932".to_string()),
-        ("pv_player".to_string(), "73932".to_string()),
+        ("os".to_string(), "android".to_string()),
+        ("device_type".to_string(), profile.model.to_string()),
+        ("device_brand".to_string(), profile.brand.to_string()),
+        ("os_version".to_string(), profile.os_version.to_string()),
+        ("update_version_code".to_string(), "74332".to_string()),
+        ("manifest_version_code".to_string(), "74332".to_string()),
+        ("pv_player".to_string(), "74332".to_string()),
         ("iid".to_string(), device.install_id.clone()),
         ("cdid".to_string(), device.cdid.clone()),
         ("device_id".to_string(), device.device_id.clone()),
@@ -692,28 +766,129 @@ pub fn build_video_tab_request(
         ("video_platform".to_string(), "1024".to_string()),
         ("source".to_string(), "0".to_string()),
         ("from_video_id".to_string(), String::new()),
+        ("ts".to_string(), ts.to_string()),
+        ("_rticket".to_string(), now_ms.to_string()),
     ];
 
-    let base_url = format!("https://{clean_host}/reading/bookapi/video_tab/multi_video_model/v1/");
-    let signed = sign_playback_v5(&base_url, &query_pairs, None, now_ms, rng);
+    let query = encode_query_pairs(&query_pairs);
+    let sig_headers = sign_player_headers(&query, None, ts, rng);
 
     let mut headers = vec![
-        ("User-Agent".to_string(), V5_PLAYBACK_UA.to_string()),
+        ("User-Agent".to_string(), profile.cronet_ua("74332")),
         (
             "Accept".to_string(),
-            "application/json; charset=utf-8".to_string(),
+            "application/json; charset=utf-8,application/x-protobuf".to_string(),
         ),
         ("Accept-Encoding".to_string(), "identity".to_string()),
+        ("sdk-version".to_string(), "2".to_string()),
+        ("x-xs-from-web".to_string(), "0".to_string()),
+        ("passport-sdk-version".to_string(), "5051452".to_string()),
+        ("x-ss-dp".to_string(), "8662".to_string()),
     ];
-    merge_headers(&mut headers, signed.headers);
-    attach_device_cookie(&mut headers, device);
+    merge_headers(&mut headers, sig_headers);
 
     HttpRequestSpec {
-        url: signed.url,
+        url: format!(
+            "https://{clean_host}/reading/bookapi/video_tab/multi_video_model/v1/?{query}"
+        ),
         method: "GET",
         headers,
         body: None,
     }
+}
+
+/// Builds a real-device v5-signed gzipped `POST /novel/player/multi_video_model/player/v1`
+/// secondary playback resolution request (`7.4.3.32`, `device_level = 1` for HEVC/H.264 streams).
+pub fn build_player_v5_request(
+    device: &DeviceSession,
+    host: &str,
+    vid: &str,
+    now_ms: u64,
+    rng: &mut dyn FnMut(&mut [u8]),
+) -> Result<HttpRequestSpec, String> {
+    let clean_vid = vid.trim();
+    if !is_valid_numeric_id(clean_vid) {
+        return Err(format!("invalid numeric vid: {vid}"));
+    }
+    let clean_host = host.trim().to_ascii_lowercase();
+    if !is_allowed_api_host(&clean_host) {
+        return Err(format!("disallowed playback host: {host}"));
+    }
+
+    let profile = device_profile_by_id(&device.profile_id);
+    let payload = json!({
+        "biz_param": {
+            "detail_page_version": 0,
+            "device_level": 1,
+            "disable_digg_stat": false,
+            "disable_video_relate_book": false,
+            "need_all_video_definition": true,
+            "need_mp4_align": false,
+            "use_os_player": false,
+            "use_server_dns": false,
+            "video_platform": 1024
+        },
+        "mixed_video_id_map": {
+            "1004": [clean_vid]
+        },
+        "dr_scene": "player"
+    });
+    let json_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("failed to serialize player_v5 payload: {e}"))?;
+    let body = gzip_compress(&json_bytes)?;
+
+    let query_pairs = vec![
+        ("device_platform".to_string(), "android".to_string()),
+        ("os".to_string(), "android".to_string()),
+        ("ssmix".to_string(), "a".to_string()),
+        ("_rticket".to_string(), String::new()),
+        ("cdid".to_string(), device.cdid.clone()),
+        ("channel".to_string(), profile.channel.to_string()),
+        ("aid".to_string(), "8662".to_string()),
+        ("app_name".to_string(), "novelread".to_string()),
+        ("version_code".to_string(), "74332".to_string()),
+        ("version_name".to_string(), "7.4.3.32".to_string()),
+        ("manifest_version_code".to_string(), "74332".to_string()),
+        ("update_version_code".to_string(), "74332".to_string()),
+        (
+            "resolution".to_string(),
+            profile.resolution_star.to_string(),
+        ),
+        ("dpi".to_string(), profile.dpi.to_string()),
+        ("device_type".to_string(), profile.model.to_string()),
+        ("device_brand".to_string(), profile.brand.to_string()),
+        ("language".to_string(), "zh".to_string()),
+        ("os_api".to_string(), profile.os_api.to_string()),
+        ("os_version".to_string(), profile.os_version.to_string()),
+        ("ac".to_string(), "wifi".to_string()),
+        ("host_abi".to_string(), "arm64-v8a".to_string()),
+        ("dragon_device_type".to_string(), "phone".to_string()),
+        ("pv_player".to_string(), "74332".to_string()),
+        ("compliance_status".to_string(), "0".to_string()),
+        ("need_personal_recommend".to_string(), "1".to_string()),
+        ("player_so_load".to_string(), "1".to_string()),
+        ("is_android_pad_screen".to_string(), "0".to_string()),
+        ("iid".to_string(), device.install_id.clone()),
+        ("device_id".to_string(), device.device_id.clone()),
+    ];
+
+    let base_url = format!("https://{clean_host}/novel/player/multi_video_model/player/v1");
+    let signed = sign_playback_v5(&base_url, &query_pairs, Some(&body), now_ms, rng);
+
+    let mut headers = vec![
+        ("User-Agent".to_string(), profile.cronet_ua("74332")),
+        ("Accept".to_string(), "application/json".to_string()),
+        ("Accept-Encoding".to_string(), "identity".to_string()),
+        ("Content-Encoding".to_string(), "gzip".to_string()),
+    ];
+    merge_headers(&mut headers, signed.headers);
+
+    Ok(HttpRequestSpec {
+        url: signed.url,
+        method: "POST",
+        headers,
+        body: Some(body),
+    })
 }
 
 /// Builds the `GET` request for a `fallback_api` URL returned when `video_list` is empty.
@@ -780,8 +955,9 @@ pub fn build_danmaku_request(
     });
     let body = serde_json::to_vec(&payload).expect("danmaku JSON serialization cannot fail");
 
+    let profile = device_profile_by_id(&device.profile_id);
     let mut headers = vec![
-        ("User-Agent".to_string(), CATALOG_UA.to_string()),
+        ("User-Agent".to_string(), profile.cronet_ua("73532")),
         ("Accept".to_string(), "application/json".to_string()),
         ("Accept-Encoding".to_string(), "identity".to_string()),
         ("X-XS-From-Web".to_string(), "0".to_string()),
@@ -814,7 +990,7 @@ pub fn media_download_headers() -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{DETAIL_HOSTS, VIDEO_TAB_HOSTS};
+    use crate::api::{DETAIL_HOSTS, DEVICE_PROFILES, DEVICE_REGISTER_HOSTS, VIDEO_TAB_HOSTS};
     use crate::crypto::tt_encrypt::gzip_decompress;
 
     /// Forbidden headers rejected by Iris `Task::HttpStart`.
@@ -851,6 +1027,7 @@ mod tests {
             created_at_ms: 1_796_800_000_000,
             sticky_video_tab_host: None,
             sticky_host_until_ms: 0,
+            profile_id: DEVICE_PROFILES[0].id.to_string(),
         }
     }
 
@@ -903,8 +1080,13 @@ mod tests {
         let now_ms = 1_796_800_123_456u64;
         let dev = sample_device();
 
-        let (reg_spec, cdid) =
-            build_device_register_request(now_ms, &mut det_rng(&mut seed)).unwrap();
+        let (reg_spec, cdid) = build_device_register_request(
+            DEVICE_REGISTER_HOSTS[0],
+            &DEVICE_PROFILES[0],
+            now_ms,
+            &mut det_rng(&mut seed),
+        )
+        .unwrap();
         assert_eq!(reg_spec.method, "POST");
         assert_eq!(cdid.len(), 36);
         assert!(
@@ -1031,15 +1213,6 @@ mod tests {
             .is_err()
         );
 
-        let web_search = build_web_search_request("初见 玫瑰", 1);
-        assert!(
-            web_search
-                .url
-                .starts_with("https://hongguoduanju.com/api/search/result?aid=8662&query=")
-        );
-        assert!(web_search.url.ends_with("&page=1"));
-        assert_headers_safe(&web_search);
-
         let app_search = build_app_search_request(
             &dev,
             "初见玫瑰",
@@ -1053,14 +1226,40 @@ mod tests {
             now_ms,
             &mut det_rng(&mut seed),
         );
-        assert!(app_search.url.contains("version_code=72232"));
+        assert!(app_search.url.contains("version_code=73932"));
+        assert!(app_search.url.contains("tab_type=29"));
+        assert!(app_search.url.contains("search_source=1"));
         assert!(app_search.url.contains("search_id=sid123"));
         assert!(app_search.url.contains("offset=6"));
         assert_headers_safe(&app_search);
 
-        let detail = build_detail_preload_request(
+        let vdetail = build_video_detail_request(
             &dev,
             DETAIL_HOSTS[0],
+            "7710503618658454553",
+            now_ms,
+            &mut det_rng(&mut seed),
+        )
+        .unwrap();
+        assert_eq!(vdetail.method, "POST");
+        assert!(vdetail.url.starts_with(
+            "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/?"
+        ));
+        let vdetail_json: serde_json::Value =
+            serde_json::from_slice(vdetail.body.as_ref().unwrap()).unwrap();
+        assert_eq!(vdetail_json["series_id"], "7710503618658454553");
+        assert_eq!(vdetail_json["biz_param"]["caller_scene"], "single_col");
+        assert!(
+            vdetail
+                .headers
+                .iter()
+                .any(|(k, v)| k == "x-argus" && v.starts_with("8o"))
+        );
+        assert_headers_safe(&vdetail);
+
+        let detail = build_detail_preload_request(
+            &dev,
+            "reading.snssdk.com",
             "7710503618658454553",
             now_ms,
             &mut det_rng(&mut seed),
@@ -1099,9 +1298,37 @@ mod tests {
         );
         assert_eq!(tab.method, "GET");
         assert!(tab.body.is_none());
-        assert!(tab.url.contains("version_name=7.3.9.32"));
+        assert!(tab.url.contains("version_name=7.4.3.32"));
         assert!(tab.url.contains("video_id=7710505458045291545"));
+        assert!(
+            tab.headers
+                .iter()
+                .any(|(k, v)| k == "x-argus" && v.starts_with("8o"))
+        );
         assert_headers_safe(&tab);
+
+        let player_v5 = build_player_v5_request(
+            &dev,
+            VIDEO_TAB_HOSTS[0],
+            "7710505458045291545",
+            now_ms,
+            &mut det_rng(&mut seed),
+        )
+        .unwrap();
+        assert_eq!(player_v5.method, "POST");
+        assert!(
+            player_v5
+                .url
+                .contains("/novel/player/multi_video_model/player/v1?")
+        );
+        let pv5_plain = gzip_decompress(player_v5.body.as_ref().unwrap()).unwrap();
+        let pv5_json: serde_json::Value = serde_json::from_slice(&pv5_plain).unwrap();
+        assert_eq!(pv5_json["dr_scene"], "player");
+        assert_eq!(
+            pv5_json["mixed_video_id_map"]["1004"][0],
+            "7710505458045291545"
+        );
+        assert_headers_safe(&player_v5);
 
         let fallback = build_fallback_play_request("https://vas-lf-x.snssdk.com/video/fplay/123");
         assert_eq!(fallback.method, "GET");

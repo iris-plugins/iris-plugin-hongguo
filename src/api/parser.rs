@@ -15,7 +15,7 @@ use crate::api::{
     clean_escaped_url, extract_url_host, is_allowed_fallback_api_url, is_allowed_media_url,
     normalize_cover_url, sanitize_set_cookies,
 };
-use crate::crypto::spade::derive_spade_key;
+use crate::crypto::spade::{decode_base64_flexible, derive_spade_key};
 use crate::crypto::tt_encrypt::{decrypt_spade_url, gzip_decompress};
 use crate::state::{
     CategoryFilter, ChartSlug, DanmakuItem, DeviceSession, DramaDetail, DramaSummary, EpisodeInfo,
@@ -104,6 +104,7 @@ pub fn parse_device_register_response(
     body: &[u8],
     set_cookies: &[String],
     cdid: &str,
+    profile_id: &str,
     now_ms: u64,
 ) -> Result<DeviceSession, String> {
     let root = parse_json_object(body, "device_register")?;
@@ -123,6 +124,7 @@ pub fn parse_device_register_response(
         created_at_ms: now_ms,
         sticky_video_tab_host: None,
         sticky_host_until_ms: 0,
+        profile_id: profile_id.trim().to_string(),
     })
 }
 
@@ -625,116 +627,33 @@ pub fn parse_app_category_response(body: &[u8]) -> Result<FeedPageResult, String
     })
 }
 
-/// Parses an unsigned web search JSON response (`GET /api/search/result`) with strict local
-/// relevance filtering against title, intro, tags, categories, and celebrities only.
-pub fn parse_web_search_response(body: &[u8], query: &str) -> Result<FeedPageResult, String> {
-    let root = parse_json_object(body, "web search")?;
-    if let Some(code_val) = root.get("code") {
-        if code_val.is_string() {
-            let msg = json_str(root.get("message")).unwrap_or_else(|| code_val.to_string());
-            return Err(format!("web search service error: {msg}"));
-        }
-        check_business_code(&root, "web search")?;
+fn find_cell_video(
+    cell: &serde_json::Map<String, Value>,
+) -> Option<&serde_json::Map<String, Value>> {
+    match cell.get("video_data") {
+        Some(Value::Array(arr)) => arr.iter().find_map(|v| {
+            let obj = v.as_object()?;
+            first_numeric_id(obj, &["series_id"]).map(|_| obj)
+        }),
+        Some(Value::Object(obj)) => first_numeric_id(obj, &["series_id"]).map(|_| obj),
+        _ => None,
     }
+}
 
-    let search_list = root
-        .get("searchList")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "web search response missing searchList array".to_string())?;
-
-    let mut items = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut recognized_count = 0usize;
-
-    for row in search_list {
-        let Some(row_obj) = row.as_object() else {
-            continue;
-        };
-        let video_obj = row_obj
-            .get("video_data")
-            .and_then(Value::as_object)
-            .filter(|m| !m.is_empty())
-            .unwrap_or(row_obj);
-
-        let series_id = first_numeric_id(video_obj, &["series_id"])
-            .or_else(|| first_numeric_id(row_obj, &["series_id", "keyword"]))
-            .filter(|id| id.len() >= 6);
-        let title = clean_text(
-            first_non_empty_str(video_obj, &["series_name", "series_title", "title"])
-                .or_else(|| first_non_empty_str(row_obj, &["name"]))
-                .unwrap_or_default(),
-        );
-        let Some(series_id) = series_id else {
-            continue;
-        };
-        if title.is_empty() || !seen.insert(series_id.clone()) {
-            continue;
-        }
-        recognized_count += 1;
-
-        // Upstream substitutes unrelated hot dramas when no matches exist.
-        // Filter strictly against searchable metadata (never IDs or cover URLs).
-        let searchable: [&Value; 5] = [
-            row_obj.get("name").unwrap_or(&Value::Null),
-            video_obj.get("series_intro").unwrap_or(&Value::Null),
-            video_obj.get("tags").unwrap_or(&Value::Null),
-            video_obj.get("category_list").unwrap_or(&Value::Null),
-            video_obj.get("celebrities").unwrap_or(&Value::Null),
-        ];
-        if !matches_search_keyword(query, &title, &searchable) {
-            continue;
-        }
-
-        let cover = normalize_cover_url(
-            &first_non_empty_str(video_obj, &["series_cover", "cover"]).unwrap_or_default(),
-        );
-        let intro = clean_text(
-            first_non_empty_str(video_obj, &["series_intro", "video_desc"]).unwrap_or_default(),
-        );
-        let episode_count = parse_episode_count(video_obj);
-        let score = format_score_field(video_obj);
-        let heat_text = extract_heat_text(video_obj);
-        let tags = extract_tags(video_obj, 4);
-
-        items.push(DramaSummary {
-            series_id,
-            title,
-            cover,
-            intro,
-            episode_count,
-            score,
-            heat_text,
-            tags,
-            vertical: video_obj.get("vertical").and_then(Value::as_bool),
-            content_type: json_u64(video_obj.get("content_type")).map(|v| v as u32),
-            first_vid: first_numeric_id(video_obj, &["vid"]),
-        });
+fn is_unplayable_search_album(video: &serde_json::Map<String, Value>) -> bool {
+    if json_u64(video.get("content_type")) == Some(1003) {
+        return true;
     }
-
-    if recognized_count == 0 && !search_list.is_empty() {
-        return Err("web search searchList items could not be recognized".to_string());
-    }
-
-    let page_num = json_u64(root.get("pageNum")).unwrap_or(1).max(1) as u32;
-    let has_more = !items.is_empty()
-        && root.get("hasMore").and_then(Value::as_bool) == Some(true)
-        && page_num < 50;
-    let next_offset = json_u64(root.get("nextOffset")).unwrap_or(items.len() as u64);
-
-    Ok(FeedPageResult {
-        items,
-        themes: Vec::new(),
-        next_cursor: FeedCursor {
-            page: page_num.saturating_add(1),
-            offset: next_offset,
-            has_more,
-            ..Default::default()
-        },
-    })
+    video.get("album_info").is_some_and(|v| !v.is_null())
+        && first_numeric_id(video, &["vid"]).is_none()
 }
 
 /// Parses a v3-signed App search JSON response (`GET /reading/bookapi/search/tab/v`).
-pub fn parse_app_search_response(body: &[u8]) -> Result<FeedPageResult, String> {
+///
+/// Supports `tab_type=29` (7.3.9.32 feed tab) with fallback to `tab_type=11`, extracts nested
+/// `lynx_data.cell_data` cards, skips unplayable `content_type == 1003` albums, promotes alias
+/// titles, and cuts off pagination once upstream enters its unrelated recommendation tail.
+pub fn parse_app_search_response(body: &[u8], query: &str) -> Result<FeedPageResult, String> {
     let root = parse_json_object(body, "app search")?;
     check_business_code(&root, "app search")?;
 
@@ -750,9 +669,13 @@ pub fn parse_app_search_response(body: &[u8]) -> Result<FeedPageResult, String> 
 
     let tab = tabs
         .iter()
-        .find(|t| json_u64(t.get("tab_type")) == Some(11))
+        .find(|t| json_u64(t.get("tab_type")) == Some(29))
+        .or_else(|| {
+            tabs.iter()
+                .find(|t| json_u64(t.get("tab_type")) == Some(11))
+        })
         .and_then(Value::as_object)
-        .ok_or_else(|| "app search response missing tab_type 11".to_string())?;
+        .ok_or_else(|| "app search response missing drama search tab (29/11)".to_string())?;
 
     let cells = tab
         .get("data")
@@ -760,41 +683,82 @@ pub fn parse_app_search_response(body: &[u8]) -> Result<FeedPageResult, String> 
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
+    let filter_by_query = !query.trim().is_empty();
     let mut seen = BTreeSet::new();
     let mut items = Vec::new();
-    for cell in cells {
-        let Some(cell_obj) = cell.as_object() else {
-            continue;
-        };
-        let video_obj = match cell_obj.get("video_data") {
-            Some(Value::Array(arr)) => arr.iter().find_map(|v| {
-                let obj = v.as_object()?;
-                first_numeric_id(obj, &["series_id"]).map(|_| obj)
-            }),
-            Some(Value::Object(obj)) => first_numeric_id(obj, &["series_id"]).map(|_| obj),
-            _ => None,
-        };
-        let Some(video) = video_obj else {
-            continue;
-        };
+    let mut top_video_count = 0usize;
+    let mut top_matched_count = 0usize;
+    let mut trailing_unmatched = 0usize;
+
+    let mut push_candidate = |src_cell: &serde_json::Map<String, Value>,
+                              video: &serde_json::Map<String, Value>,
+                              nested: bool| {
+        if is_unplayable_search_album(video) {
+            return;
+        }
         let Some(series_id) = first_numeric_id(video, &["series_id"]) else {
-            continue;
+            return;
         };
-        let highlight_title = cell_obj
+        let highlight_title = src_cell
             .get("search_high_light")
             .and_then(|h| h.get("title"))
             .and_then(|t| t.get("text"))
             .and_then(Value::as_str);
-        let title = clean_text(
+        let base_title = clean_text(
             highlight_title
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string)
                 .or_else(|| first_non_empty_str(video, &["title", "series_title", "series_name"]))
-                .or_else(|| first_non_empty_str(cell_obj, &["cell_name"]))
+                .or_else(|| first_non_empty_str(src_cell, &["cell_name"]))
                 .unwrap_or_default(),
         );
+        let alias_title = clean_text(
+            src_cell
+                .get("search_high_light")
+                .and_then(|h| h.get("alias_name"))
+                .and_then(|t| t.get("text"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| first_non_empty_str(video, &["alias_name"]))
+                .unwrap_or_default(),
+        );
+        let title = if !base_title.is_empty()
+            && !alias_title.is_empty()
+            && (alias_title.starts_with(&base_title) || alias_title.ends_with(&base_title))
+        {
+            alias_title
+        } else {
+            base_title
+        };
         if title.is_empty() || !seen.insert(series_id.clone()) {
-            continue;
+            return;
+        }
+
+        if filter_by_query {
+            let searchable: [&Value; 8] = [
+                video.get("alias_name").unwrap_or(&Value::Null),
+                video.get("series_intro").unwrap_or(&Value::Null),
+                video.get("video_desc").unwrap_or(&Value::Null),
+                src_cell.get("series_intro").unwrap_or(&Value::Null),
+                video.get("tags").unwrap_or(&Value::Null),
+                video.get("category_list").unwrap_or(&Value::Null),
+                video.get("celebrities").unwrap_or(&Value::Null),
+                src_cell.get("search_high_light").unwrap_or(&Value::Null),
+            ];
+            let matched = matches_search_keyword(query, &title, &searchable);
+            if !nested {
+                top_video_count += 1;
+                if matched {
+                    top_matched_count += 1;
+                    trailing_unmatched = 0;
+                } else {
+                    trailing_unmatched += 1;
+                }
+            }
+            if !matched {
+                return;
+            }
         }
 
         let cover = normalize_cover_url(
@@ -802,7 +766,7 @@ pub fn parse_app_search_response(body: &[u8]) -> Result<FeedPageResult, String> 
         );
         let intro = clean_text(
             first_non_empty_str(video, &["series_intro", "video_desc"])
-                .or_else(|| first_non_empty_str(cell_obj, &["series_intro"]))
+                .or_else(|| first_non_empty_str(src_cell, &["series_intro"]))
                 .unwrap_or_default(),
         );
         let episode_count = parse_episode_count(video);
@@ -823,9 +787,47 @@ pub fn parse_app_search_response(body: &[u8]) -> Result<FeedPageResult, String> 
             content_type: json_u64(video.get("content_type")).map(|v| v as u32),
             first_vid: first_numeric_id(video, &["vid"]),
         });
+    };
+
+    for cell in cells {
+        let Some(cell_obj) = cell.as_object() else {
+            continue;
+        };
+        if let Some(video) = find_cell_video(cell_obj) {
+            push_candidate(cell_obj, video, false);
+        }
+
+        // Extract nested `lynx_data.cell_data` (may be JSON-encoded string or object) or `cell_data`.
+        let parsed_lynx: Option<Value> = match cell_obj.get("lynx_data") {
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+            _ => None,
+        };
+        let lynx_ref = match cell_obj.get("lynx_data") {
+            Some(Value::Object(_)) => cell_obj.get("lynx_data"),
+            _ => parsed_lynx.as_ref(),
+        };
+        let sub_cells = lynx_ref
+            .and_then(|v| v.get("cell_data"))
+            .and_then(Value::as_array)
+            .or_else(|| cell_obj.get("cell_data").and_then(Value::as_array));
+        if let Some(arr) = sub_cells {
+            for sub in arr {
+                if let Some(sub_obj) = sub.as_object()
+                    && let Some(sub_video) = find_cell_video(sub_obj)
+                {
+                    push_candidate(sub_obj, sub_video, true);
+                }
+            }
+        }
     }
 
-    let has_more = !items.is_empty() && tab.get("has_more").and_then(Value::as_bool) == Some(true);
+    let reached_recommendation_tail = filter_by_query
+        && (items.is_empty()
+            || trailing_unmatched >= 10
+            || (trailing_unmatched >= 8 && top_matched_count * 4 <= top_video_count));
+    let has_more = !reached_recommendation_tail
+        && !items.is_empty()
+        && tab.get("has_more").and_then(Value::as_bool) == Some(true);
     let next_offset = json_u64(tab.get("next_offset")).unwrap_or(items.len() as u64);
     let search_id = json_str(tab.get("search_id")).unwrap_or_default();
     let passback = json_str(tab.get("passback")).unwrap_or_default();
@@ -1029,11 +1031,12 @@ pub fn parse_detail_preload_response(
     })
 }
 
-/// Parses a v5-signed `GET /reading/bookapi/video_tab/multi_video_model/v1/` (or batch
-/// `multi_video_model`) JSON response into a [`ResolvedPlayModel`].
+/// Parses a playback model response from `GET /reading/bookapi/video_tab/multi_video_model/v1/`,
+/// `POST /novel/player/multi_video_model/player/v1`, or `POST /novel/player/video_model/v1/`.
 ///
-/// Supports `data.video_model_data[vid].video_model` (or `data[vid].video_model`) encoded
-/// either as a double-encoded JSON string or as a nested JSON object.
+/// Supports `data.video_model_data[vid].video_model`, `data["1004"][vid].video_model`,
+/// `data[vid].video_model`, and `data.video_model` (either JSON string or object), and decodes
+/// plain, Base64-encoded, or spade-encrypted (`key_seed`) media URLs.
 pub fn parse_video_tab_response(body: &[u8], vid: &str) -> Result<ResolvedPlayModel, String> {
     let expected_vid = vid.trim();
     if expected_vid.is_empty() {
@@ -1052,6 +1055,11 @@ pub fn parse_video_tab_response(body: &[u8], vid: &str) -> Result<ResolvedPlayMo
         vmd.get(expected_vid)
             .and_then(Value::as_object)
             .ok_or_else(|| format!("video_tab video_model_data missing vid {expected_vid}"))?
+    } else if let Some(group) = data.get("1004").and_then(Value::as_object) {
+        group
+            .get(expected_vid)
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("video_tab group 1004 missing vid {expected_vid}"))?
     } else if let Some(direct_row) = data.get(expected_vid).and_then(Value::as_object) {
         direct_row
     } else if data.contains_key("video_model") {
@@ -1079,7 +1087,13 @@ pub fn parse_video_tab_response(body: &[u8], vid: &str) -> Result<ResolvedPlayMo
         _ => return Err("video_tab video_model has unsupported JSON type".to_string()),
     };
 
-    parse_play_model_object(model_obj, expected_vid, None)
+    let key_seed = model_obj
+        .get("key_seed")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    parse_play_model_object(model_obj, expected_vid, key_seed)
 }
 
 /// Parses a `fallback_api` (`/video/fplay/...`) JSON response, decrypting `main_url` /
@@ -1939,6 +1953,12 @@ impl<'de> DeserializeSeed<'de> for DetailDataMapSeed<'_> {
                 while let Some(key) = map.next_key::<Cow<'de, str>>()? {
                     if key.as_ref() == self.expected {
                         matched = map.next_value::<Option<RawDetailEntry>>()?;
+                    } else if key.as_ref() == "video_data" && matched.is_none() {
+                        if let Some(vd) = map.next_value::<Option<RawDetailVideoData>>()? {
+                            matched = Some(RawDetailEntry {
+                                video_data: Some(vd),
+                            });
+                        }
                     } else {
                         let _: IgnoredAny = map.next_value()?;
                     }
@@ -2758,13 +2778,22 @@ fn resolve_candidate_url(raw: &str, key_seed: Option<&str>) -> Option<String> {
     if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
         return Some(clean_escaped_url(trimmed));
     }
-    if let Some(seed) = key_seed {
-        decrypt_spade_url(trimmed, seed)
+    let decoded = decode_base64_flexible(trimmed).ok()?;
+    if decoded.is_empty() {
+        return None;
+    }
+    if decoded[0] == 0xa8 {
+        let seed = key_seed?;
+        return decrypt_spade_url(trimmed, seed)
             .ok()
             .map(|u| clean_escaped_url(&u))
-            .filter(|u| !u.is_empty())
+            .filter(|u| !u.is_empty());
+    }
+    let as_str = std::str::from_utf8(&decoded).ok()?.trim();
+    if as_str.starts_with("https://") || as_str.starts_with("http://") {
+        Some(clean_escaped_url(as_str))
     } else {
-        Some(clean_escaped_url(trimmed))
+        None
     }
 }
 
@@ -2843,6 +2872,8 @@ fn parse_play_model_object(
 
         let encrypted = if let Some(ei) = enc_info {
             ei.get("encrypt").and_then(parse_loose_bool).unwrap_or(true)
+        } else if let Some(flag) = item.get("encrypt").and_then(parse_loose_bool) {
+            flag
         } else {
             spade_a.is_some()
         };
@@ -2987,11 +3018,13 @@ mod tests {
             body,
             &cookies,
             "11111111-2222-4333-8444-555555555555",
+            "redmi-25053rt47c",
             1_796_800_000_000,
         )
         .unwrap();
         assert_eq!(sess.device_id, "3427596767620026");
         assert_eq!(sess.install_id, "3427596767624122");
+        assert_eq!(sess.profile_id, "redmi-25053rt47c");
         assert!(!sess.cookie.to_ascii_lowercase().contains("ttreq"));
         assert!(sess.cookie.contains("install_id=3427596767624122"));
     }
@@ -3135,57 +3168,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_web_search_filters_unrelated_fallback_and_never_matches_ids_or_urls() {
-        let body = json!({
-            "searchList": [
-                {
-                    "name": "初见玫瑰",
-                    "keyword": "7710503618658454553",
-                    "video_data": {
-                        "series_id": "7710503618658454553",
-                        "series_title": "初见玫瑰",
-                        "series_intro": "浪漫都市故事",
-                        "series_cover": "https://p3-novel.byteimg.com/novel-pic/rose~tplv-shrink:640:0.image",
-                        "episode_cnt": 78,
-                        "tags": ["甜宠"]
-                    }
-                },
-                {
-                    "name": "完全不相关的热推短剧",
-                    "keyword": "7710503618658454999",
-                    "video_data": {
-                        "series_id": "7710503618658454999",
-                        "series_title": "完全不相关的热推短剧",
-                        "series_intro": "玄幻修仙",
-                        "series_cover": "https://p3-novel.byteimg.com/novel-pic/玫瑰_url_only~tplv-shrink:640:0.image",
-                        "episode_cnt": 100
-                    }
-                }
-            ],
-            "totalCount": 2,
-            "pageNum": 1,
-            "totalPages": 1,
-            "hasMore": false
-        });
-        let raw = serde_json::to_vec(&body).unwrap();
-
-        // Keyword "玫瑰" matches only the first drama, NOT the second whose cover URL has "玫瑰".
-        let matched = parse_web_search_response(&raw, "玫瑰").unwrap();
-        assert_eq!(matched.items.len(), 1);
-        assert_eq!(matched.items[0].series_id, "7710503618658454553");
-
-        // Searching by numeric series_id must NOT match via series_id / keyword field.
-        let by_id = parse_web_search_response(&raw, "7710503618658454999").unwrap();
-        assert!(by_id.items.is_empty());
-    }
-
-    #[test]
-    fn parse_app_search_skips_header_cells_and_reads_cursor() {
+    fn parse_app_search_supports_tab29_lynx_nested_album_filter_alias_and_tail_cutoff() {
         let body = json!({
             "code": 0,
             "search_tabs": [
                 {
-                    "tab_type": 11,
+                    "tab_type": 29,
                     "has_more": true,
                     "next_offset": 6,
                     "search_id": "s123",
@@ -3198,21 +3186,57 @@ mod tests {
                                 "series_id": "7710503618658454553",
                                 "vid": "7710505458045291545",
                                 "title": "初见玫瑰",
+                                "alias_name": "初见玫瑰第二季",
                                 "cover": "https://p3-reading-sign.fqnovelpic.com/novel-pic/rose~tplv.heic",
                                 "episode_cnt": 78
+                            }]
+                        },
+                        {
+                            "video_data": [{
+                                "series_id": "7710503618658454888",
+                                "title": "初见玫瑰合集",
+                                "content_type": 1003
+                            }]
+                        },
+                        {
+                            "lynx_data": serde_json::to_string(&json!({
+                                "cell_data": [{
+                                    "video_data": [{
+                                        "series_id": "7710503618658454777",
+                                        "vid": "7710505458045291777",
+                                        "title": "玫瑰恋人",
+                                        "episode_cnt": 60
+                                    }]
+                                }]
+                            })).unwrap()
+                        },
+                        {
+                            "video_data": [{
+                                "series_id": "7710503618658454999",
+                                "vid": "7710505458045291999",
+                                "title": "完全不相关短剧",
+                                "cover": "https://p3-novel.byteimg.com/novel-pic/玫瑰_url_only~tplv-shrink:640:0.image",
+                                "episode_cnt": 100
                             }]
                         }
                     ]
                 }
             ]
         });
-        let res = parse_app_search_response(&serde_json::to_vec(&body).unwrap()).unwrap();
-        assert_eq!(res.items.len(), 1);
-        assert_eq!(res.items[0].title, "初见玫瑰");
+        let raw = serde_json::to_vec(&body).unwrap();
+        let res = parse_app_search_response(&raw, "玫瑰").unwrap();
+        assert_eq!(res.items.len(), 2);
+        assert_eq!(res.items[0].title, "初见玫瑰第二季");
+        assert_eq!(res.items[1].series_id, "7710503618658454777");
         assert!(res.next_cursor.has_more);
         assert_eq!(res.next_cursor.search_id, "s123");
         assert_eq!(res.next_cursor.passback, "p456");
         assert_eq!(res.next_cursor.offset, 6);
+
+        // Searching by numeric series_id must NOT match via series_id or cover URL.
+        let by_id = parse_app_search_response(&raw, "7710503618658454999").unwrap();
+        assert!(by_id.items.is_empty());
+        assert!(!by_id.next_cursor.has_more);
     }
 
     #[test]
@@ -3304,6 +3328,27 @@ mod tests {
         assert_eq!(big_detail.tags, vec!["玄幻", "热血"]);
         assert_eq!(big_detail.heat_text.as_deref(), Some("5768万热度"));
 
+        // Direct `data.video_data` layout returned by `POST /novel/player/video_detail/v1/`.
+        let direct_body = json!({
+            "code": 0,
+            "data": {
+                "video_data": {
+                    "series_id": "7710503618658454553",
+                    "series_title": "初见玫瑰",
+                    "episode_cnt": 1,
+                    "video_list": [
+                        {"vid": "100", "vid_index": 1, "series_id": "7710503618658454553", "title": "第一集", "duration": 90, "vertical": true}
+                    ]
+                }
+            }
+        });
+        let direct_raw = serde_json::to_vec(&direct_body).unwrap();
+        let direct_detail =
+            parse_detail_preload_response(&direct_raw, "7710503618658454553").unwrap();
+        assert_eq!(direct_detail.episodes.len(), 1);
+        assert_eq!(direct_detail.episodes[0].vid, "100");
+        assert!(parse_detail_preload_response(&direct_raw, "9999999999999999999").is_err());
+
         // Server error code fails closed even if data is absent.
         let err_body = br#"{"code":103001,"message":"invalid param"}"#;
         let err = parse_detail_preload_response(err_body, "7710503618658454553").unwrap_err();
@@ -3393,6 +3438,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(model_obj.candidates.len(), 2);
+
+        // Verify `multi_video_model/player/v1` (`data["1004"][vid]`) and Base64-encoded URLs.
+        use base64::Engine as _;
+        let b64_main = base64::engine::general_purpose::STANDARD
+            .encode("https://v5-reading-video-b.qznovelvod.com/720p.mp4");
+        let b64_bak = base64::engine::general_purpose::STANDARD
+            .encode("https://v9-reading-videocdn.qznovelvod.com/720p.mp4");
+        let grouped = json!({
+            "code": 0,
+            "data": {
+                "1004": {
+                    "7710505458045291545": {
+                        "video_model": serde_json::to_string(&json!({
+                            "video_id": "v_b64",
+                            "video_duration": 90.0,
+                            "url_expire": 1798126664,
+                            "video_list": [{
+                                "definition": "720p",
+                                "codec_type": "bytevc1",
+                                "vwidth": 720,
+                                "vheight": 1280,
+                                "bitrate": 400000,
+                                "main_url": b64_main,
+                                "backup_url_1": b64_bak,
+                                "encrypt": true,
+                                "spade_a": spade_a
+                            }]
+                        })).unwrap()
+                    }
+                }
+            }
+        });
+        let parsed_b64 = parse_video_tab_response(
+            &serde_json::to_vec(&grouped).unwrap(),
+            "7710505458045291545",
+        )
+        .unwrap();
+        let selected_b64 = select_best_stream(&parsed_b64, QualityPref::Auto).unwrap();
+        assert_eq!(
+            selected_b64.primary_url,
+            "https://v5-reading-video-b.qznovelvod.com/720p.mp4"
+        );
+        assert_eq!(
+            selected_b64.fallback_urls,
+            vec!["https://v9-reading-videocdn.qznovelvod.com/720p.mp4"]
+        );
     }
 
     #[test]

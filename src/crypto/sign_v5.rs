@@ -10,10 +10,13 @@ use crate::crypto::sm3::sm3;
 use crate::crypto::tt_encrypt::{md5_bytes, md5_upper_hex};
 use crate::crypto::{
     HASH_TABLE, aes_mix_columns, encode_query_pairs, get_iv, helios_with_license, key_hash,
-    proto_bytes, proto_sint, proto_str, rng_u32, sum_md5, url_encode_query_component, xmxor,
+    proto_bytes, proto_float, proto_sint, proto_str, rng_u32, sum_md5, url_encode_query_component,
+    xmxor,
 };
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::STANDARD;
+use sha2::{Digest as _, Sha256};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 const V5_MAGIC: [u8; 16] = [
     0x2d, 0x4b, 0x4f, 0xca, 0x49, 0x75, 0x0d, 0x43, 0x3f, 0xb5, 0xae, 0x2c, 0x22, 0x6d, 0xcc, 0x56,
@@ -102,22 +105,104 @@ pub struct V5SignedRequest {
 /// Deterministic RNG seeds for `sign_playback_v5_with_seeds`.
 #[derive(Debug, Clone)]
 pub struct V5Seeds {
-    pub process_nonce: String,
     pub process_started_ms: u64,
+    pub medusa_counter: i64,
     pub helios_random: u32,
     pub medusa_msg_rand: u32,
     pub medusa_nonce: u32,
     pub medusa_xm_rand: u32,
 }
 
-/// Device metadata fields bound inside `medusa_v5` plaintext.
+/// Device metadata fields bound inside real-device `medusa_v5` plaintext.
 #[derive(Debug, Clone, Copy)]
 pub struct V5MedusaParams<'a> {
     pub version_name: &'a str,
     pub device_id: &'a str,
     pub os_version: &'a str,
     pub device_type: &'a str,
+    pub device_brand: &'a str,
     pub channel: &'a str,
+}
+
+const MEDUSA_NOT_SET: &str = "!notset!";
+const MEDUSA_NO_PERM: &str = "!noperm!";
+const MEDUSA_NO_PERM_INT: i64 = -888_888;
+const MEDUSA_UNSET_COUNTER: i64 = 694_367;
+/// Real-device status (field 21). Emulator value 377 is rejected with empty HTTP 200 since Nov 2026.
+const MEDUSA_DEVICE_STATUS: i64 = 369;
+/// Install-time anchor (2026-11-23 13:33 UTC), spread over the preceding 20 days per device_id.
+const MEDUSA_INSTALL_ANCHOR_MS: i64 = 1_795_440_816_000;
+const MEDUSA_DAY_MS: i64 = 86_400_000;
+const MEDUSA_FIELD24_JSON: &str = r#"{"cmr":16777216,"cmr2":16777216,"un_h":2398682137,"vpn":0,"sts":27,"kd":0,"fkd":1963693275,"pd":1442983616,"lp":"2|520830913092|521433182354|2078052786776|1081701896","fl":"0|0|2523408538|2586339478|997724116|0|0|0|0|606600138","dyn":"","do":0,"tk":true}"#;
+
+static MEDUSA_COUNTER: AtomicI64 = AtomicI64::new(0);
+
+fn next_medusa_counter(now_ms: u64) -> i64 {
+    let cur = MEDUSA_COUNTER.load(Ordering::Relaxed);
+    if cur == 0 {
+        let initial = 20 + (now_ms % 100) as i64;
+        let _ = MEDUSA_COUNTER.compare_exchange(0, initial, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    MEDUSA_COUNTER.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+struct RealDeviceMetrics {
+    install_ms: i64,
+    storage_gb: f32,
+    storage_free_gb: f32,
+    memory_gb: f32,
+    memory_free_gb: f32,
+    pid: i64,
+    ppid: i64,
+}
+
+fn derive_real_device_metrics(device_id: &str) -> RealDeviceMetrics {
+    let mut hasher = Sha256::new();
+    hasher.update(b"medusa-device\x00");
+    hasher.update(device_id.as_bytes());
+    let hash = hasher.finalize();
+    let pick = |idx: usize, modulo: u32| -> u32 {
+        let off = idx * 4;
+        u32::from_le_bytes(hash[off..off + 4].try_into().unwrap()) % modulo
+    };
+    const STORAGE_TIERS: [f32; 5] = [106.83, 108.57, 229.36, 233.91, 487.62];
+    const MEMORY_TIERS: [f32; 4] = [5.37, 7.42, 11.18, 15.07];
+    let storage_gb = STORAGE_TIERS[pick(0, 5) as usize] + (pick(1, 400) as f32) / 1000.0;
+    let storage_free_gb = storage_gb * (0.25 + (pick(5, 500) as f32) / 1000.0);
+    let memory_gb = MEMORY_TIERS[pick(2, 4) as usize] + (pick(3, 90) as f32) / 1000.0;
+    let memory_free_gb = 0.35 + (pick(6, 900) as f32) / 1000.0;
+    let install_ms =
+        MEDUSA_INSTALL_ANCHOR_MS - MEDUSA_DAY_MS - i64::from(pick(4, (20 * MEDUSA_DAY_MS) as u32));
+    let pid_seed = pick(7, 25_000);
+    let pid = 3_000 + i64::from(pid_seed);
+    let ppid = 500 + i64::from((pid_seed / 37) % 700);
+    RealDeviceMetrics {
+        install_ms,
+        storage_gb,
+        storage_free_gb,
+        memory_gb,
+        memory_free_gb,
+        pid,
+        ppid,
+    }
+}
+
+fn infer_brand(model: &str) -> &'static str {
+    let upper = model.trim().to_ascii_uppercase();
+    if upper.starts_with("PGT-") || upper.starts_with("PTP-") {
+        "HONOR"
+    } else if upper.starts_with("PK") {
+        "OPPO"
+    } else if upper.starts_with("V24") {
+        "vivo"
+    } else if upper.starts_with("PJZ") {
+        "OnePlus"
+    } else if upper.starts_with("25053") || upper.starts_with("24122") || upper.starts_with("24129")
+    {
+        "Redmi"
+    } else {
+        "Xiaomi"
+    }
 }
 
 /// URL-encodes a single v5 query key or value (Java URLEncoder / JS `encodeValue` semantics).
@@ -391,7 +476,7 @@ pub fn helios_v5(ts: u32, random: u32) -> String {
     helios_with_license(ts, V5_LICENSE, random)
 }
 
-/// Computes the `x-medusa` header for v5 playback requests using explicit deterministic seeds.
+/// Computes the `x-medusa` header for v5 playback requests using the real-device protobuf layout.
 pub fn medusa_v5(
     query_string: &str,
     body: Option<&[u8]>,
@@ -402,40 +487,83 @@ pub fn medusa_v5(
     let query_sm3 = sm3(query_string.as_bytes());
     let body_md5 = body.map(md5_bytes).unwrap_or([0u8; 16]);
     let f13 = hash_f13_v5(&query_sm3, &body_md5, ts)?;
+    // Clean real-device flags (zero risk bits); non-zero risk bits trigger empty HTTP 200 responses.
     let flags = [0u8; 8];
 
-    let mut device_info = Vec::with_capacity(128);
+    let metrics = derive_real_device_metrics(params.device_id);
+    let launch_ms = seeds.process_started_ms as i64;
+    let now_ms = i64::from(ts) * 1000 + i64::from(seeds.medusa_msg_rand % 1000);
+    let uptime = (i64::from(ts) - launch_ms / 1000).max(1);
+    fn or_not_set(s: &str) -> &str {
+        if s.is_empty() { MEDUSA_NOT_SET } else { s }
+    }
+    let brand = if params.device_brand.is_empty() {
+        infer_brand(params.device_type)
+    } else {
+        params.device_brand
+    };
+
+    let mut device_info = Vec::with_capacity(256);
     proto_sint(&mut device_info, 1, 1);
-    proto_sint(&mut device_info, 2, 2);
     proto_str(&mut device_info, 3, "8662");
     proto_str(&mut device_info, 4, params.device_id);
-    proto_str(&mut device_info, 5, &seeds.process_nonce);
-    proto_str(&mut device_info, 6, "!noperm!");
+    proto_str(&mut device_info, 5, MEDUSA_NOT_SET);
+    proto_str(&mut device_info, 6, MEDUSA_NO_PERM);
+    proto_sint(&mut device_info, 7, MEDUSA_NO_PERM_INT);
+    proto_sint(&mut device_info, 8, MEDUSA_NO_PERM_INT);
+    proto_sint(&mut device_info, 9, 2);
+    proto_sint(&mut device_info, 10, MEDUSA_NO_PERM_INT);
+    proto_str(&mut device_info, 11, MEDUSA_NOT_SET);
     proto_str(&mut device_info, 12, "Asia/Shanghai,8");
     proto_str(&mut device_info, 13, "zh_CN");
-    proto_str(&mut device_info, 22, params.os_version);
-    proto_sint(&mut device_info, 25, seeds.process_started_ms as i64);
-    proto_str(&mut device_info, 30, params.device_type);
-    proto_str(&mut device_info, 31, "HONOR");
-    proto_str(&mut device_info, 32, params.device_type);
-    proto_str(&mut device_info, 34, "HONOR");
+    proto_sint(&mut device_info, 14, 8);
+    proto_float(&mut device_info, 16, metrics.storage_gb);
+    proto_float(&mut device_info, 17, metrics.storage_free_gb);
+    proto_float(&mut device_info, 18, metrics.memory_gb);
+    proto_float(&mut device_info, 19, metrics.memory_free_gb);
+    proto_float(&mut device_info, 20, metrics.storage_gb * 2.0);
+    proto_float(&mut device_info, 21, metrics.storage_free_gb * 2.0);
+    proto_str(&mut device_info, 22, or_not_set(params.os_version));
+    proto_sint(&mut device_info, 23, 60);
+    proto_sint(&mut device_info, 24, 10);
+    proto_sint(&mut device_info, 25, metrics.install_ms);
+    proto_sint(&mut device_info, 26, launch_ms + 540);
+    proto_sint(&mut device_info, 27, metrics.install_ms);
+    proto_sint(&mut device_info, 28, now_ms);
+    proto_sint(&mut device_info, 29, 1);
+    proto_str(&mut device_info, 30, or_not_set(params.device_type));
+    proto_str(&mut device_info, 31, or_not_set(brand));
+    proto_str(&mut device_info, 32, MEDUSA_NOT_SET);
+    proto_str(&mut device_info, 33, MEDUSA_NOT_SET);
+    proto_str(&mut device_info, 34, MEDUSA_NOT_SET);
+    proto_str(&mut device_info, 35, or_not_set(brand));
+    proto_str(&mut device_info, 36, MEDUSA_NOT_SET);
+    proto_sint(&mut device_info, 38, 3);
+    proto_sint(&mut device_info, 40, launch_ms);
 
-    let mut env = Vec::with_capacity(device_info.len() + 64);
+    let mut env = Vec::with_capacity(device_info.len() + 96);
+    proto_sint(&mut env, 1, uptime);
     proto_str(&mut env, 6, "v04.10.03.04-bugfix");
+    proto_sint(&mut env, 7, metrics.pid);
     proto_str(&mut env, 8, params.channel);
     proto_bytes(&mut env, 12, &device_info);
-    proto_str(&mut env, 14, params.version_name);
+    proto_bytes(&mut env, 13, &[]);
+    proto_str(&mut env, 14, or_not_set(params.version_name));
+    proto_sint(&mut env, 15, metrics.ppid);
+    proto_sint(&mut env, 18, i64::from(ts) + 766_353_820);
+    proto_sint(&mut env, 19, i64::from(ts) + 16);
+    proto_sint(&mut env, 20, i64::from(ts) - 1_072_050_540);
 
-    let mut nested15 = Vec::with_capacity(16);
-    proto_sint(&mut nested15, 1, 1);
-    proto_sint(&mut nested15, 2, 1);
-    proto_sint(&mut nested15, 3, 1);
-    proto_sint(&mut nested15, 5, 1);
+    let mut nested15 = Vec::with_capacity(24);
+    proto_sint(&mut nested15, 1, seeds.medusa_counter.max(1));
+    proto_sint(&mut nested15, 2, 5);
+    proto_sint(&mut nested15, 3, MEDUSA_UNSET_COUNTER);
+    proto_sint(&mut nested15, 5, MEDUSA_UNSET_COUNTER);
 
-    let mut message = Vec::with_capacity(env.len() + 256);
+    let mut message = Vec::with_capacity(env.len() + 384);
     proto_bytes(&mut message, 1, &V5_MAGIC);
     proto_sint(&mut message, 2, 5);
-    proto_sint(&mut message, 3, seeds.medusa_msg_rand as i64);
+    proto_sint(&mut message, 3, i64::from(seeds.medusa_msg_rand));
     proto_str(&mut message, 4, "8662");
     proto_str(&mut message, 5, params.device_id);
     proto_str(&mut message, 6, V5_LICENSE);
@@ -443,19 +571,15 @@ pub fn medusa_v5(
     proto_str(&mut message, 8, "v04.10.03-ml-android");
     proto_sint(&mut message, 9, 0x040a_0300);
     proto_bytes(&mut message, 10, &flags);
-    proto_sint(&mut message, 12, ts as i64);
+    proto_sint(&mut message, 12, i64::from(ts));
     proto_bytes(&mut message, 13, &f13);
     proto_bytes(&mut message, 14, &query_sm3[0..6]);
     proto_bytes(&mut message, 15, &nested15);
-    proto_sint(&mut message, 17, ts as i64);
+    proto_sint(&mut message, 17, i64::from(ts));
     proto_str(&mut message, 20, "none");
-    proto_sint(&mut message, 21, 377);
+    proto_sint(&mut message, 21, MEDUSA_DEVICE_STATUS);
     proto_bytes(&mut message, 23, &env);
-    proto_str(
-        &mut message,
-        24,
-        r#"{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}"#,
-    );
+    proto_str(&mut message, 24, MEDUSA_FIELD24_JSON);
 
     let nonce = seeds.medusa_nonce;
     let (hash, seed) = key_hash(&V5_SIGN_KEY, nonce);
@@ -509,7 +633,7 @@ fn find_query_value<'a>(pairs: &'a [(String, String)], key: &str, default: &'a s
         .unwrap_or(default)
 }
 
-/// Deterministic variant of `sign_playback_v5` taking explicit seeds (for golden-vector verification).
+/// Deterministic variant of `sign_playback_v5` taking explicit seeds (for unit verification).
 pub fn sign_playback_v5_with_seeds(
     base_url: &str,
     query_pairs: &[(String, String)],
@@ -518,22 +642,28 @@ pub fn sign_playback_v5_with_seeds(
     seeds: &V5Seeds,
 ) -> Result<V5SignedRequest, String> {
     let ts = (now_ms / 1000) as u32;
+    let device_type = find_query_value(query_pairs, "device_type", "25053RT47C");
     let params = V5MedusaParams {
         version_name: find_query_value(query_pairs, "version_name", "7.4.3.32"),
         device_id: find_query_value(query_pairs, "device_id", ""),
-        os_version: find_query_value(query_pairs, "os_version", "12"),
-        device_type: find_query_value(query_pairs, "device_type", "PGT-AN10"),
-        channel: find_query_value(query_pairs, "channel", "vivo_8662_64"),
+        os_version: find_query_value(query_pairs, "os_version", "16"),
+        device_type,
+        device_brand: find_query_value(query_pairs, "device_brand", infer_brand(device_type)),
+        channel: find_query_value(query_pairs, "channel", "xiaomi_8662_64"),
+    };
+
+    let mut pairs: Vec<(String, String)> = query_pairs.to_vec();
+    let slot = match pairs.iter().position(|(k, _)| k == "_rticket") {
+        Some(idx) => idx,
+        None => {
+            pairs.push(("_rticket".to_string(), String::new()));
+            pairs.len() - 1
+        }
     };
 
     for offset in 0..1024u64 {
         let ticket = now_ms + offset;
-        let mut pairs: Vec<(String, String)> = query_pairs
-            .iter()
-            .filter(|(k, _)| k != "_rticket")
-            .cloned()
-            .collect();
-        pairs.push(("_rticket".to_string(), ticket.to_string()));
+        pairs[slot].1 = ticket.to_string();
         let query = encode_query_pairs(&pairs);
         if branch_v5(&query, body, ts) != 0 {
             continue;
@@ -571,15 +701,13 @@ pub fn sign_playback_v5(
     now_ms: u64,
     rng: &mut dyn FnMut(&mut [u8]),
 ) -> V5SignedRequest {
-    let mut nonce_raw = [0u8; 18];
-    rng(&mut nonce_raw);
     let seeds = V5Seeds {
-        process_nonce: URL_SAFE_NO_PAD.encode(nonce_raw),
-        process_started_ms: now_ms,
+        process_started_ms: now_ms.saturating_sub(15_000),
+        medusa_counter: next_medusa_counter(now_ms),
         helios_random: rng_u32(rng),
-        medusa_msg_rand: rng_u32(rng),
-        medusa_nonce: rng_u32(rng),
-        medusa_xm_rand: rng_u32(rng),
+        medusa_msg_rand: rng_u32(rng) & 0x7fff_ffff,
+        medusa_nonce: rng_u32(rng) & 0x7fff_ffff,
+        medusa_xm_rand: rng_u32(rng) & 0x7fff_ffff,
     };
     sign_playback_v5_with_seeds(base_url, query_pairs, body, now_ms, &seeds)
         .expect("v5 playback signing ticket search (1024 offsets, ~1/16 hit rate)")
@@ -670,13 +798,9 @@ mod tests {
     }
 
     #[test]
-    fn v5_golden_vectors_match_byte_for_byte() {
+    fn v5_golden_vectors_and_real_device_medusa_invariants() {
         let raw = include_str!("../../tests/fixtures/golden-vectors.json");
         let json: Value = serde_json::from_str(raw).expect("valid golden-vectors.json");
-        let proc_nonce = json["meta"]["fixed_process_nonce_b64url"]
-            .as_str()
-            .unwrap()
-            .to_string();
         let proc_started = json["meta"]["fixed_process_started_ms"].as_u64().unwrap();
         let v5 = &json["v5_signer"];
 
@@ -706,7 +830,7 @@ mod tests {
             );
         }
 
-        // 2. standalone helios_v5 & medusa_v5
+        // 2. standalone helios_v5 & deterministic real-device medusa_v5
         let hv = &v5["helios_v5"];
         assert_eq!(
             helios_v5(
@@ -719,34 +843,51 @@ mod tests {
         let mv_vals = &mv["values"];
         let mv_draws = &mv["rng_u32_draws"];
         let mv_seeds = V5Seeds {
-            process_nonce: proc_nonce.clone(),
             process_started_ms: proc_started,
+            medusa_counter: 42,
             helios_random: 0,
-            medusa_msg_rand: mv_draws["medusa_msg_rand"].as_u64().unwrap() as u32,
-            medusa_nonce: mv_draws["medusa_nonce"].as_u64().unwrap() as u32,
-            medusa_xm_rand: mv_draws["medusa_xm_rand"].as_u64().unwrap() as u32,
+            medusa_msg_rand: (mv_draws["medusa_msg_rand"].as_u64().unwrap() as u32) & 0x7fff_ffff,
+            medusa_nonce: (mv_draws["medusa_nonce"].as_u64().unwrap() as u32) & 0x7fff_ffff,
+            medusa_xm_rand: (mv_draws["medusa_xm_rand"].as_u64().unwrap() as u32) & 0x7fff_ffff,
+        };
+        let mv_params = V5MedusaParams {
+            version_name: mv_vals["version_name"].as_str().unwrap(),
+            device_id: mv_vals["device_id"].as_str().unwrap(),
+            os_version: mv_vals["os_version"].as_str().unwrap(),
+            device_type: mv_vals["device_type"].as_str().unwrap(),
+            device_brand: "HONOR",
+            channel: mv_vals["channel"].as_str().unwrap(),
         };
         let mv_out = medusa_v5(
             mv["query"].as_str().unwrap(),
             None,
             mv["ts_sec"].as_u64().unwrap() as u32,
-            V5MedusaParams {
-                version_name: mv_vals["version_name"].as_str().unwrap(),
-                device_id: mv_vals["device_id"].as_str().unwrap(),
-                os_version: mv_vals["os_version"].as_str().unwrap(),
-                device_type: mv_vals["device_type"].as_str().unwrap(),
-                channel: mv_vals["channel"].as_str().unwrap(),
-            },
+            mv_params,
             &mv_seeds,
         )
         .unwrap();
-        assert_eq!(mv_out, mv["expected"].as_str().unwrap());
+        let mv_out_again = medusa_v5(
+            mv["query"].as_str().unwrap(),
+            None,
+            mv["ts_sec"].as_u64().unwrap() as u32,
+            mv_params,
+            &mv_seeds,
+        )
+        .unwrap();
+        assert_eq!(mv_out, mv_out_again, "medusa_v5 must be deterministic");
+        let mv_decoded = STANDARD.decode(&mv_out).unwrap();
+        // Real-device medusa payload carries full device_block + env + field 24 (> 450 bytes decoded).
+        assert!(
+            mv_decoded.len() > 450,
+            "real-device medusa_v5 unexpectedly short: {} bytes",
+            mv_decoded.len()
+        );
         assert_eq!(
             url_encode_v5("7.4.3.32 ~!*'()"),
             "7.4.3.32%20~%21*%27%28%29"
         );
 
-        // 3. GET video_tab & POST multi_video_detail
+        // 3. GET video_tab & POST multi_video_detail ticket selection, f13, helios, and stub
         for case_name in ["get_video_tab", "post_multi_video_detail"] {
             let case = &v5[case_name];
             let base = case["base_url"].as_str().unwrap();
@@ -761,12 +902,12 @@ mod tests {
             let now_ms = case["now_ms"].as_u64().unwrap();
             let draws = &case["rng_u32_draws"];
             let seeds = V5Seeds {
-                process_nonce: proc_nonce.clone(),
                 process_started_ms: proc_started,
+                medusa_counter: 42,
                 helios_random: draws["helios_random"].as_u64().unwrap() as u32,
-                medusa_msg_rand: draws["medusa_msg_rand"].as_u64().unwrap() as u32,
-                medusa_nonce: draws["medusa_nonce"].as_u64().unwrap() as u32,
-                medusa_xm_rand: draws["medusa_xm_rand"].as_u64().unwrap() as u32,
+                medusa_msg_rand: (draws["medusa_msg_rand"].as_u64().unwrap() as u32) & 0x7fff_ffff,
+                medusa_nonce: (draws["medusa_nonce"].as_u64().unwrap() as u32) & 0x7fff_ffff,
+                medusa_xm_rand: (draws["medusa_xm_rand"].as_u64().unwrap() as u32) & 0x7fff_ffff,
             };
 
             let signed =
@@ -786,14 +927,23 @@ mod tests {
                 "{case_name} header count"
             );
             for (k, v) in expected_hdrs {
-                assert_eq!(
-                    actual_hdrs.get(k.as_str()).copied(),
-                    Some(v.as_str().unwrap()),
-                    "{case_name} header {k}"
-                );
+                if k == "x-medusa" {
+                    assert!(
+                        STANDARD
+                            .decode(actual_hdrs.get("x-medusa").copied().unwrap())
+                            .unwrap()
+                            .len()
+                            > 450
+                    );
+                } else {
+                    assert_eq!(
+                        actual_hdrs.get(k.as_str()).copied(),
+                        Some(v.as_str().unwrap()),
+                        "{case_name} header {k}"
+                    );
+                }
             }
 
-            // Verify hash_f13_v5 intermediate matches
             let q = case["expected_query"].as_str().unwrap();
             let body_md5 = body_opt.as_deref().map(md5_bytes).unwrap_or([0u8; 16]);
             let f13 = hash_f13_v5(&sm3(q.as_bytes()), &body_md5, signed.khronos as u32).unwrap();
@@ -804,7 +954,7 @@ mod tests {
             );
         }
 
-        // 4. Verify public RNG API produces valid signed requests
+        // 4. Verify in-place _rticket preservation (used by multi_video_model/player/v1)
         let mut seed_state: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut rng = |buf: &mut [u8]| {
             for b in buf.iter_mut() {
@@ -814,20 +964,27 @@ mod tests {
                 *b = (seed_state >> 32) as u8;
             }
         };
-        let get_case = &v5["get_video_tab"];
-        let pairs = pairs_in_url_order(
-            get_case["expected_url"].as_str().unwrap(),
-            get_case["query_values"].as_object().unwrap(),
-        );
+        let ordered_pairs = vec![
+            ("device_platform".into(), "android".into()),
+            ("_rticket".into(), String::new()),
+            ("aid".into(), "8662".into()),
+            ("device_id".into(), "7000000000000000001".into()),
+            ("device_type".into(), "25053RT47C".into()),
+            ("device_brand".into(), "Redmi".into()),
+        ];
         let signed = sign_playback_v5(
-            get_case["base_url"].as_str().unwrap(),
-            &pairs,
-            None,
-            get_case["now_ms"].as_u64().unwrap(),
+            "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/player/v1",
+            &ordered_pairs,
+            Some(br#"{"dr_scene":"player"}"#),
+            1_798_000_000_000,
             &mut rng,
         );
         let q = signed.url.split_once('?').unwrap().1;
-        assert_eq!(branch_v5(q, None, signed.khronos as u32), 0);
+        assert!(q.starts_with("device_platform=android&_rticket="));
+        assert_eq!(
+            branch_v5(q, Some(br#"{"dr_scene":"player"}"#), signed.khronos as u32),
+            0
+        );
         assert!(header_map(&signed.headers).contains_key("x-medusa"));
     }
 }

@@ -34,28 +34,188 @@ pub struct HttpRequestSpec {
 /// Desktop Chrome User-Agent for unsigned `hongguoduanju.com` web requests.
 pub const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 
-/// Hongguo v5 mobile playback User-Agent (`7.3.9.32`, PGT-AN10).
-pub const V5_PLAYBACK_UA: &str = "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)";
+/// Realistic Android phone profile rotated across anonymous device registrations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceProfile {
+    pub id: &'static str,
+    pub model: &'static str,
+    pub brand: &'static str,
+    pub manufacturer: &'static str,
+    pub os_version: &'static str,
+    pub os_api: &'static str,
+    pub dpi: &'static str,
+    pub resolution_x: &'static str,
+    pub resolution_star: &'static str,
+    pub rom: &'static str,
+    pub rom_version: &'static str,
+    pub build_id: &'static str,
+    pub channel: &'static str,
+}
 
-/// Hongguo anonymous device registration User-Agent (`7.4.3.32`, Redmi `25053RT47C`).
-pub const REGISTER_UA: &str = "com.phoenix.read/74332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
+impl DeviceProfile {
+    pub fn cronet_ua(self, version_code: &str) -> String {
+        format!(
+            "com.phoenix.read/{version_code} (Linux; U; Android {}; zh_CN; {}; Build/{}; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)",
+            self.os_version, self.model, self.build_id
+        )
+    }
 
-/// Signed `GET /reading/bookapi/video_tab/multi_video_model/v1/` playback hosts in priority order.
-pub const VIDEO_TAB_HOSTS: [&str; 3] = [
+    pub fn simple_ua(self, version_code: &str) -> String {
+        format!(
+            "com.phoenix.read/{version_code} (Linux; U; Android {}; zh_CN; {}; Build/{})",
+            self.os_version, self.model, self.build_id
+        )
+    }
+}
+
+/// Curated real-device Android profiles rotated across anonymous `device_register` sessions.
+pub const DEVICE_PROFILES: [DeviceProfile; 6] = [
+    DeviceProfile {
+        id: "redmi-25053rt47c",
+        model: "25053RT47C",
+        brand: "Redmi",
+        manufacturer: "Redmi",
+        os_version: "16",
+        os_api: "36",
+        dpi: "520",
+        resolution_x: "1280x2772",
+        resolution_star: "1280*2772",
+        rom: "eng.root.20231116.160340",
+        rom_version: "W528JS release-keys",
+        build_id: "BP2A.250605.031.A3",
+        channel: "xiaomi_8662_64",
+    },
+    DeviceProfile {
+        id: "xiaomi-24117rk2cc",
+        model: "24117RK2CC",
+        brand: "Xiaomi",
+        manufacturer: "Xiaomi",
+        os_version: "15",
+        os_api: "35",
+        dpi: "480",
+        resolution_x: "1440x3200",
+        resolution_star: "1440*3200",
+        rom: "V816.0.12.0.VOKCNXM",
+        rom_version: "AQ3A.240829.003 release-keys",
+        build_id: "AQ3A.240829.003",
+        channel: "xiaomi_8662_64",
+    },
+    DeviceProfile {
+        id: "oppo-pkb110",
+        model: "PKB110",
+        brand: "OPPO",
+        manufacturer: "OPPO",
+        os_version: "15",
+        os_api: "35",
+        dpi: "480",
+        resolution_x: "1264x2780",
+        resolution_star: "1264*2780",
+        rom: "PKB110_15.0.0.401",
+        rom_version: "AP3A.240617.008 release-keys",
+        build_id: "AP3A.240617.008",
+        channel: "oppo_8662_64",
+    },
+    DeviceProfile {
+        id: "vivo-v2405a",
+        model: "V2405A",
+        brand: "vivo",
+        manufacturer: "vivo",
+        os_version: "15",
+        os_api: "35",
+        dpi: "480",
+        resolution_x: "1260x2800",
+        resolution_star: "1260*2800",
+        rom: "PD2405_A_15.0.9.5",
+        rom_version: "AP3A.240905.015 release-keys",
+        build_id: "AP3A.240905.015",
+        channel: "vivo_8662_64",
+    },
+    DeviceProfile {
+        id: "honor-ptp-an10",
+        model: "PTP-AN10",
+        brand: "HONOR",
+        manufacturer: "HONOR",
+        os_version: "15",
+        os_api: "35",
+        dpi: "480",
+        resolution_x: "1280x2800",
+        resolution_star: "1280*2800",
+        rom: "MagicOS 9.0.0.145",
+        rom_version: "HONORPTP-AN10 release-keys",
+        build_id: "HONORPTP-AN10",
+        channel: "honor_8662_64",
+    },
+    DeviceProfile {
+        id: "oneplus-pjz110",
+        model: "PJZ110",
+        brand: "OnePlus",
+        manufacturer: "OnePlus",
+        os_version: "15",
+        os_api: "35",
+        dpi: "560",
+        resolution_x: "1440x3168",
+        resolution_star: "1440*3168",
+        rom: "PJZ110_15.0.0.305",
+        rom_version: "AP3A.240617.008 release-keys",
+        build_id: "AP3A.240617.008",
+        channel: "oppo_8662_64",
+    },
+];
+
+/// Looks up a [`DeviceProfile`] by `profile_id`, defaulting cleanly to `DEVICE_PROFILES[0]`.
+pub fn device_profile_by_id(profile_id: &str) -> &'static DeviceProfile {
+    let id = profile_id.trim();
+    DEVICE_PROFILES
+        .iter()
+        .find(|p| p.id == id)
+        .unwrap_or(&DEVICE_PROFILES[0])
+}
+
+/// Picks a random [`DeviceProfile`] (optionally avoiding `exclude_id` when rotating).
+pub fn pick_device_profile(
+    exclude_id: Option<&str>,
+    rng: &mut dyn FnMut(&mut [u8]),
+) -> &'static DeviceProfile {
+    let mut raw = [0u8; 4];
+    rng(&mut raw);
+    let idx = (u32::from_le_bytes(raw) as usize) % DEVICE_PROFILES.len();
+    let chosen = &DEVICE_PROFILES[idx];
+    if exclude_id.is_some_and(|ex| !ex.is_empty() && ex == chosen.id) {
+        &DEVICE_PROFILES[(idx + 1) % DEVICE_PROFILES.len()]
+    } else {
+        chosen
+    }
+}
+
+/// Default mobile playback User-Agent (used for CDN media Range GETs).
+pub const V5_PLAYBACK_UA: &str = "com.phoenix.read/74332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)";
+
+/// Anonymous `POST /service/2/device_register/` hosts in priority order.
+pub const DEVICE_REGISTER_HOSTS: [&str; 5] = [
+    "log5-applog-lf.fqnovel.com",
+    "log5-applog-lq.fqnovel.com",
+    "log5-applog-hl.fqnovel.com",
+    "log3-applog-lf.fqnovel.com",
+    "log.snssdk.com",
+];
+
+/// Signed playback hosts (`video_tab` and `multi_video_model/player/v1`) in priority order.
+pub const VIDEO_TAB_HOSTS: [&str; 4] = [
     "api5-normal-sinfonlineb.fqnovel.com",
     "api5-normal-hl.fqnovel.com",
     "api5-normal-lf.fqnovel.com",
+    "api5-normal-sinfonlinea.fqnovel.com",
 ];
 
-/// Signed `POST /novel/player/multi_video_detail/preload/v1` episode-list hosts in priority order.
-pub const DETAIL_HOSTS: [&str; 2] = ["reading.snssdk.com", "api5-normal-sinfonlineb.fqnovel.com"];
-
-/// Internal User-Agent for v3 catalog/rank/category/danmaku requests (`7.3.5.32`).
-pub(crate) const CATALOG_UA: &str = "com.phoenix.read/73532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
-
-/// Internal User-Agent for v3 App search requests (`7.2.2.32`).
-pub(crate) const SEARCH_UA: &str =
-    "com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)";
+/// Signed episode-list hosts (`video_detail/v1/` primary and `multi_video_detail/preload/v1` fallback).
+pub const DETAIL_HOSTS: [&str; 6] = [
+    "api5-normal-sinfonlineb.fqnovel.com",
+    "api5-normal-sinfonlinea.fqnovel.com",
+    "api5-normal-sinfonlinec.fqnovel.com",
+    "api5-normal-hl.fqnovel.com",
+    "api5-normal-lf.fqnovel.com",
+    "reading.snssdk.com",
+];
 
 /// Internal User-Agent for fallback play API requests (`7.1.3.32`).
 pub(crate) const FALLBACK_VIDEO_UA: &str = "com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";

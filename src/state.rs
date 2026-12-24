@@ -49,6 +49,7 @@ pub struct DeviceSession {
     pub created_at_ms: u64,
     pub sticky_video_tab_host: Option<String>,
     pub sticky_host_until_ms: u64,
+    pub profile_id: String,
 }
 
 impl DeviceSession {
@@ -1162,6 +1163,7 @@ mod tests {
                 created_at_ms: 1_796_800_000_000,
                 sticky_video_tab_host: Some("api5-normal-sinfonlineb.fqnovel.com".into()),
                 sticky_host_until_ms: 1_796_800_600_000,
+                profile_id: String::new(),
             }),
             settings: PluginSettings {
                 quality: QualityPref::P1080,

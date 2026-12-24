@@ -56,21 +56,22 @@ use crate::{
         resolve_location, response_location, response_tt_token,
     },
     api::{
-        DETAIL_HOSTS, HttpFailure, HttpRequestSpec, VIDEO_TAB_HOSTS,
+        DETAIL_HOSTS, DEVICE_REGISTER_HOSTS, DeviceProfile, HttpFailure, HttpRequestSpec,
+        VIDEO_TAB_HOSTS,
         parser::{
             FeedPageResult, ResolvedPlayModel, SelectedStream, maybe_decompress_body,
             parse_app_category_response, parse_app_rank_response, parse_app_search_response,
             parse_danmaku_response, parse_detail_preload_response, parse_device_register_response,
             parse_fallback_play_response, parse_video_tab_response, parse_web_category_html,
-            parse_web_home_html, parse_web_rank_html, parse_web_search_response,
-            select_best_stream,
+            parse_web_home_html, parse_web_rank_html, select_best_stream,
         },
+        pick_device_profile,
         requests::{
             build_app_category_request, build_app_rank_request, build_app_search_request,
             build_danmaku_request, build_detail_preload_request, build_device_register_request,
-            build_fallback_play_request, build_video_tab_request, build_web_category_request,
-            build_web_home_request, build_web_rank_request, build_web_search_request,
-            media_download_headers,
+            build_fallback_play_request, build_player_v5_request, build_video_detail_request,
+            build_video_tab_request, build_web_category_request, build_web_home_request,
+            build_web_rank_request, media_download_headers,
         },
     },
     mp4::{MoovProbe, ProbeStep, build_streaming_plan},
@@ -149,8 +150,17 @@ const CONTROL_HTTP_READ_CHUNK: u32 = 256 * 1024;
 /// Sticky working `video_tab` host TTL (10 minutes).
 const STICKY_HOST_TTL_MS: u64 = 10 * 60 * 1_000;
 
-/// Cooldown after anonymous device registration failure or all-empty App responses (60 seconds).
+/// Cooldown after anonymous device registration failure (60 seconds).
 const DEVICE_COOLDOWN_MS: u64 = 60 * 1_000;
+
+/// Minimum interval between automatic anonymous device rotations after empty/110001 risk responses.
+const DEVICE_ROTATE_COOLDOWN_MS: u64 = 30 * 1_000;
+
+/// Number of `video_detail/v1/` hosts + 2 `multi_video_detail/preload/v1` V5 fallback routes.
+const DETAIL_ROUTE_COUNT: usize = DETAIL_HOSTS.len() + 2;
+
+/// Number of `multi_video_model/player/v1` V5 playback fallback hosts tried after `video_tab`.
+const PLAYER_V5_HOST_LIMIT: usize = 2;
 
 /// In-memory LRU capacity for fetched `DramaDetail` catalogs.
 const MAX_DETAIL_CACHE: usize = 24;
@@ -291,7 +301,11 @@ struct ResolvePipeline {
     selected: Option<SelectedStream>,
     video_tab_hosts: Vec<String>,
     video_tab_idx: usize,
+    player_v5_idx: usize,
+    in_player_v5: bool,
     detail_host_idx: usize,
+    risk_empty_streak: u8,
+    device_rotated: bool,
     fallback_api_url: Option<String>,
     probe_urls: Vec<String>,
     probe_url_idx: usize,
@@ -308,6 +322,8 @@ struct ResolvePipeline {
 enum HttpJobKind {
     DeviceRegister {
         cdid: String,
+        profile: &'static DeviceProfile,
+        host_idx: usize,
     },
     WebHome {
         source_request_id: Option<Id>,
@@ -331,11 +347,6 @@ enum HttpJobKind {
         category: CategorySlug,
         target: FeedTarget,
     },
-    WebSearch {
-        query: String,
-        page: u32,
-        target: FeedTarget,
-    },
     AppSearch {
         query: String,
         target: FeedTarget,
@@ -345,6 +356,8 @@ enum HttpJobKind {
         series_id: String,
         offset: usize,
         host_idx: usize,
+        risk_empty_streak: u8,
+        device_rotated: bool,
     },
     ResolveDetail(Box<ResolvePipeline>),
     ResolveVideoTab(Box<ResolvePipeline>),
@@ -485,6 +498,7 @@ enum DeviceWork {
         request_id: Id,
         series_id: String,
         offset: usize,
+        device_rotated: bool,
     },
     Resolve(Box<ResolvePipeline>),
     Danmaku {
@@ -523,6 +537,8 @@ pub struct HongguoControlPlugin {
     in_flight_http: BTreeMap<Id, PendingHttp>,
     device_reg_in_flight: bool,
     device_reg_cooldown_until_ms: u64,
+    device_last_rotated_ms: u64,
+    last_rotated_profile_id: Option<String>,
     pending_after_device: Vec<DeviceWork>,
     rng_fallback_state: u64,
     modal: ModalKind,
@@ -1131,8 +1147,11 @@ impl HongguoControlPlugin {
                 }
             }
             ACT_RESET_DEVICE => {
+                self.last_rotated_profile_id =
+                    self.persisted.device.as_ref().map(|d| d.profile_id.clone());
                 self.persisted.device = None;
                 self.device_reg_cooldown_until_ms = 0;
+                self.device_last_rotated_ms = 0;
                 self.save_state(host, true);
                 if self.modal == ModalKind::Settings {
                     self.modal = ModalKind::None;
@@ -1265,7 +1284,13 @@ impl HongguoControlPlugin {
                     source_id: SOURCE_ID.to_string(),
                     folder_id: None,
                 });
-                self.start_search_fetch(host, query, 1, FeedTarget::Sidebar { append: false });
+                self.start_search_fetch(
+                    host,
+                    query,
+                    FeedCursor::default(),
+                    FeedTarget::Sidebar { append: false },
+                    cmds,
+                );
                 self.push_ui_refresh(cmds);
             }
         }
@@ -1454,7 +1479,13 @@ impl HongguoControlPlugin {
         self.view.search_query = query.clone();
         self.view.search_items.clear();
         self.view.search_cursor = FeedCursor::default();
-        self.start_search_fetch(host, query, 1, FeedTarget::Sidebar { append: false });
+        self.start_search_fetch(
+            host,
+            query,
+            FeedCursor::default(),
+            FeedTarget::Sidebar { append: false },
+            cmds,
+        );
         self.focus_plugin_sidebar(win, cmds);
         self.push_ui_refresh(cmds);
     }
@@ -1669,12 +1700,12 @@ impl HongguoControlPlugin {
 
         if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
             let cur = decode_feed_cursor(page);
-            let page_num = cur.page.max(1);
             self.start_search_fetch(
                 host,
                 q.to_string(),
-                page_num,
+                cur,
                 FeedTarget::SourceBrowse { request_id },
+                cmds,
             );
             return;
         }
@@ -1771,6 +1802,7 @@ impl HongguoControlPlugin {
                             request_id,
                             series_id,
                             offset,
+                            device_rotated: false,
                         },
                         cmds,
                     );
@@ -1816,7 +1848,11 @@ impl HongguoControlPlugin {
             selected: None,
             video_tab_hosts: Vec::new(),
             video_tab_idx: 0,
+            player_v5_idx: 0,
+            in_player_v5: false,
             detail_host_idx: 0,
+            risk_empty_streak: 0,
+            device_rotated: false,
             fallback_api_url: None,
             probe_urls: Vec::new(),
             probe_url_idx: 0,
@@ -1908,52 +1944,89 @@ impl HongguoControlPlugin {
 
         self.pending_after_device.push(work);
         if !self.device_reg_in_flight {
-            let mut rng_seed = self.rng_fallback_state;
-            let mut rng_fn = |buf: &mut [u8]| {
-                if host.random(buf).is_err() {
-                    for chunk in buf.chunks_mut(8) {
-                        rng_seed = rng_seed
-                            .wrapping_mul(6364136223846793005)
-                            .wrapping_add(1442695040888963407);
-                        let bytes = rng_seed.to_le_bytes();
-                        chunk.copy_from_slice(&bytes[..chunk.len()]);
-                    }
-                }
-            };
-            let built = build_device_register_request(now, &mut rng_fn);
-            self.rng_fallback_state = rng_seed;
+            let exclude = self.last_rotated_profile_id.clone();
+            let profile = self.with_rng(host, |rng| pick_device_profile(exclude.as_deref(), rng));
+            self.start_device_register_attempt(host, profile, 0, cmds);
+        }
+    }
 
-            match built {
-                Ok((spec, cdid)) => {
-                    self.device_reg_in_flight = true;
-                    if self
-                        .start_http(
-                            host,
-                            spec,
-                            HttpJobKind::DeviceRegister { cdid },
-                            MAX_API_BODY_BYTES,
-                            false,
-                            None,
-                        )
-                        .is_err()
-                    {
-                        self.device_reg_in_flight = false;
-                        self.device_reg_cooldown_until_ms = now.saturating_add(DEVICE_COOLDOWN_MS);
-                        let queued = std::mem::take(&mut self.pending_after_device);
-                        for w in queued {
-                            self.fallback_device_work_on_unavailable(host, w, cmds);
-                        }
-                    }
-                }
-                Err(_) => {
-                    self.device_reg_cooldown_until_ms = now.saturating_add(DEVICE_COOLDOWN_MS);
-                    let queued = std::mem::take(&mut self.pending_after_device);
-                    for w in queued {
-                        self.fallback_device_work_on_unavailable(host, w, cmds);
-                    }
+    fn start_device_register_attempt<H: Host>(
+        &mut self,
+        host: &mut H,
+        profile: &'static DeviceProfile,
+        host_idx: usize,
+        cmds: &mut Vec<HostCommand>,
+    ) {
+        let now = self.now_ms(host);
+        let Some(&reg_host) = DEVICE_REGISTER_HOSTS.get(host_idx) else {
+            self.device_reg_in_flight = false;
+            self.device_reg_cooldown_until_ms = now.saturating_add(DEVICE_COOLDOWN_MS);
+            let queued = std::mem::take(&mut self.pending_after_device);
+            for w in queued {
+                self.fallback_device_work_on_unavailable(host, w, cmds);
+            }
+            self.pump_cloud_queue(host, cmds);
+            return;
+        };
+
+        let built = self.with_rng(host, |rng| {
+            build_device_register_request(reg_host, profile, now, rng)
+        });
+        match built {
+            Ok((spec, cdid)) => {
+                self.device_reg_in_flight = true;
+                if self
+                    .start_http(
+                        host,
+                        spec,
+                        HttpJobKind::DeviceRegister {
+                            cdid,
+                            profile,
+                            host_idx,
+                        },
+                        MAX_API_BODY_BYTES,
+                        false,
+                        None,
+                    )
+                    .is_err()
+                {
+                    self.start_device_register_attempt(host, profile, host_idx + 1, cmds);
                 }
             }
+            Err(_) => {
+                self.start_device_register_attempt(host, profile, host_idx + 1, cmds);
+            }
         }
+    }
+
+    /// Rotates the persisted anonymous device once per cooldown window after empty/110001
+    /// risk responses, then re-queues `work` behind fresh registration.
+    fn maybe_rotate_device_for_work<H: Host>(
+        &mut self,
+        host: &mut H,
+        work: DeviceWork,
+        cmds: &mut Vec<HostCommand>,
+    ) -> bool {
+        let now = self.now_ms(host);
+        if self.device_last_rotated_ms > 0
+            && now
+                < self
+                    .device_last_rotated_ms
+                    .saturating_add(DEVICE_ROTATE_COOLDOWN_MS)
+        {
+            return false;
+        }
+        self.last_rotated_profile_id = self.persisted.device.as_ref().map(|d| d.profile_id.clone());
+        self.persisted.device = None;
+        self.device_reg_cooldown_until_ms = 0;
+        self.device_last_rotated_ms = now;
+        self.save_state(host, false);
+        log_warn(
+            cmds,
+            "hongguo device: rotating anonymous device after empty/risk response".to_string(),
+        );
+        self.ensure_device_or_run(host, work, cmds);
+        true
     }
 
     fn execute_device_work<H: Host>(
@@ -2081,8 +2154,19 @@ impl HongguoControlPlugin {
                 request_id,
                 series_id,
                 offset,
+                device_rotated,
             } => {
-                self.start_detail_for_browse(host, device, request_id, series_id, offset, 0, cmds);
+                self.start_detail_for_browse(
+                    host,
+                    device,
+                    request_id,
+                    series_id,
+                    offset,
+                    0,
+                    0,
+                    device_rotated,
+                    cmds,
+                );
             }
             DeviceWork::Resolve(pipeline) => {
                 self.advance_resolve_pipeline(host, device, pipeline, cmds);
@@ -2433,25 +2517,47 @@ impl HongguoControlPlugin {
         &mut self,
         host: &mut H,
         query: String,
-        page: u32,
+        cursor: FeedCursor,
         target: FeedTarget,
+        cmds: &mut Vec<HostCommand>,
     ) {
         if matches!(target, FeedTarget::Sidebar { .. }) {
             self.view.loading_label = Some(format!("搜索「{query}」"));
         }
-        let cancel_id = target_request_id(&target);
-        let _ = self.start_http(
+        self.ensure_device_or_run(
             host,
-            build_web_search_request(&query, page),
-            HttpJobKind::WebSearch {
+            DeviceWork::AppSearch {
                 query,
-                page,
+                cursor,
                 target,
             },
-            MAX_API_BODY_BYTES,
-            false,
-            cancel_id,
+            cmds,
         );
+    }
+
+    fn build_detail_attempt<H: Host>(
+        &mut self,
+        host: &mut H,
+        device: &DeviceSession,
+        series_id: &str,
+        attempt: usize,
+    ) -> Option<Result<HttpRequestSpec, String>> {
+        let now = self.now_ms(host);
+        if let Some(&api_host) = DETAIL_HOSTS.get(attempt) {
+            Some(self.with_rng(host, |rng| {
+                build_video_detail_request(device, api_host, series_id, now, rng)
+            }))
+        } else if attempt == DETAIL_HOSTS.len() {
+            Some(self.with_rng(host, |rng| {
+                build_detail_preload_request(device, DETAIL_HOSTS[0], series_id, now, rng)
+            }))
+        } else if attempt == DETAIL_HOSTS.len() + 1 {
+            Some(self.with_rng(host, |rng| {
+                build_detail_preload_request(device, "reading.snssdk.com", series_id, now, rng)
+            }))
+        } else {
+            None
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2463,16 +2569,14 @@ impl HongguoControlPlugin {
         series_id: String,
         offset: usize,
         host_idx: usize,
+        risk_empty_streak: u8,
+        device_rotated: bool,
         cmds: &mut Vec<HostCommand>,
     ) {
-        let Some(&api_host) = DETAIL_HOSTS.get(host_idx) else {
-            cmds.push(source_error(request_id, "拉取剧集目录失败"));
+        let Some(built) = self.build_detail_attempt(host, device, &series_id, host_idx) else {
+            cmds.push(source_error(request_id, DETAIL_FAILED_MESSAGE));
             return;
         };
-        let now = self.now_ms(host);
-        let built = self.with_rng(host, |rng| {
-            build_detail_preload_request(device, api_host, &series_id, now, rng)
-        });
         match built {
             Ok(spec) => {
                 if self
@@ -2484,6 +2588,8 @@ impl HongguoControlPlugin {
                             series_id,
                             offset,
                             host_idx,
+                            risk_empty_streak,
+                            device_rotated,
                         },
                         MAX_API_BODY_BYTES,
                         false,
@@ -2505,17 +2611,15 @@ impl HongguoControlPlugin {
         mut pipeline: Box<ResolvePipeline>,
         cmds: &mut Vec<HostCommand>,
     ) {
-        // Stage 1: Ensure DramaDetail is loaded.
+        // Stage 1: Ensure DramaDetail is loaded (`video_detail/v1/` primary + V5 `preload/v1` fallback).
         if pipeline.detail.is_none() {
-            let Some(&api_host) = DETAIL_HOSTS.get(pipeline.detail_host_idx) else {
+            let sid = pipeline.series_id.clone();
+            let Some(built) =
+                self.build_detail_attempt(host, device, &sid, pipeline.detail_host_idx)
+            else {
                 cmds.push(source_error(pipeline.request_id, "无法拉取剧集详情"));
                 return;
             };
-            let now = self.now_ms(host);
-            let sid = pipeline.series_id.clone();
-            let built = self.with_rng(host, |rng| {
-                build_detail_preload_request(device, api_host, &sid, now, rng)
-            });
             match built {
                 Ok(spec) => {
                     let rid = pipeline.request_id;
@@ -2573,7 +2677,7 @@ impl HongguoControlPlugin {
             pipeline.start_secs = start;
         }
 
-        // Stage 3: Fetch video_tab play model (sticky host first, then remaining VIDEO_TAB_HOSTS).
+        // Stage 3: Fetch play model (`video_tab` Argus 551/Ladon -> `multi_video_model/player/v1` V5 -> `fallback_api`).
         if pipeline.selected.is_none() {
             let now = self.now_ms(host);
             if pipeline.video_tab_hosts.is_empty() {
@@ -2603,6 +2707,7 @@ impl HongguoControlPlugin {
                 let spec = self.with_rng(host, |rng| {
                     build_video_tab_request(device, &api_host, &vid, now, rng)
                 });
+                pipeline.in_player_v5 = false;
                 let rid = pipeline.request_id;
                 if self
                     .start_http(
@@ -2618,6 +2723,38 @@ impl HongguoControlPlugin {
                     cmds.push(source_error(rid, "提交播放地址请求失败"));
                 }
                 return;
+            }
+
+            if pipeline.player_v5_idx < PLAYER_V5_HOST_LIMIT
+                && let Some(&api_host) = VIDEO_TAB_HOSTS.get(pipeline.player_v5_idx)
+            {
+                let vid = pipeline
+                    .episode
+                    .as_ref()
+                    .map(|e| e.vid.clone())
+                    .unwrap_or_default();
+                let built = self.with_rng(host, |rng| {
+                    build_player_v5_request(device, api_host, &vid, now, rng)
+                });
+                if let Ok(spec) = built {
+                    pipeline.in_player_v5 = true;
+                    let rid = pipeline.request_id;
+                    if self
+                        .start_http(
+                            host,
+                            spec,
+                            HttpJobKind::ResolveVideoTab(pipeline),
+                            MAX_API_BODY_BYTES,
+                            false,
+                            Some(rid),
+                        )
+                        .is_err()
+                    {
+                        cmds.push(source_error(rid, "提交 V5 播放地址请求失败"));
+                    }
+                    return;
+                }
+                pipeline.player_v5_idx = PLAYER_V5_HOST_LIMIT;
             }
 
             if let Some(fb_url) = pipeline.fallback_api_url.take() {
@@ -2766,7 +2903,13 @@ impl HongguoControlPlugin {
                 if !q.is_empty() {
                     self.view.search_items.clear();
                     self.view.search_cursor = FeedCursor::default();
-                    self.start_search_fetch(host, q, 1, FeedTarget::Sidebar { append: false });
+                    self.start_search_fetch(
+                        host,
+                        q,
+                        FeedCursor::default(),
+                        FeedTarget::Sidebar { append: false },
+                        cmds,
+                    );
                 }
             }
         }
@@ -2799,12 +2942,13 @@ impl HongguoControlPlugin {
             NavTab::Search if self.view.search_cursor.has_more => {
                 let q = self.view.search_query.trim().to_string();
                 if !q.is_empty() {
-                    let next_page = self.view.search_cursor.page.max(1);
+                    let cur = self.view.search_cursor.clone();
                     self.start_search_fetch(
                         host,
                         q,
-                        next_page,
+                        cur,
                         FeedTarget::Sidebar { append: true },
+                        cmds,
                     );
                 }
             }
@@ -3061,8 +3205,11 @@ impl HongguoControlPlugin {
     ) {
         let diagnostic = |e: HttpFailure| e.to_string();
         match kind {
-            HttpJobKind::DeviceRegister { cdid } => {
-                self.device_reg_in_flight = false;
+            HttpJobKind::DeviceRegister {
+                cdid,
+                profile,
+                host_idx,
+            } => {
                 let now = self.now_ms(host);
                 let parsed = outcome.map_err(diagnostic).and_then(|done| {
                     let set_cookies: Vec<String> = done
@@ -3071,26 +3218,34 @@ impl HongguoControlPlugin {
                         .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
                         .map(|(_, v)| v.clone())
                         .collect();
-                    parse_device_register_response(&done.body, &set_cookies, &cdid, now)
+                    parse_device_register_response(&done.body, &set_cookies, &cdid, profile.id, now)
                 });
-                let queued = std::mem::take(&mut self.pending_after_device);
                 match parsed {
                     Ok(dev) => {
+                        self.device_reg_in_flight = false;
                         self.persisted.device = Some(dev.clone());
                         self.device_reg_cooldown_until_ms = 0;
                         self.save_state(host, false);
+                        let queued = std::mem::take(&mut self.pending_after_device);
                         for work in queued {
                             self.execute_device_work(host, &dev, work, cmds);
                         }
                         self.pump_cloud_queue(host, cmds);
                     }
                     Err(err) => {
-                        log_warn(cmds, format!("hongguo device_register: {err}"));
-                        self.device_reg_cooldown_until_ms = now.saturating_add(DEVICE_COOLDOWN_MS);
-                        for work in queued {
-                            self.fallback_device_work_on_unavailable(host, work, cmds);
+                        if host_idx + 1 < DEVICE_REGISTER_HOSTS.len() {
+                            self.start_device_register_attempt(host, profile, host_idx + 1, cmds);
+                        } else {
+                            self.device_reg_in_flight = false;
+                            log_warn(cmds, format!("hongguo device_register: {err}"));
+                            self.device_reg_cooldown_until_ms =
+                                now.saturating_add(DEVICE_COOLDOWN_MS);
+                            let queued = std::mem::take(&mut self.pending_after_device);
+                            for work in queued {
+                                self.fallback_device_work_on_unavailable(host, work, cmds);
+                            }
+                            self.pump_cloud_queue(host, cmds);
                         }
-                        self.pump_cloud_queue(host, cmds);
                     }
                 }
             }
@@ -3204,44 +3359,10 @@ impl HongguoControlPlugin {
                     }
                 }
             }
-            HttpJobKind::WebSearch {
-                query,
-                page,
-                target,
-            } => {
-                let parsed = outcome
-                    .map_err(diagnostic)
-                    .and_then(|done| parse_web_search_response(&done.body, &query))
-                    .and_then(|res| {
-                        if res.items.is_empty() {
-                            Err("empty web search".into())
-                        } else {
-                            Ok(res)
-                        }
-                    });
-                match parsed {
-                    Ok(feed) => self.deliver_search_feed(&query, feed, target, cmds),
-                    Err(_) => {
-                        let cursor = FeedCursor {
-                            page,
-                            ..FeedCursor::default()
-                        };
-                        self.ensure_device_or_run(
-                            host,
-                            DeviceWork::AppSearch {
-                                query,
-                                cursor,
-                                target,
-                            },
-                            cmds,
-                        );
-                    }
-                }
-            }
             HttpJobKind::AppSearch { query, target, .. } => {
                 let parsed = outcome
                     .map_err(diagnostic)
-                    .and_then(|done| parse_app_search_response(&done.body));
+                    .and_then(|done| parse_app_search_response(&done.body, &query));
                 match parsed {
                     Ok(feed) => self.deliver_search_feed(&query, feed, target, cmds),
                     Err(err) => {
@@ -3259,7 +3380,10 @@ impl HongguoControlPlugin {
                 series_id,
                 offset,
                 host_idx,
+                risk_empty_streak,
+                device_rotated,
             } => {
+                let risk_empty = is_risk_or_empty_outcome(&outcome);
                 let parsed = outcome
                     .map_err(diagnostic)
                     .and_then(|done| parse_detail_preload_response(&done.body, &series_id));
@@ -3275,7 +3399,29 @@ impl HongguoControlPlugin {
                         }
                     }
                     Err(err) => {
-                        if host_idx + 1 < DETAIL_HOSTS.len()
+                        let next_streak = if risk_empty {
+                            risk_empty_streak.saturating_add(1)
+                        } else {
+                            0
+                        };
+                        let should_rotate = !device_rotated
+                            && ((next_streak >= 2)
+                                || (host_idx + 1 >= DETAIL_ROUTE_COUNT && risk_empty));
+                        if should_rotate
+                            && self.maybe_rotate_device_for_work(
+                                host,
+                                DeviceWork::DetailForBrowse {
+                                    request_id,
+                                    series_id: series_id.clone(),
+                                    offset,
+                                    device_rotated: true,
+                                },
+                                cmds,
+                            )
+                        {
+                            return;
+                        }
+                        if host_idx + 1 < DETAIL_ROUTE_COUNT
                             && let Some(dev) = self.persisted.device.clone()
                         {
                             self.start_detail_for_browse(
@@ -3285,6 +3431,8 @@ impl HongguoControlPlugin {
                                 series_id,
                                 offset,
                                 host_idx + 1,
+                                next_streak,
+                                device_rotated,
                                 cmds,
                             );
                         } else {
@@ -3295,6 +3443,7 @@ impl HongguoControlPlugin {
                 }
             }
             HttpJobKind::ResolveDetail(mut pipeline) => {
+                let risk_empty = is_risk_or_empty_outcome(&outcome);
                 let parsed = outcome.map_err(diagnostic).and_then(|done| {
                     parse_detail_preload_response(&done.body, &pipeline.series_id)
                 });
@@ -3302,6 +3451,7 @@ impl HongguoControlPlugin {
                     Ok(detail) => {
                         self.cache_detail(detail.clone());
                         pipeline.detail = Some(detail);
+                        pipeline.risk_empty_streak = 0;
                         if let Some(dev) = self.persisted.device.clone() {
                             self.advance_resolve_pipeline(host, &dev, pipeline, cmds);
                         } else {
@@ -3309,7 +3459,28 @@ impl HongguoControlPlugin {
                         }
                     }
                     Err(_) => {
+                        pipeline.risk_empty_streak = if risk_empty {
+                            pipeline.risk_empty_streak.saturating_add(1)
+                        } else {
+                            0
+                        };
                         pipeline.detail_host_idx += 1;
+                        let should_rotate = !pipeline.device_rotated
+                            && ((pipeline.risk_empty_streak >= 2)
+                                || (pipeline.detail_host_idx >= DETAIL_ROUTE_COUNT && risk_empty));
+                        if should_rotate {
+                            let mut retry = take_pipeline_for_retry(&mut pipeline);
+                            retry.detail_host_idx = 0;
+                            retry.risk_empty_streak = 0;
+                            retry.device_rotated = true;
+                            if self.maybe_rotate_device_for_work(
+                                host,
+                                DeviceWork::Resolve(retry),
+                                cmds,
+                            ) {
+                                return;
+                            }
+                        }
                         if let Some(dev) = self.persisted.device.clone() {
                             self.advance_resolve_pipeline(host, &dev, pipeline, cmds);
                         } else {
@@ -3324,16 +3495,23 @@ impl HongguoControlPlugin {
                     .as_ref()
                     .map(|e| e.vid.clone())
                     .unwrap_or_default();
-                let current_host = pipeline
-                    .video_tab_hosts
-                    .get(pipeline.video_tab_idx)
-                    .cloned();
+                let in_player_v5 = pipeline.in_player_v5;
+                let current_host = if in_player_v5 {
+                    None
+                } else {
+                    pipeline
+                        .video_tab_hosts
+                        .get(pipeline.video_tab_idx)
+                        .cloned()
+                };
+                let risk_empty = is_risk_or_empty_outcome(&outcome);
                 let parsed: Result<ResolvedPlayModel, String> = outcome
                     .map_err(diagnostic)
                     .and_then(|done| parse_video_tab_response(&done.body, &vid));
 
                 match parsed {
                     Ok(model) => {
+                        pipeline.risk_empty_streak = 0;
                         if pipeline.fallback_api_url.is_none() {
                             pipeline.fallback_api_url = model.fallback_api_url.clone();
                         }
@@ -3354,10 +3532,13 @@ impl HongguoControlPlugin {
                                 }
                             }
                             Err(_) => {
-                                // Every video_tab host serves the same catalog, so a well-formed
-                                // answer without a playable codec will not improve on another
-                                // host: go straight to the fallback endpoint.
-                                pipeline.video_tab_idx = pipeline.video_tab_hosts.len();
+                                // A well-formed answer without a playable codec will not improve
+                                // on another host of the same route: advance to the next route.
+                                if in_player_v5 {
+                                    pipeline.player_v5_idx = PLAYER_V5_HOST_LIMIT;
+                                } else {
+                                    pipeline.video_tab_idx = pipeline.video_tab_hosts.len();
+                                }
                                 if let Some(dev) = self.persisted.device.clone() {
                                     self.advance_resolve_pipeline(host, &dev, pipeline, cmds);
                                 }
@@ -3365,7 +3546,43 @@ impl HongguoControlPlugin {
                         }
                     }
                     Err(_) => {
-                        pipeline.video_tab_idx += 1;
+                        pipeline.risk_empty_streak = if risk_empty {
+                            pipeline.risk_empty_streak.saturating_add(1)
+                        } else {
+                            0
+                        };
+                        if in_player_v5 {
+                            pipeline.player_v5_idx += 1;
+                        } else {
+                            pipeline.video_tab_idx += 1;
+                            // Two consecutive empty/risk answers on `video_tab` usually mean
+                            // `video_tab` rejected this device/edge while V5 `player/v1` still
+                            // serves it: switch straight to `player/v1` before rotating.
+                            if pipeline.risk_empty_streak >= 2 {
+                                pipeline.video_tab_idx = pipeline.video_tab_hosts.len();
+                            }
+                        }
+                        let exhausted_both = pipeline.video_tab_idx
+                            >= pipeline.video_tab_hosts.len()
+                            && pipeline.player_v5_idx >= PLAYER_V5_HOST_LIMIT;
+                        let should_rotate =
+                            !pipeline.device_rotated && exhausted_both && risk_empty;
+                        if should_rotate {
+                            let mut retry = take_pipeline_for_retry(&mut pipeline);
+                            retry.video_tab_hosts.clear();
+                            retry.video_tab_idx = 0;
+                            retry.player_v5_idx = 0;
+                            retry.in_player_v5 = false;
+                            retry.risk_empty_streak = 0;
+                            retry.device_rotated = true;
+                            if self.maybe_rotate_device_for_work(
+                                host,
+                                DeviceWork::Resolve(retry),
+                                cmds,
+                            ) {
+                                return;
+                            }
+                        }
                         if let Some(dev) = self.persisted.device.clone() {
                             self.advance_resolve_pipeline(host, &dev, pipeline, cmds);
                         }
@@ -4225,7 +4442,7 @@ impl HongguoControlPlugin {
         cmds: &mut Vec<HostCommand>,
     ) {
         let items = outcome
-            .and_then(|done| parse_app_search_response(&done.body))
+            .and_then(|done| parse_app_search_response(&done.body, ""))
             .map(|feed| feed.items)
             .unwrap_or_default();
 
@@ -4677,6 +4894,24 @@ fn resume_offset(position_ms: u64, duration_secs: f64) -> f64 {
     position
 }
 
+fn is_risk_or_empty_outcome(outcome: &Result<HttpDone, HttpFailure>) -> bool {
+    let Ok(done) = outcome else {
+        return false;
+    };
+    if done.body.is_empty() || done.body.iter().all(|b| b.is_ascii_whitespace()) {
+        return true;
+    }
+    serde_json::from_slice::<Value>(&done.body)
+        .ok()
+        .and_then(|v| {
+            v.get("code")
+                .or_else(|| v.get("Code"))
+                .or_else(|| v.get("status_code"))
+                .and_then(|c| c.as_i64().or_else(|| c.as_str()?.trim().parse().ok()))
+        })
+        == Some(110_001)
+}
+
 fn take_pipeline_for_retry(p: &mut ResolvePipeline) -> Box<ResolvePipeline> {
     Box::new(ResolvePipeline {
         request_id: p.request_id,
@@ -4688,7 +4923,11 @@ fn take_pipeline_for_retry(p: &mut ResolvePipeline) -> Box<ResolvePipeline> {
         selected: p.selected.take(),
         video_tab_hosts: std::mem::take(&mut p.video_tab_hosts),
         video_tab_idx: p.video_tab_idx,
+        player_v5_idx: p.player_v5_idx,
+        in_player_v5: p.in_player_v5,
         detail_host_idx: p.detail_host_idx,
+        risk_empty_streak: p.risk_empty_streak,
+        device_rotated: p.device_rotated,
         fallback_api_url: p.fallback_api_url.take(),
         probe_urls: std::mem::take(&mut p.probe_urls),
         probe_url_idx: p.probe_url_idx,
@@ -5134,6 +5373,7 @@ mod tests {
             created_at_ms: 1_796_800_000_000,
             sticky_video_tab_host: None,
             sticky_host_until_ms: 0,
+            profile_id: String::new(),
         });
         plugin.control.view.now_playing = Some(NowPlayingState {
             series_id: "7777".into(),
@@ -5281,7 +5521,7 @@ mod tests {
             }
         )));
 
-        // 2. SourceBrowse with search query triggers web search and delivers filtered page.
+        // 2. SourceBrowse with search query registers device (when absent) then runs App Search (tab_type=29).
         let cmds = plugin
             .on_event(
                 scoped_event(
@@ -5300,26 +5540,47 @@ mod tests {
             )
             .unwrap();
         assert!(cmds.is_empty());
-        let (search_op, task) = host.inner.pop();
-        assert!(matches!(task, Task::HttpStart { url, .. } if url.contains("hongguoduanju.com")));
+        let (reg_op, reg_task) = host.inner.pop();
+        assert!(matches!(reg_task, Task::HttpStart { url, .. } if url.contains("device_register")));
+        let reg_body = json!({
+            "device_id_str": "3427596767620026",
+            "install_id_str": "3427596767624122"
+        });
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            reg_op,
+            200,
+            vec![],
+            reg_body.to_string().as_bytes(),
+            true,
+        );
+        let search_op = take_http(&mut host, "/reading/bookapi/search/tab/v");
         let search_json = json!({
             "code": 0,
-            "searchList": [{
-                "video_data": {
-                    "series_id": "7598772971283008537",
-                    "series_name": "玫瑰陷阱",
-                    "series_cover": "https://p3-novel.byteimg.com/novel-pic/abc.heic",
-                    "series_intro": "悬疑反转短剧",
-                    "episode_cnt": 80,
-                    "vertical": true
-                }
+            "search_tabs": [{
+                "tab_type": 29,
+                "has_more": false,
+                "next_offset": 1,
+                "data": [{
+                    "video_data": [{
+                        "series_id": "7598772971283008537",
+                        "vid": "7600001",
+                        "title": "玫瑰陷阱",
+                        "cover": "https://p3-novel.byteimg.com/novel-pic/abc.heic",
+                        "series_intro": "悬疑反转短剧",
+                        "episode_cnt": 80,
+                        "vertical": true
+                    }]
+                }]
             }]
         });
         let cmds = deliver_http_response(
             &mut plugin,
             &mut host,
             gen0,
-            search_op,
+            search_op.op,
             200,
             vec![],
             search_json.to_string().as_bytes(),
@@ -5471,8 +5732,10 @@ mod tests {
             .inner
             .tasks
             .iter()
-            .position(|(_, t)| matches!(t, Task::HttpStart { url, .. } if url.contains("multi_video_detail")))
-            .expect("expected detail preload request");
+            .position(
+                |(_, t)| matches!(t, Task::HttpStart { url, .. } if url.contains("video_detail")),
+            )
+            .expect("expected detail request");
         let (detail_op, _) = host.inner.tasks.remove(detail_idx).unwrap();
 
         // Step 2: Deliver DramaDetail preload response.
@@ -5801,6 +6064,7 @@ mod tests {
             created_at_ms: 1_796_800_000_000,
             sticky_video_tab_host: None,
             sticky_host_until_ms: 0,
+            profile_id: String::new(),
         });
         plugin.control.view.now_playing = Some(NowPlayingState {
             series_id: "7777".into(),
@@ -6362,6 +6626,7 @@ mod tests {
             created_at_ms: 1_796_800_000_000,
             sticky_video_tab_host: None,
             sticky_host_until_ms: 0,
+            profile_id: String::new(),
         }
     }
 
@@ -7546,5 +7811,179 @@ mod tests {
                 if source_id == SOURCE_ID && entry_id == "drama/7002"
         )));
         assert!(plugin.control.view.season_ended_next.is_none());
+    }
+
+    #[test]
+    fn device_register_falls_back_across_hosts_and_rotates_on_empty_detail_responses() {
+        let (mut plugin, mut host, gen0) = boot_control_plugin();
+        plugin.control.persisted.device = Some(test_device());
+
+        // Trigger DetailForBrowse on a persisted (poisoned) device.
+        let _ = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen0,
+                    HostEvent::SourceBrowse {
+                        request_id: Id(901),
+                        source_id: SOURCE_ID.into(),
+                        folder_id: Some("drama/7598772971283008537".into()),
+                        page: None,
+                        query: None,
+                        filters: BTreeMap::new(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+
+        // Two consecutive empty HTTP 200 responses trigger automatic anonymous device rotation.
+        let d1 = take_http(&mut host, "/novel/player/video_detail/v1/");
+        let _ = deliver_http_response(&mut plugin, &mut host, gen0, d1.op, 200, vec![], b"", true);
+        let d2 = take_http(&mut host, "/novel/player/video_detail/v1/");
+        let _ = deliver_http_response(&mut plugin, &mut host, gen0, d2.op, 200, vec![], b"", true);
+
+        // First device_register host fails -> falls back to second host in DEVICE_REGISTER_HOSTS!
+        let r1 = take_http(&mut host, DEVICE_REGISTER_HOSTS[0]);
+        let _ = deliver_http_response(&mut plugin, &mut host, gen0, r1.op, 502, vec![], b"", true);
+        let r2 = take_http(&mut host, DEVICE_REGISTER_HOSTS[1]);
+        let reg_body = json!({
+            "device_id_str": "9999596767620026",
+            "install_id_str": "9999596767624122"
+        });
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            r2.op,
+            200,
+            vec![],
+            reg_body.to_string().as_bytes(),
+            true,
+        );
+        assert_eq!(
+            plugin.control.persisted.device.as_ref().unwrap().device_id,
+            "9999596767620026"
+        );
+
+        // Retried detail request now succeeds with direct `data.video_data` layout!
+        let d3 = take_http(&mut host, "/novel/player/video_detail/v1/");
+        let detail_body = json!({
+            "code": 0,
+            "data": {
+                "video_data": {
+                    "series_id": "7598772971283008537",
+                    "series_title": "轮换恢复剧",
+                    "episode_cnt": 1,
+                    "video_list": [
+                        { "vid": "7600001", "vid_index": 1, "title": "第1集", "duration": 90.0, "vertical": true }
+                    ]
+                }
+            }
+        });
+        let cmds = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            d3.op,
+            200,
+            vec![],
+            detail_body.to_string().as_bytes(),
+            true,
+        );
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            HostCommand::ProvideSourcePage { request_id: Id(901), page } if page.entries.len() == 1
+        )));
+    }
+
+    #[test]
+    fn playback_falls_back_from_video_tab_to_player_v5_route() {
+        let (mut plugin, mut host, gen0) = boot_control_plugin();
+        plugin.control.persisted.device = Some(test_device());
+        plugin.control.cache_detail(DramaDetail {
+            series_id: "7598772971283008537".into(),
+            title: "备用取流剧".into(),
+            episode_count: 1,
+            vertical: true,
+            episodes: vec![EpisodeInfo {
+                vid: "7600001".into(),
+                index: 1,
+                title: "第1集".into(),
+                duration_secs: 90.0,
+                vertical: true,
+                ..EpisodeInfo::default()
+            }],
+            ..DramaDetail::default()
+        });
+
+        let _ = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen0,
+                    HostEvent::SourceResolve {
+                        request_id: Id(902),
+                        source_id: SOURCE_ID.into(),
+                        folder_id: None,
+                        entry_id: "ep/7598772971283008537/7600001".into(),
+                        variant: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+
+        // Fail every video_tab host with HTTP 500 (non-empty/non-risk, so no rotation yet) ->
+        // pipeline must fall through to `POST /novel/player/multi_video_model/player/v1`!
+        for _ in 0..VIDEO_TAB_HOSTS.len() {
+            let tab_op = take_http(&mut host, "video_tab");
+            let _ = deliver_http_response(
+                &mut plugin,
+                &mut host,
+                gen0,
+                tab_op.op,
+                500,
+                vec![],
+                b"{}",
+                true,
+            );
+        }
+        let v5_op = take_http(&mut host, "/novel/player/multi_video_model/player/v1");
+        let v5_body = json!({
+            "code": 0,
+            "data": {
+                "1004": {
+                    "7600001": {
+                        "video_model": serde_json::to_string(&json!({
+                            "video_id": "v_fallback_v5",
+                            "video_duration": 90.0,
+                            "url_expire": 1_800_000_000u64,
+                            "video_list": [{
+                                "definition": "720p",
+                                "codec_type": "h264",
+                                "vwidth": 720,
+                                "vheight": 1280,
+                                "bitrate": 1_000_000,
+                                "main_url": "https://v3.fqnovelvod.com/v5_ep1.mp4",
+                                "encrypt": false
+                            }]
+                        })).unwrap()
+                    }
+                }
+            }
+        });
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            v5_op.op,
+            200,
+            vec![],
+            v5_body.to_string().as_bytes(),
+            true,
+        );
+        // Should immediately start MoovProbe against the selected V5 media URL!
+        assert_eq!(count_http(&host, "v3.fqnovelvod.com/v5_ep1.mp4"), 1);
     }
 }

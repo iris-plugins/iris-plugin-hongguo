@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::account::StoredCredential;
 use crate::api::{
-    HttpFailure, HttpRequestSpec, V5_PLAYBACK_UA, is_allowed_cover_url, normalize_cover_url,
+    HttpFailure, HttpRequestSpec, device_profile_by_id, is_allowed_cover_url, normalize_cover_url,
     sanitize_set_cookies,
 };
 use crate::crypto::sign_v5::sign_playback_v5;
@@ -79,17 +79,19 @@ fn is_numeric_id(s: &str) -> bool {
 }
 
 fn cloud_query(device: &DeviceSession, extra: &[(&str, String)]) -> Vec<(String, String)> {
+    let profile = device_profile_by_id(&device.profile_id);
     let mut pairs: Vec<(String, String)> = [
         ("aid", "8662"),
         ("app_name", "novelread"),
-        ("version_code", "73932"),
-        ("version_name", "7.3.9.32"),
-        ("channel", "vivo_8662_64"),
+        ("version_code", "74332"),
+        ("version_name", "7.4.3.32"),
+        ("channel", profile.channel),
         ("device_platform", "android"),
-        ("device_type", "PGT-AN10"),
-        ("os_version", "12"),
-        ("update_version_code", "73932"),
-        ("manifest_version_code", "73932"),
+        ("device_type", profile.model),
+        ("device_brand", profile.brand),
+        ("os_version", profile.os_version),
+        ("update_version_code", "74332"),
+        ("manifest_version_code", "74332"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -158,8 +160,9 @@ fn signed_request(
         now_ms,
         rng,
     );
+    let profile = device_profile_by_id(&device.profile_id);
     let mut headers = vec![
-        ("User-Agent".to_string(), V5_PLAYBACK_UA.to_string()),
+        ("User-Agent".to_string(), profile.cronet_ua("74332")),
         ("Accept".to_string(), "application/json".to_string()),
         ("Accept-Encoding".to_string(), "identity".to_string()),
         ("X-SS-DP".to_string(), "8662".to_string()),
@@ -298,11 +301,21 @@ pub fn build_history_update_request(
     if !is_numeric_id(&row.series_id) || !is_numeric_id(&row.vid) || row.episode_index == 0 {
         return Err("invalid history upload".to_string());
     }
+    let book_id: u64 = row
+        .series_id
+        .trim()
+        .parse()
+        .map_err(|_| "invalid numeric book_id".to_string())?;
+    let vid: u64 = row
+        .vid
+        .trim()
+        .parse()
+        .map_err(|_| "invalid numeric vid".to_string())?;
     let body = json!({
         "update_datas": [{
-            "book_id": row.series_id,
+            "book_id": book_id,
             "book_type": 2,
-            "vid": row.vid,
+            "vid": vid,
             "vid_index": row.episode_index,
             "chapter_index": 0,
             "current_play_position": row.position_ms,
@@ -314,7 +327,7 @@ pub fn build_history_update_request(
             "is_delete": false,
             "is_interactive_game": false,
             "is_listen_mode": false,
-            "is_multi_season": row.is_multi_season,
+            "is_multi_season": u8::from(row.is_multi_season),
             "season_index": row.season_index,
             "digged_count": 0,
             "user_digg": false,
@@ -1043,6 +1056,7 @@ mod tests {
             created_at_ms: 1,
             sticky_video_tab_host: None,
             sticky_host_until_ms: 0,
+            profile_id: String::new(),
         }
     }
 
@@ -1127,7 +1141,9 @@ mod tests {
             build_history_update_request(&device(), &cred(), &upload, 5, &mut rng()).unwrap();
         let body: Value = serde_json::from_slice(hist.body.as_deref().unwrap()).unwrap();
         assert_eq!(body["update_datas"][0]["vid_index"], 6);
-        assert_eq!(body["update_datas"][0]["book_id"], "7710503618658454553");
+        assert_eq!(body["update_datas"][0]["book_id"], 7710503618658454553u64);
+        assert_eq!(body["update_datas"][0]["vid"], 7710505458045291545u64);
+        assert_eq!(body["update_datas"][0]["is_multi_season"], 0);
         assert!(build_history_list_request(&device(), &cred(), 5, &mut rng()).is_ok());
 
         let meta =
