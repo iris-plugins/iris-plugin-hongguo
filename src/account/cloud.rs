@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 
 use crate::account::StoredCredential;
 use crate::api::{
-    HttpFailure, HttpRequestSpec, device_profile_by_id, is_allowed_cover_url, normalize_cover_url,
-    sanitize_set_cookies,
+    APP_VERSION_CODE, APP_VERSION_NAME, HttpFailure, HttpRequestSpec, device_profile_by_id,
+    is_allowed_cover_url, normalize_cover_url, sanitize_set_cookies,
 };
 use crate::crypto::sign_v5::sign_playback_v5;
 use crate::state::{DeviceSession, HistoryEntry, SeriesMeta};
@@ -83,15 +83,15 @@ fn cloud_query(device: &DeviceSession, extra: &[(&str, String)]) -> Vec<(String,
     let mut pairs: Vec<(String, String)> = [
         ("aid", "8662"),
         ("app_name", "novelread"),
-        ("version_code", "74332"),
-        ("version_name", "7.4.3.32"),
+        ("version_code", APP_VERSION_CODE),
+        ("version_name", APP_VERSION_NAME),
         ("channel", profile.channel),
         ("device_platform", "android"),
         ("device_type", profile.model),
         ("device_brand", profile.brand),
         ("os_version", profile.os_version),
-        ("update_version_code", "74332"),
-        ("manifest_version_code", "74332"),
+        ("update_version_code", APP_VERSION_CODE),
+        ("manifest_version_code", APP_VERSION_CODE),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -162,7 +162,10 @@ fn signed_request(
     );
     let profile = device_profile_by_id(&device.profile_id);
     let mut headers = vec![
-        ("User-Agent".to_string(), profile.cronet_ua("74332")),
+        (
+            "User-Agent".to_string(),
+            profile.cronet_ua(APP_VERSION_CODE),
+        ),
         ("Accept".to_string(), "application/json".to_string()),
         ("Accept-Encoding".to_string(), "identity".to_string()),
         ("X-SS-DP".to_string(), "8662".to_string()),

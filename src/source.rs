@@ -176,7 +176,7 @@ pub fn decode_offset_cursor(raw: Option<&str>) -> usize {
         .unwrap_or(0)
 }
 
-/// Builds the `rank` folder page listing the 4 Hongguo ranking charts.
+/// Builds the `rank` folder page listing all Hongguo official ranking charts.
 pub fn build_rank_root_page() -> Result<SourcePage, ErrorCode> {
     let mut page = PageBuilder::new(SOURCE_ID, "热门榜单")
         .folder_id(Some("rank".into()))
@@ -907,7 +907,10 @@ mod tests {
             ..Default::default()
         });
 
-        assert_eq!(build_rank_root_page().unwrap().entries.len(), 4);
+        assert_eq!(
+            build_rank_root_page().unwrap().entries.len(),
+            ChartSlug::ALL.len()
+        );
         assert_eq!(build_category_root_page().unwrap().entries.len(), 3);
 
         let detail = DramaDetail {

@@ -142,8 +142,9 @@ pub const ACT_PREFIX_FAV: &str = "fav.";
 pub const ACT_PREFIX_SWITCH_SEASON: &str = "season.";
 pub const ACT_SEARCH_SEASONS: &str = "search_seasons";
 
-/// Supported playback speed steps cycled by `cycle_speed`.
-pub const SPEED_STEPS: [f64; 4] = [1.0, 1.25, 1.5, 2.0];
+/// Supported playback speed steps cycled by `cycle_speed` (keeps indices 0..=3 stable for
+/// existing persisted settings while adding official 3.0× and 0.75× tiers).
+pub const SPEED_STEPS: [f64; 6] = [1.0, 1.25, 1.5, 2.0, 3.0, 0.75];
 
 /// Returns the speed multiplier for `index` (clamped/wrapped safely into `SPEED_STEPS`).
 pub fn speed_at(index: usize) -> f64 {
@@ -156,14 +157,18 @@ pub fn next_speed(current_index: usize) -> (usize, f64) {
     (next_idx, SPEED_STEPS[next_idx])
 }
 
-/// Formats a speed multiplier as a concise badge/button label (e.g. `"1.0×"`, `"1.25×"`).
+/// Formats a speed multiplier as a concise badge/button label (e.g. `"1.0×"`, `"1.25×"`, `"0.75×"`).
 pub fn format_speed_label(speed: f64) -> String {
-    if (speed - 1.25).abs() < 0.01 {
+    if (speed - 0.75).abs() < 0.01 {
+        "0.75×".to_string()
+    } else if (speed - 1.25).abs() < 0.01 {
         "1.25×".to_string()
     } else if (speed - 1.5).abs() < 0.01 {
         "1.5×".to_string()
     } else if (speed - 2.0).abs() < 0.01 {
         "2.0×".to_string()
+    } else if (speed - 3.0).abs() < 0.01 {
+        "3.0×".to_string()
     } else {
         format!("{speed:.1}×")
     }
@@ -555,12 +560,16 @@ mod tests {
         assert_eq!(next_speed(0), (1, 1.25));
         assert_eq!(next_speed(1), (2, 1.5));
         assert_eq!(next_speed(2), (3, 2.0));
-        assert_eq!(next_speed(3), (0, 1.0));
+        assert_eq!(next_speed(3), (4, 3.0));
+        assert_eq!(next_speed(4), (5, 0.75));
+        assert_eq!(next_speed(5), (0, 1.0));
         assert_eq!(speed_at(99), 2.0);
+        assert_eq!(format_speed_label(0.75), "0.75×");
         assert_eq!(format_speed_label(1.0), "1.0×");
         assert_eq!(format_speed_label(1.25), "1.25×");
         assert_eq!(format_speed_label(1.5), "1.5×");
         assert_eq!(format_speed_label(2.0), "2.0×");
+        assert_eq!(format_speed_label(3.0), "3.0×");
 
         assert!(is_hongguo_preset(PRESET_PORTRAIT));
         assert!(is_hongguo_preset("plugin:hongguo.drama:binge-landscape"));

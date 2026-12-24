@@ -187,8 +187,16 @@ pub fn pick_device_profile(
     }
 }
 
+/// Official Hongguo Android app version metadata aligned to real-device v7.4.9.32.
+pub const APP_VERSION_CODE: &str = "74932";
+pub const APP_VERSION_CODE_NUM: u32 = 74932;
+pub const APP_VERSION_NAME: &str = "7.4.9.32";
+
+/// Maximum episode `vid` count batched into one `multi_video_model/player/v1` request.
+pub const MAX_PLAYER_V5_BATCH: usize = 5;
+
 /// Default mobile playback User-Agent (used for CDN media Range GETs).
-pub const V5_PLAYBACK_UA: &str = "com.phoenix.read/74332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)";
+pub const V5_PLAYBACK_UA: &str = "com.phoenix.read/74932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)";
 
 /// Anonymous `POST /service/2/device_register/` hosts in priority order.
 pub const DEVICE_REGISTER_HOSTS: [&str; 5] = [

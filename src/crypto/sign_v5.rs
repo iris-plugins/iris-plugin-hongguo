@@ -644,7 +644,7 @@ pub fn sign_playback_v5_with_seeds(
     let ts = (now_ms / 1000) as u32;
     let device_type = find_query_value(query_pairs, "device_type", "25053RT47C");
     let params = V5MedusaParams {
-        version_name: find_query_value(query_pairs, "version_name", "7.4.3.32"),
+        version_name: find_query_value(query_pairs, "version_name", "7.4.9.32"),
         device_id: find_query_value(query_pairs, "device_id", ""),
         os_version: find_query_value(query_pairs, "os_version", "16"),
         device_type,

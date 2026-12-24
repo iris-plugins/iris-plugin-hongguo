@@ -6,8 +6,9 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::api::{
-    CHROME_UA, DeviceProfile, FALLBACK_VIDEO_UA, HttpRequestSpec, V5_PLAYBACK_UA,
-    device_profile_by_id, generate_uuid_v4, is_allowed_api_host, sanitize_set_cookies,
+    APP_VERSION_CODE, APP_VERSION_CODE_NUM, APP_VERSION_NAME, CHROME_UA, DeviceProfile,
+    FALLBACK_VIDEO_UA, HttpRequestSpec, MAX_PLAYER_V5_BATCH, V5_PLAYBACK_UA, device_profile_by_id,
+    generate_uuid_v4, is_allowed_api_host, sanitize_set_cookies,
 };
 use crate::crypto::encode_query_pairs;
 use crate::crypto::sign_danmaku::sign_danmaku_request;
@@ -33,7 +34,12 @@ const DANMAKU_HOST: &str = "https://api5-normal-sinfonlineb.fqnovel.com";
 /// Chart selector tuple `(selected_items, sub_selected_items)` for `cell/change/v`.
 pub(crate) const fn chart_selector_pair(chart: ChartSlug) -> (&'static str, &'static str) {
     match chart {
+        ChartSlug::RecommendDrama => ("all", "ranklist_hot_sc"),
         ChartSlug::HotDrama => ("all", "ranklist_hot_play_sc"),
+        ChartSlug::NewDrama => ("all", "ranklist_new_rank_sc"),
+        ChartSlug::HotSearchDrama => ("all", "ranklist_hot_search_sc"),
+        ChartSlug::MustWatchDrama => ("all", "ranklist_must_watch"),
+        ChartSlug::SeriesAlbum => ("series_album", "series_album_hot_sc"),
         ChartSlug::HotRealDrama => ("human", "human_hot_play"),
         ChartSlug::HotComicDrama => ("comic_series_rank", "comic_series_hot_play"),
         ChartSlug::HotAiDrama => ("ai_playlet", "ai_playlet_hot_play"),
@@ -248,14 +254,14 @@ pub fn build_device_register_request(
         magic_tag: "ss_app_log",
         header: DeviceRegisterHeader {
             display_name: "红果免费短剧",
-            update_version_code: 74332,
-            manifest_version_code: 74332,
-            app_version_minor: "7.4.3.32",
+            update_version_code: APP_VERSION_CODE_NUM,
+            manifest_version_code: APP_VERSION_CODE_NUM,
+            app_version_minor: APP_VERSION_NAME,
             aid: 8662,
             channel: "update_64",
             package: "com.phoenix.read",
-            app_version: "7.4.3.32",
-            version_code: 74332,
+            app_version: APP_VERSION_NAME,
+            version_code: APP_VERSION_CODE_NUM,
             sdk_version: "3.7.0-rc.34-fanqie-xiaoshuo",
             sdk_target_version: 29,
             git_hash: "3a88f4e",
@@ -314,7 +320,10 @@ pub fn build_device_register_request(
     let stub = md5_upper_hex(&body);
 
     let headers = vec![
-        ("User-Agent".to_string(), profile.cronet_ua("74332")),
+        (
+            "User-Agent".to_string(),
+            profile.cronet_ua(APP_VERSION_CODE),
+        ),
         ("Accept".to_string(), "application/json".to_string()),
         ("Accept-Encoding".to_string(), "identity".to_string()),
         (
@@ -362,10 +371,11 @@ pub fn build_web_home_request() -> HttpRequestSpec {
 /// Builds the unsigned SSR hot-ranking request (`GET https://hongguoduanju.com/rank/{slug}`).
 pub fn build_web_rank_request(chart: ChartSlug, page: u32) -> HttpRequestSpec {
     let pg = page.clamp(1, 50);
+    let slug = chart.web_slug();
     let url = if pg <= 1 {
-        format!("{SITE_ORIGIN}/rank/{}", chart.as_str())
+        format!("{SITE_ORIGIN}/rank/{slug}")
     } else {
-        format!("{SITE_ORIGIN}/rank/{}?page={pg}", chart.as_str())
+        format!("{SITE_ORIGIN}/rank/{slug}?page={pg}")
     };
     HttpRequestSpec {
         url,
@@ -580,7 +590,7 @@ pub fn build_app_search_request(
     }
 }
 
-/// Builds an Argus 551 + Ladon signed `POST /novel/player/video_detail/v1/` (`7.4.5.32`) request
+/// Builds an Argus 551 + Ladon signed `POST /novel/player/video_detail/v1/` (`7.4.9.32`) request
 /// to fetch the complete episode catalog and social counts for `series_id`.
 pub fn build_video_detail_request(
     device: &DeviceSession,
@@ -614,8 +624,8 @@ pub fn build_video_detail_request(
     let query_pairs = vec![
         ("aid".to_string(), "8662".to_string()),
         ("app_name".to_string(), "dragon_app".to_string()),
-        ("version_code".to_string(), "74532".to_string()),
-        ("version_name".to_string(), "7.4.5.32".to_string()),
+        ("version_code".to_string(), APP_VERSION_CODE.to_string()),
+        ("version_name".to_string(), APP_VERSION_NAME.to_string()),
         ("channel".to_string(), profile.channel.to_string()),
         ("device_platform".to_string(), "android".to_string()),
         ("os".to_string(), "android".to_string()),
@@ -632,7 +642,10 @@ pub fn build_video_detail_request(
     let sig_headers = sign_player_headers(&query, Some(&body), ts, rng);
 
     let mut headers = vec![
-        ("User-Agent".to_string(), profile.cronet_ua("74532")),
+        (
+            "User-Agent".to_string(),
+            profile.cronet_ua(APP_VERSION_CODE),
+        ),
         ("Accept".to_string(), "application/json".to_string()),
         ("Accept-Encoding".to_string(), "identity".to_string()),
         (
@@ -695,14 +708,17 @@ pub fn build_detail_preload_request(
     let query_pairs = vec![
         ("aid".to_string(), "8662".to_string()),
         ("app_name".to_string(), "novelread".to_string()),
-        ("version_code".to_string(), "74332".to_string()),
-        ("version_name".to_string(), "7.4.3.32".to_string()),
+        ("version_code".to_string(), APP_VERSION_CODE.to_string()),
+        ("version_name".to_string(), APP_VERSION_NAME.to_string()),
         ("channel".to_string(), profile.channel.to_string()),
         ("device_platform".to_string(), "android".to_string()),
         ("device_type".to_string(), profile.model.to_string()),
         ("device_brand".to_string(), profile.brand.to_string()),
         ("os_version".to_string(), profile.os_version.to_string()),
-        ("update_version_code".to_string(), "74332".to_string()),
+        (
+            "update_version_code".to_string(),
+            APP_VERSION_CODE.to_string(),
+        ),
         ("iid".to_string(), device.install_id.clone()),
         ("cdid".to_string(), device.cdid.clone()),
         ("device_id".to_string(), device.device_id.clone()),
@@ -712,7 +728,10 @@ pub fn build_detail_preload_request(
     let signed = sign_playback_v5(&base_url, &query_pairs, Some(&body), now_ms, rng);
 
     let mut headers = vec![
-        ("User-Agent".to_string(), profile.cronet_ua("74332")),
+        (
+            "User-Agent".to_string(),
+            profile.cronet_ua(APP_VERSION_CODE),
+        ),
         ("Accept".to_string(), "application/json".to_string()),
         ("Accept-Encoding".to_string(), "identity".to_string()),
         ("Content-Encoding".to_string(), "gzip".to_string()),
@@ -729,7 +748,7 @@ pub fn build_detail_preload_request(
 }
 
 /// Builds an Argus 551 + Ladon signed `GET /reading/bookapi/video_tab/multi_video_model/v1/`
-/// playback resolution request (`7.4.3.32`, `body = None`).
+/// secondary playback resolution request (`7.4.9.32`, `body = None`).
 pub fn build_video_tab_request(
     device: &DeviceSession,
     host: &str,
@@ -743,17 +762,23 @@ pub fn build_video_tab_request(
     let query_pairs = vec![
         ("aid".to_string(), "8662".to_string()),
         ("app_name".to_string(), "novelread".to_string()),
-        ("version_code".to_string(), "74332".to_string()),
-        ("version_name".to_string(), "7.4.3.32".to_string()),
+        ("version_code".to_string(), APP_VERSION_CODE.to_string()),
+        ("version_name".to_string(), APP_VERSION_NAME.to_string()),
         ("channel".to_string(), profile.channel.to_string()),
         ("device_platform".to_string(), "android".to_string()),
         ("os".to_string(), "android".to_string()),
         ("device_type".to_string(), profile.model.to_string()),
         ("device_brand".to_string(), profile.brand.to_string()),
         ("os_version".to_string(), profile.os_version.to_string()),
-        ("update_version_code".to_string(), "74332".to_string()),
-        ("manifest_version_code".to_string(), "74332".to_string()),
-        ("pv_player".to_string(), "74332".to_string()),
+        (
+            "update_version_code".to_string(),
+            APP_VERSION_CODE.to_string(),
+        ),
+        (
+            "manifest_version_code".to_string(),
+            APP_VERSION_CODE.to_string(),
+        ),
+        ("pv_player".to_string(), APP_VERSION_CODE.to_string()),
         ("iid".to_string(), device.install_id.clone()),
         ("cdid".to_string(), device.cdid.clone()),
         ("device_id".to_string(), device.device_id.clone()),
@@ -774,7 +799,10 @@ pub fn build_video_tab_request(
     let sig_headers = sign_player_headers(&query, None, ts, rng);
 
     let mut headers = vec![
-        ("User-Agent".to_string(), profile.cronet_ua("74332")),
+        (
+            "User-Agent".to_string(),
+            profile.cronet_ua(APP_VERSION_CODE),
+        ),
         (
             "Accept".to_string(),
             "application/json; charset=utf-8,application/x-protobuf".to_string(),
@@ -798,17 +826,30 @@ pub fn build_video_tab_request(
 }
 
 /// Builds a real-device v5-signed gzipped `POST /novel/player/multi_video_model/player/v1`
-/// secondary playback resolution request (`7.4.3.32`, `device_level = 1` for HEVC/H.264 streams).
+/// primary batch playback resolution request (`7.4.9.32`, up to [`MAX_PLAYER_V5_BATCH`] `vid`s
+/// per round-trip, `device_level = 1` for HEVC/H.264 streams).
 pub fn build_player_v5_request(
     device: &DeviceSession,
     host: &str,
-    vid: &str,
+    vids: &[&str],
     now_ms: u64,
     rng: &mut dyn FnMut(&mut [u8]),
 ) -> Result<HttpRequestSpec, String> {
-    let clean_vid = vid.trim();
-    if !is_valid_numeric_id(clean_vid) {
-        return Err(format!("invalid numeric vid: {vid}"));
+    let mut clean_vids: Vec<&str> = Vec::with_capacity(vids.len().min(MAX_PLAYER_V5_BATCH));
+    for raw in vids {
+        let v = raw.trim();
+        if !is_valid_numeric_id(v) {
+            return Err(format!("invalid numeric vid: {raw}"));
+        }
+        if !clean_vids.contains(&v) {
+            clean_vids.push(v);
+            if clean_vids.len() >= MAX_PLAYER_V5_BATCH {
+                break;
+            }
+        }
+    }
+    if clean_vids.is_empty() {
+        return Err("player_v5 batch requires at least one valid vid".to_string());
     }
     let clean_host = host.trim().to_ascii_lowercase();
     if !is_allowed_api_host(&clean_host) {
@@ -829,7 +870,7 @@ pub fn build_player_v5_request(
             "video_platform": 1024
         },
         "mixed_video_id_map": {
-            "1004": [clean_vid]
+            "1004": clean_vids
         },
         "dr_scene": "player"
     });
@@ -846,10 +887,16 @@ pub fn build_player_v5_request(
         ("channel".to_string(), profile.channel.to_string()),
         ("aid".to_string(), "8662".to_string()),
         ("app_name".to_string(), "novelread".to_string()),
-        ("version_code".to_string(), "74332".to_string()),
-        ("version_name".to_string(), "7.4.3.32".to_string()),
-        ("manifest_version_code".to_string(), "74332".to_string()),
-        ("update_version_code".to_string(), "74332".to_string()),
+        ("version_code".to_string(), APP_VERSION_CODE.to_string()),
+        ("version_name".to_string(), APP_VERSION_NAME.to_string()),
+        (
+            "manifest_version_code".to_string(),
+            APP_VERSION_CODE.to_string(),
+        ),
+        (
+            "update_version_code".to_string(),
+            APP_VERSION_CODE.to_string(),
+        ),
         (
             "resolution".to_string(),
             profile.resolution_star.to_string(),
@@ -863,7 +910,7 @@ pub fn build_player_v5_request(
         ("ac".to_string(), "wifi".to_string()),
         ("host_abi".to_string(), "arm64-v8a".to_string()),
         ("dragon_device_type".to_string(), "phone".to_string()),
-        ("pv_player".to_string(), "74332".to_string()),
+        ("pv_player".to_string(), APP_VERSION_CODE.to_string()),
         ("compliance_status".to_string(), "0".to_string()),
         ("need_personal_recommend".to_string(), "1".to_string()),
         ("player_so_load".to_string(), "1".to_string()),
@@ -876,7 +923,10 @@ pub fn build_player_v5_request(
     let signed = sign_playback_v5(&base_url, &query_pairs, Some(&body), now_ms, rng);
 
     let mut headers = vec![
-        ("User-Agent".to_string(), profile.cronet_ua("74332")),
+        (
+            "User-Agent".to_string(),
+            profile.cronet_ua(APP_VERSION_CODE),
+        ),
         ("Accept".to_string(), "application/json".to_string()),
         ("Accept-Encoding".to_string(), "identity".to_string()),
         ("Content-Encoding".to_string(), "gzip".to_string()),
@@ -1298,7 +1348,7 @@ mod tests {
         );
         assert_eq!(tab.method, "GET");
         assert!(tab.body.is_none());
-        assert!(tab.url.contains("version_name=7.4.3.32"));
+        assert!(tab.url.contains("version_name=7.4.9.32"));
         assert!(tab.url.contains("video_id=7710505458045291545"));
         assert!(
             tab.headers
@@ -1310,7 +1360,7 @@ mod tests {
         let player_v5 = build_player_v5_request(
             &dev,
             VIDEO_TAB_HOSTS[0],
-            "7710505458045291545",
+            &["7710505458045291545", "7710505458045291546"],
             now_ms,
             &mut det_rng(&mut seed),
         )
@@ -1321,12 +1371,13 @@ mod tests {
                 .url
                 .contains("/novel/player/multi_video_model/player/v1?")
         );
+        assert!(player_v5.url.contains("version_name=7.4.9.32"));
         let pv5_plain = gzip_decompress(player_v5.body.as_ref().unwrap()).unwrap();
         let pv5_json: serde_json::Value = serde_json::from_slice(&pv5_plain).unwrap();
         assert_eq!(pv5_json["dr_scene"], "player");
         assert_eq!(
-            pv5_json["mixed_video_id_map"]["1004"][0],
-            "7710505458045291545"
+            pv5_json["mixed_video_id_map"]["1004"],
+            json!(["7710505458045291545", "7710505458045291546"])
         );
         assert_headers_safe(&player_v5);
 

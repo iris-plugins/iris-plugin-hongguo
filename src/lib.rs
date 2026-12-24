@@ -57,13 +57,13 @@ use crate::{
     },
     api::{
         DETAIL_HOSTS, DEVICE_REGISTER_HOSTS, DeviceProfile, HttpFailure, HttpRequestSpec,
-        VIDEO_TAB_HOSTS,
+        MAX_PLAYER_V5_BATCH, VIDEO_TAB_HOSTS,
         parser::{
             FeedPageResult, ResolvedPlayModel, SelectedStream, maybe_decompress_body,
             parse_app_category_response, parse_app_rank_response, parse_app_search_response,
             parse_danmaku_response, parse_detail_preload_response, parse_device_register_response,
-            parse_fallback_play_response, parse_video_tab_response, parse_web_category_html,
-            parse_web_home_html, parse_web_rank_html, select_best_stream,
+            parse_fallback_play_response, parse_player_v5_batch_response, parse_video_tab_response,
+            parse_web_category_html, parse_web_home_html, parse_web_rank_html, select_best_stream,
         },
         pick_device_profile,
         requests::{
@@ -159,11 +159,20 @@ const DEVICE_ROTATE_COOLDOWN_MS: u64 = 30 * 1_000;
 /// Number of `video_detail/v1/` hosts + 2 `multi_video_detail/preload/v1` V5 fallback routes.
 const DETAIL_ROUTE_COUNT: usize = DETAIL_HOSTS.len() + 2;
 
-/// Number of `multi_video_model/player/v1` V5 playback fallback hosts tried after `video_tab`.
-const PLAYER_V5_HOST_LIMIT: usize = 2;
+/// Number of `video_tab` (Argus 551/Ladon) fallback hosts tried after primary `player/v1`.
+const VIDEO_TAB_FALLBACK_HOST_LIMIT: usize = 2;
 
 /// In-memory LRU capacity for fetched `DramaDetail` catalogs.
 const MAX_DETAIL_CACHE: usize = 24;
+
+/// In-memory LRU capacity for prefetched episode [`ResolvedPlayModel`] entries.
+const MAX_PLAY_MODEL_CACHE: usize = 32;
+
+/// Safety margin before upstream `url_expire` (60s) when reusing a cached play model.
+const PLAY_MODEL_EXPIRE_MARGIN_MS: u64 = 60 * 1_000;
+
+/// Fallback TTL (20 minutes) for cached play models when upstream omits `url_expire`.
+const PLAY_MODEL_FALLBACK_TTL_MS: u64 = 20 * 60 * 1_000;
 
 /// Fallback epoch ms used when `host.clock(false)` returns 0 (e.g. unconfigured `MockHost`).
 const FALLBACK_EPOCH_MS: u64 = 1_796_800_000_000;
@@ -291,6 +300,12 @@ enum FeedTarget {
     SourceBrowse { request_id: Id },
 }
 
+struct CachedPlayModel {
+    vid: String,
+    model: ResolvedPlayModel,
+    cached_at_ms: u64,
+}
+
 struct ResolvePipeline {
     request_id: Id,
     series_id: String,
@@ -299,10 +314,12 @@ struct ResolvePipeline {
     detail: Option<DramaDetail>,
     episode: Option<EpisodeInfo>,
     selected: Option<SelectedStream>,
-    video_tab_hosts: Vec<String>,
-    video_tab_idx: usize,
+    playback_hosts: Vec<String>,
     player_v5_idx: usize,
-    in_player_v5: bool,
+    video_tab_idx: usize,
+    in_video_tab: bool,
+    batch_vids: Vec<String>,
+    from_play_cache: bool,
     detail_host_idx: usize,
     risk_empty_streak: u8,
     device_rotated: bool,
@@ -533,6 +550,7 @@ pub struct HongguoControlPlugin {
     state_write_ops: BTreeSet<Id>,
     view: UiViewState,
     detail_cache: VecDeque<DramaDetail>,
+    play_model_cache: VecDeque<CachedPlayModel>,
     danmaku_cache: Option<EpisodeDanmakuCache>,
     in_flight_http: BTreeMap<Id, PendingHttp>,
     device_reg_in_flight: bool,
@@ -606,6 +624,7 @@ impl HongguoControlPlugin {
             }
         }
         self.pending_after_device.clear();
+        self.play_model_cache.clear();
         self.device_reg_in_flight = false;
         self.windows.clear();
         self.active_window = None;
@@ -1150,6 +1169,7 @@ impl HongguoControlPlugin {
                 self.last_rotated_profile_id =
                     self.persisted.device.as_ref().map(|d| d.profile_id.clone());
                 self.persisted.device = None;
+                self.play_model_cache.clear();
                 self.device_reg_cooldown_until_ms = 0;
                 self.device_last_rotated_ms = 0;
                 self.save_state(host, true);
@@ -1846,10 +1866,12 @@ impl HongguoControlPlugin {
             detail: cached_detail,
             episode: None,
             selected: None,
-            video_tab_hosts: Vec::new(),
-            video_tab_idx: 0,
+            playback_hosts: Vec::new(),
             player_v5_idx: 0,
-            in_player_v5: false,
+            video_tab_idx: 0,
+            in_video_tab: false,
+            batch_vids: Vec::new(),
+            from_play_cache: false,
             detail_host_idx: 0,
             risk_empty_streak: 0,
             device_rotated: false,
@@ -2018,6 +2040,7 @@ impl HongguoControlPlugin {
         }
         self.last_rotated_profile_id = self.persisted.device.as_ref().map(|d| d.profile_id.clone());
         self.persisted.device = None;
+        self.play_model_cache.clear();
         self.device_reg_cooldown_until_ms = 0;
         self.device_last_rotated_ms = now;
         self.save_state(host, false);
@@ -2677,10 +2700,28 @@ impl HongguoControlPlugin {
             pipeline.start_secs = start;
         }
 
-        // Stage 3: Fetch play model (`video_tab` Argus 551/Ladon -> `multi_video_model/player/v1` V5 -> `fallback_api`).
+        // Stage 3: Fetch play model (cache -> batch `multi_video_model/player/v1` V5 primary ->
+        // `video_tab` Argus 551/Ladon secondary -> `fallback_api`).
         if pipeline.selected.is_none() {
             let now = self.now_ms(host);
-            if pipeline.video_tab_hosts.is_empty() {
+            let vid = pipeline
+                .episode
+                .as_ref()
+                .map(|e| e.vid.clone())
+                .unwrap_or_default();
+
+            if pipeline.player_v5_idx == 0
+                && pipeline.video_tab_idx == 0
+                && let Some(cached) = self.get_cached_play_model(&vid, now)
+                && let Ok(selected) = select_best_stream(&cached, pipeline.quality)
+            {
+                pipeline.selected = Some(selected);
+                pipeline.from_play_cache = true;
+                self.start_mp4_probe_range(host, pipeline, cmds);
+                return;
+            }
+
+            if pipeline.playback_hosts.is_empty() {
                 let mut hosts = Vec::with_capacity(VIDEO_TAB_HOSTS.len());
                 if let Some(sticky) = device.active_sticky_host(now) {
                     hosts.push(sticky.to_string());
@@ -2690,54 +2731,20 @@ impl HongguoControlPlugin {
                         hosts.push(h.to_string());
                     }
                 }
-                pipeline.video_tab_hosts = hosts;
+                pipeline.playback_hosts = hosts;
+                pipeline.player_v5_idx = 0;
                 pipeline.video_tab_idx = 0;
             }
 
-            if let Some(api_host) = pipeline
-                .video_tab_hosts
-                .get(pipeline.video_tab_idx)
-                .cloned()
-            {
-                let vid = pipeline
-                    .episode
-                    .as_ref()
-                    .map(|e| e.vid.clone())
-                    .unwrap_or_default();
-                let spec = self.with_rng(host, |rng| {
-                    build_video_tab_request(device, &api_host, &vid, now, rng)
-                });
-                pipeline.in_player_v5 = false;
-                let rid = pipeline.request_id;
-                if self
-                    .start_http(
-                        host,
-                        spec,
-                        HttpJobKind::ResolveVideoTab(pipeline),
-                        MAX_API_BODY_BYTES,
-                        false,
-                        Some(rid),
-                    )
-                    .is_err()
-                {
-                    cmds.push(source_error(rid, "提交播放地址请求失败"));
-                }
-                return;
-            }
-
-            if pipeline.player_v5_idx < PLAYER_V5_HOST_LIMIT
-                && let Some(&api_host) = VIDEO_TAB_HOSTS.get(pipeline.player_v5_idx)
-            {
-                let vid = pipeline
-                    .episode
-                    .as_ref()
-                    .map(|e| e.vid.clone())
-                    .unwrap_or_default();
+            if let Some(api_host) = pipeline.playback_hosts.get(pipeline.player_v5_idx).cloned() {
+                let batch_vids = self.collect_prefetch_vids(pipeline.detail.as_ref(), &vid, now);
+                let batch_refs: Vec<&str> = batch_vids.iter().map(String::as_str).collect();
                 let built = self.with_rng(host, |rng| {
-                    build_player_v5_request(device, api_host, &vid, now, rng)
+                    build_player_v5_request(device, &api_host, &batch_refs, now, rng)
                 });
                 if let Ok(spec) = built {
-                    pipeline.in_player_v5 = true;
+                    pipeline.in_video_tab = false;
+                    pipeline.batch_vids = batch_vids;
                     let rid = pipeline.request_id;
                     if self
                         .start_http(
@@ -2750,11 +2757,36 @@ impl HongguoControlPlugin {
                         )
                         .is_err()
                     {
-                        cmds.push(source_error(rid, "提交 V5 播放地址请求失败"));
+                        cmds.push(source_error(rid, "提交播放地址请求失败"));
                     }
                     return;
                 }
-                pipeline.player_v5_idx = PLAYER_V5_HOST_LIMIT;
+                pipeline.player_v5_idx = pipeline.playback_hosts.len();
+            }
+
+            if pipeline.video_tab_idx < VIDEO_TAB_FALLBACK_HOST_LIMIT
+                && let Some(api_host) = pipeline.playback_hosts.get(pipeline.video_tab_idx).cloned()
+            {
+                let spec = self.with_rng(host, |rng| {
+                    build_video_tab_request(device, &api_host, &vid, now, rng)
+                });
+                pipeline.in_video_tab = true;
+                pipeline.batch_vids.clear();
+                let rid = pipeline.request_id;
+                if self
+                    .start_http(
+                        host,
+                        spec,
+                        HttpJobKind::ResolveVideoTab(pipeline),
+                        MAX_API_BODY_BYTES,
+                        false,
+                        Some(rid),
+                    )
+                    .is_err()
+                {
+                    cmds.push(source_error(rid, "提交备用播放地址请求失败"));
+                }
+                return;
             }
 
             if let Some(fb_url) = pipeline.fallback_api_url.take() {
@@ -2803,6 +2835,25 @@ impl HongguoControlPlugin {
         }
 
         let Some(url) = pipeline.probe_urls.get(pipeline.probe_url_idx).cloned() else {
+            // If all CDN URLs from an in-memory prefetched model failed (e.g. early token expiry),
+            // evict that cached entry once and transparently re-fetch fresh URLs from Stage 3.
+            if pipeline.from_play_cache {
+                if let Some(ep) = pipeline.episode.as_ref() {
+                    self.evict_cached_play_model(&ep.vid);
+                }
+                pipeline.from_play_cache = false;
+                pipeline.selected = None;
+                pipeline.probe_urls.clear();
+                pipeline.probe_url_idx = 0;
+                pipeline.probe = None;
+                pipeline.probe_step_count = 0;
+                pipeline.probe_range_start = 0;
+                pipeline.probe_range_end = INITIAL_MP4_PROBE_END;
+                if let Some(dev) = self.persisted.device.clone() {
+                    self.advance_resolve_pipeline(host, &dev, pipeline, cmds);
+                    return;
+                }
+            }
             cmds.push(source_error(pipeline.request_id, "视频文件头探测失败"));
             return;
         };
@@ -3495,30 +3546,36 @@ impl HongguoControlPlugin {
                     .as_ref()
                     .map(|e| e.vid.clone())
                     .unwrap_or_default();
-                let in_player_v5 = pipeline.in_player_v5;
-                let current_host = if in_player_v5 {
-                    None
+                let in_video_tab = pipeline.in_video_tab;
+                let current_host = if in_video_tab {
+                    pipeline.playback_hosts.get(pipeline.video_tab_idx).cloned()
                 } else {
-                    pipeline
-                        .video_tab_hosts
-                        .get(pipeline.video_tab_idx)
-                        .cloned()
+                    pipeline.playback_hosts.get(pipeline.player_v5_idx).cloned()
                 };
                 let risk_empty = is_risk_or_empty_outcome(&outcome);
-                let parsed: Result<ResolvedPlayModel, String> = outcome
-                    .map_err(diagnostic)
-                    .and_then(|done| parse_video_tab_response(&done.body, &vid));
+                let parsed: Result<(ResolvedPlayModel, Vec<(String, ResolvedPlayModel)>), String> =
+                    outcome.map_err(diagnostic).and_then(|done| {
+                        if in_video_tab {
+                            parse_video_tab_response(&done.body, &vid).map(|m| (m, Vec::new()))
+                        } else {
+                            parse_player_v5_batch_response(&done.body, &vid, &pipeline.batch_vids)
+                        }
+                    });
 
                 match parsed {
-                    Ok(model) => {
+                    Ok((model, prefetched)) => {
+                        let now = self.now_ms(host);
                         pipeline.risk_empty_streak = 0;
                         if pipeline.fallback_api_url.is_none() {
                             pipeline.fallback_api_url = model.fallback_api_url.clone();
                         }
+                        for (extra_vid, extra_model) in prefetched {
+                            self.cache_play_model(extra_vid, extra_model, now);
+                        }
                         match select_best_stream(&model, pipeline.quality) {
                             Ok(selected) => {
+                                self.cache_play_model(vid, model, now);
                                 if let Some(working_host) = current_host {
-                                    let now = self.now_ms(host);
                                     if let Some(dev) = self.persisted.device.as_mut() {
                                         dev.sticky_video_tab_host = Some(working_host);
                                         dev.sticky_host_until_ms =
@@ -3527,6 +3584,7 @@ impl HongguoControlPlugin {
                                     self.save_state(host, false);
                                 }
                                 pipeline.selected = Some(selected);
+                                pipeline.from_play_cache = false;
                                 if let Some(dev) = self.persisted.device.clone() {
                                     self.advance_resolve_pipeline(host, &dev, pipeline, cmds);
                                 }
@@ -3534,10 +3592,10 @@ impl HongguoControlPlugin {
                             Err(_) => {
                                 // A well-formed answer without a playable codec will not improve
                                 // on another host of the same route: advance to the next route.
-                                if in_player_v5 {
-                                    pipeline.player_v5_idx = PLAYER_V5_HOST_LIMIT;
+                                if in_video_tab {
+                                    pipeline.video_tab_idx = VIDEO_TAB_FALLBACK_HOST_LIMIT;
                                 } else {
-                                    pipeline.video_tab_idx = pipeline.video_tab_hosts.len();
+                                    pipeline.player_v5_idx = pipeline.playback_hosts.len();
                                 }
                                 if let Some(dev) = self.persisted.device.clone() {
                                     self.advance_resolve_pipeline(host, &dev, pipeline, cmds);
@@ -3551,28 +3609,28 @@ impl HongguoControlPlugin {
                         } else {
                             0
                         };
-                        if in_player_v5 {
-                            pipeline.player_v5_idx += 1;
-                        } else {
+                        if in_video_tab {
                             pipeline.video_tab_idx += 1;
-                            // Two consecutive empty/risk answers on `video_tab` usually mean
-                            // `video_tab` rejected this device/edge while V5 `player/v1` still
-                            // serves it: switch straight to `player/v1` before rotating.
+                        } else {
+                            pipeline.player_v5_idx += 1;
+                            // Two consecutive empty/risk answers on primary `player/v1` switch
+                            // straight to the secondary `video_tab` route before rotating device.
                             if pipeline.risk_empty_streak >= 2 {
-                                pipeline.video_tab_idx = pipeline.video_tab_hosts.len();
+                                pipeline.player_v5_idx = pipeline.playback_hosts.len();
                             }
                         }
-                        let exhausted_both = pipeline.video_tab_idx
-                            >= pipeline.video_tab_hosts.len()
-                            && pipeline.player_v5_idx >= PLAYER_V5_HOST_LIMIT;
+                        let exhausted_both = pipeline.player_v5_idx
+                            >= pipeline.playback_hosts.len()
+                            && pipeline.video_tab_idx >= VIDEO_TAB_FALLBACK_HOST_LIMIT;
                         let should_rotate =
                             !pipeline.device_rotated && exhausted_both && risk_empty;
                         if should_rotate {
                             let mut retry = take_pipeline_for_retry(&mut pipeline);
-                            retry.video_tab_hosts.clear();
-                            retry.video_tab_idx = 0;
+                            retry.playback_hosts.clear();
                             retry.player_v5_idx = 0;
-                            retry.in_player_v5 = false;
+                            retry.video_tab_idx = 0;
+                            retry.in_video_tab = false;
+                            retry.batch_vids.clear();
                             retry.risk_empty_streak = 0;
                             retry.device_rotated = true;
                             if self.maybe_rotate_device_for_work(
@@ -4665,6 +4723,69 @@ impl HongguoControlPlugin {
             .cloned()
     }
 
+    fn cache_play_model(&mut self, vid: String, model: ResolvedPlayModel, now_ms: u64) {
+        if vid.is_empty() || model.candidates.is_empty() {
+            return;
+        }
+        self.play_model_cache.retain(|e| e.vid != vid);
+        while self.play_model_cache.len() >= MAX_PLAY_MODEL_CACHE {
+            self.play_model_cache.pop_front();
+        }
+        self.play_model_cache.push_back(CachedPlayModel {
+            vid,
+            model,
+            cached_at_ms: now_ms,
+        });
+    }
+
+    fn get_cached_play_model(&self, vid: &str, now_ms: u64) -> Option<ResolvedPlayModel> {
+        let entry = self.play_model_cache.iter().find(|e| e.vid == vid)?;
+        let fresh = if entry.model.url_expire_secs > 0 {
+            entry.model.url_expire_secs.saturating_mul(1000)
+                > now_ms.saturating_add(PLAY_MODEL_EXPIRE_MARGIN_MS)
+        } else {
+            now_ms.saturating_sub(entry.cached_at_ms) < PLAY_MODEL_FALLBACK_TTL_MS
+        };
+        fresh.then(|| entry.model.clone())
+    }
+
+    fn evict_cached_play_model(&mut self, vid: &str) {
+        self.play_model_cache.retain(|e| e.vid != vid);
+    }
+
+    /// Collects `primary_vid` plus up to `MAX_PLAYER_V5_BATCH - 1` upcoming uncached episode
+    /// `vid`s from `detail` so one `multi_video_model/player/v1` round-trip prefetches the next
+    /// episodes cleanly.
+    fn collect_prefetch_vids(
+        &self,
+        detail: Option<&DramaDetail>,
+        primary_vid: &str,
+        now_ms: u64,
+    ) -> Vec<String> {
+        let mut out = Vec::with_capacity(MAX_PLAYER_V5_BATCH);
+        if !primary_vid.is_empty() {
+            out.push(primary_vid.to_string());
+        }
+        let Some(detail) = detail else {
+            return out;
+        };
+        let Some(pos) = detail.episodes.iter().position(|e| e.vid == primary_vid) else {
+            return out;
+        };
+        for ep in detail.episodes.iter().skip(pos + 1) {
+            if out.len() >= MAX_PLAYER_V5_BATCH {
+                break;
+            }
+            if !ep.vid.is_empty()
+                && !out.iter().any(|v| v == &ep.vid)
+                && self.get_cached_play_model(&ep.vid, now_ms).is_none()
+            {
+                out.push(ep.vid.clone());
+            }
+        }
+        out
+    }
+
     fn find_drama_title(&self, series_id: &str) -> Option<String> {
         if let Some(d) = self.detail_cache.iter().find(|d| d.series_id == series_id) {
             return Some(d.title.clone());
@@ -4921,10 +5042,12 @@ fn take_pipeline_for_retry(p: &mut ResolvePipeline) -> Box<ResolvePipeline> {
         detail: p.detail.take(),
         episode: p.episode.take(),
         selected: p.selected.take(),
-        video_tab_hosts: std::mem::take(&mut p.video_tab_hosts),
-        video_tab_idx: p.video_tab_idx,
+        playback_hosts: std::mem::take(&mut p.playback_hosts),
         player_v5_idx: p.player_v5_idx,
-        in_player_v5: p.in_player_v5,
+        video_tab_idx: p.video_tab_idx,
+        in_video_tab: p.in_video_tab,
+        batch_vids: std::mem::take(&mut p.batch_vids),
+        from_play_cache: p.from_play_cache,
         detail_host_idx: p.detail_host_idx,
         risk_empty_streak: p.risk_empty_streak,
         device_rotated: p.device_rotated,
@@ -5462,8 +5585,8 @@ mod tests {
 
         // 1. Each tab source opens at its own folder; pages carry the requested source id.
         for (rid, source_id, folder, entries) in [
-            (101, SOURCE_RANK, "rank", 4),
-            (103, SOURCE_CATEGORY, "category", 3),
+            (101, SOURCE_RANK, "rank", ChartSlug::ALL.len()),
+            (103, SOURCE_CATEGORY, "category", CategorySlug::ALL.len()),
             (104, SOURCE_FAVORITES, "favorites", 0),
         ] {
             let cmds = plugin
@@ -5769,15 +5892,15 @@ mod tests {
             true,
         );
 
-        // Step 3: Deliver video_tab response with spade_a + encrypted stream URL.
+        // Step 3: Deliver primary batch player/v1 response with spade_a + encrypted stream URL.
         let tab_idx = host
             .inner
             .tasks
             .iter()
             .position(
-                |(_, t)| matches!(t, Task::HttpStart { url, .. } if url.contains("video_tab")),
+                |(_, t)| matches!(t, Task::HttpStart { url, .. } if url.contains("/novel/player/multi_video_model/player/v1")),
             )
-            .expect("expected video_tab request");
+            .expect("expected player/v1 request");
         let (tab_op, _) = host.inner.tasks.remove(tab_idx).unwrap();
         let video_model_inner = json!({
             "video_id": "v0200fg10000test",
@@ -5801,7 +5924,7 @@ mod tests {
         let tab_body = json!({
             "code": 0,
             "data": {
-                "video_model_data": {
+                "1004": {
                     "7600001": {
                         "video_model": video_model_inner.to_string()
                     }
@@ -6464,6 +6587,7 @@ mod tests {
         headers: Vec<(String, String)>,
         follow_redirects: bool,
         body: Option<String>,
+        body_bytes: Option<Vec<u8>>,
     }
 
     fn send(
@@ -6549,8 +6673,9 @@ mod tests {
         else {
             unreachable!()
         };
-        let body = body_handle
-            .and_then(|h| host.recorded_blobs.get(&h))
+        let body_bytes = body_handle.and_then(|h| host.recorded_blobs.get(&h).cloned());
+        let body = body_bytes
+            .as_deref()
             .map(|b| String::from_utf8_lossy(b).into_owned());
         HttpCall {
             op,
@@ -6558,6 +6683,7 @@ mod tests {
             headers,
             follow_redirects,
             body,
+            body_bytes,
         }
     }
 
@@ -7052,7 +7178,10 @@ mod tests {
         );
         // The catalog is cached, so only the account history is awaited.
         let history = take_http(&mut host, "/read_history/list/");
-        assert_eq!(count_http(&host, "video_tab"), 0);
+        assert_eq!(
+            count_http(&host, "/novel/player/multi_video_model/player/v1"),
+            0
+        );
 
         // The phone got to episode 2, 40 s in.
         let _ = deliver_http_response(
@@ -7065,8 +7194,14 @@ mod tests {
             br#"{"code":0,"data":{"has_more":false,"data_list":[{"book_id_str":"7598772971283008537","book_name":"resume","episode_cnt":3,"vid":"7600002","vid_index":2,"current_play_position":40000,"read_timestamp_ms":1796800000000,"is_delete":false}]}}"#,
             true,
         );
-        let tab = take_http(&mut host, "video_tab");
-        assert!(tab.url.contains("video_id=7600002"), "{}", tab.url);
+        let pv5 = take_http(&mut host, "/novel/player/multi_video_model/player/v1");
+        let pv5_plain =
+            crate::crypto::tt_encrypt::gzip_decompress(pv5.body_bytes.as_deref().unwrap()).unwrap();
+        let pv5_json: Value = serde_json::from_slice(&pv5_plain).unwrap();
+        assert_eq!(
+            pv5_json["mixed_video_id_map"]["1004"],
+            json!(["7600002", "7600003"])
+        );
         let start = plugin
             .control
             .in_flight_http
@@ -7075,7 +7210,7 @@ mod tests {
                 HttpJobKind::ResolveVideoTab(p) => Some(p.start_secs),
                 _ => None,
             })
-            .expect("video_tab job");
+            .expect("player_v5 job");
         assert_eq!(start, 40.0);
 
         // A second play right after does not download the history again.
@@ -7092,7 +7227,10 @@ mod tests {
             },
         );
         assert_eq!(count_http(&host, "/read_history/list/"), 0);
-        assert_eq!(count_http(&host, "video_tab"), 1);
+        assert_eq!(
+            count_http(&host, "/novel/player/multi_video_model/player/v1"),
+            1
+        );
     }
 
     #[test]
@@ -7898,7 +8036,7 @@ mod tests {
     }
 
     #[test]
-    fn playback_falls_back_from_video_tab_to_player_v5_route() {
+    fn playback_falls_back_from_player_v5_to_video_tab_route() {
         let (mut plugin, mut host, gen0) = boot_control_plugin();
         plugin.control.persisted.device = Some(test_device());
         plugin.control.cache_detail(DramaDetail {
@@ -7934,29 +8072,30 @@ mod tests {
             )
             .unwrap();
 
-        // Fail every video_tab host with HTTP 500 (non-empty/non-risk, so no rotation yet) ->
-        // pipeline must fall through to `POST /novel/player/multi_video_model/player/v1`!
+        // Fail every primary player/v1 host with HTTP 500 (non-empty/non-risk, so no rotation yet)
+        // -> pipeline must fall through to secondary `GET .../video_tab/multi_video_model/v1/`!
         for _ in 0..VIDEO_TAB_HOSTS.len() {
-            let tab_op = take_http(&mut host, "video_tab");
+            let pv5_op = take_http(&mut host, "/novel/player/multi_video_model/player/v1");
             let _ = deliver_http_response(
                 &mut plugin,
                 &mut host,
                 gen0,
-                tab_op.op,
+                pv5_op.op,
                 500,
                 vec![],
                 b"{}",
                 true,
             );
         }
-        let v5_op = take_http(&mut host, "/novel/player/multi_video_model/player/v1");
-        let v5_body = json!({
+        let vt_op = take_http(&mut host, "video_tab");
+        assert!(vt_op.url.contains("video_id=7600001"), "{}", vt_op.url);
+        let vt_body = json!({
             "code": 0,
             "data": {
-                "1004": {
+                "video_model_data": {
                     "7600001": {
                         "video_model": serde_json::to_string(&json!({
-                            "video_id": "v_fallback_v5",
+                            "video_id": "v_fallback_vt",
                             "video_duration": 90.0,
                             "url_expire": 1_800_000_000u64,
                             "video_list": [{
@@ -7965,7 +8104,7 @@ mod tests {
                                 "vwidth": 720,
                                 "vheight": 1280,
                                 "bitrate": 1_000_000,
-                                "main_url": "https://v3.fqnovelvod.com/v5_ep1.mp4",
+                                "main_url": "https://v3.fqnovelvod.com/vt_ep1.mp4",
                                 "encrypt": false
                             }]
                         })).unwrap()
@@ -7977,13 +8116,183 @@ mod tests {
             &mut plugin,
             &mut host,
             gen0,
-            v5_op.op,
+            vt_op.op,
             200,
             vec![],
-            v5_body.to_string().as_bytes(),
+            vt_body.to_string().as_bytes(),
             true,
         );
-        // Should immediately start MoovProbe against the selected V5 media URL!
-        assert_eq!(count_http(&host, "v3.fqnovelvod.com/v5_ep1.mp4"), 1);
+        // Should immediately start MoovProbe against the selected video_tab media URL!
+        assert_eq!(count_http(&host, "v3.fqnovelvod.com/vt_ep1.mp4"), 1);
+    }
+
+    #[test]
+    fn batch_player_v5_prefetches_next_episodes_handles_expiry_and_evicts_on_cdn_failure() {
+        let (mut plugin, mut host, gen0) = boot_control_plugin();
+        plugin.control.persisted.device = Some(test_device());
+        plugin.control.cache_detail(DramaDetail {
+            series_id: "7598772971283008537".into(),
+            title: "批量预取短剧".into(),
+            episode_count: 6,
+            vertical: true,
+            episodes: (1..=6)
+                .map(|i| EpisodeInfo {
+                    vid: format!("{}", 7600000 + i),
+                    index: i,
+                    title: format!("第{i}集"),
+                    duration_secs: 90.0,
+                    vertical: true,
+                    ..EpisodeInfo::default()
+                })
+                .collect(),
+            ..DramaDetail::default()
+        });
+
+        // 1. Resolve ep 1 -> one batch player/v1 request carrying ep 1..=5 (capped at 5).
+        let _ = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen0,
+                    HostEvent::SourceResolve {
+                        request_id: Id(910),
+                        source_id: SOURCE_ID.into(),
+                        folder_id: None,
+                        entry_id: "ep/7598772971283008537/7600001".into(),
+                        variant: Some("auto".into()),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        let pv5 = take_http(&mut host, "/novel/player/multi_video_model/player/v1");
+        let pv5_plain =
+            crate::crypto::tt_encrypt::gzip_decompress(pv5.body_bytes.as_deref().unwrap()).unwrap();
+        let pv5_json: Value = serde_json::from_slice(&pv5_plain).unwrap();
+        assert_eq!(
+            pv5_json["mixed_video_id_map"]["1004"],
+            json!(["7600001", "7600002", "7600003", "7600004", "7600005"])
+        );
+
+        let ep_model = |name: &str, expire: u64| {
+            serde_json::to_string(&json!({
+                "video_id": name,
+                "video_duration": 90.0,
+                "url_expire": expire,
+                "video_list": [
+                    {
+                        "definition": "1080p",
+                        "codec_type": "h264",
+                        "vwidth": 1080,
+                        "vheight": 1920,
+                        "bitrate": 2_000_000,
+                        "main_url": format!("https://v3.fqnovelvod.com/{name}_1080.mp4"),
+                        "encrypt": false
+                    },
+                    {
+                        "definition": "720p",
+                        "codec_type": "h264",
+                        "vwidth": 720,
+                        "vheight": 1280,
+                        "bitrate": 1_000_000,
+                        "main_url": format!("https://v3.fqnovelvod.com/{name}_720.mp4"),
+                        "encrypt": false
+                    }
+                ]
+            }))
+            .unwrap()
+        };
+        let batch_body = json!({
+            "code": 0,
+            "data": {
+                "1004": {
+                    "7600001": { "video_model": ep_model("ep1", 1_800_000_000) },
+                    "7600002": { "video_model": ep_model("ep2", 1_800_000_000) },
+                    // Already expired relative to FALLBACK_EPOCH_MS (1_796_800_000_000 ms).
+                    "7600003": { "video_model": ep_model("ep3", 1_796_800_010) }
+                }
+            }
+        });
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            pv5.op,
+            200,
+            vec![],
+            batch_body.to_string().as_bytes(),
+            true,
+        );
+        let _ = take_http(&mut host, "v3.fqnovelvod.com/ep1_1080.mp4");
+
+        // 2. Resolve ep 2 (720p) -> cache hit! Zero Stage 3 network calls, jumps straight to CDN probe!
+        let _ = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen0,
+                    HostEvent::SourceResolve {
+                        request_id: Id(911),
+                        source_id: SOURCE_ID.into(),
+                        folder_id: None,
+                        entry_id: "ep/7598772971283008537/7600002".into(),
+                        variant: Some("p720".into()),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            count_http(&host, "/novel/player/multi_video_model/player/v1"),
+            0
+        );
+        assert_eq!(count_http(&host, "video_tab"), 0);
+        let ep2_probe = take_http(&mut host, "v3.fqnovelvod.com/ep2_720.mp4");
+
+        // 3. Simulate cached CDN URL returning 403 -> evicts ep 2 from cache and transparently
+        // re-fetches fresh URLs from player/v1!
+        let _ = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            gen0,
+            ep2_probe.op,
+            403,
+            vec![],
+            b"",
+            true,
+        );
+        let refreshed = take_http(&mut host, "/novel/player/multi_video_model/player/v1");
+        let refreshed_plain =
+            crate::crypto::tt_encrypt::gzip_decompress(refreshed.body_bytes.as_deref().unwrap())
+                .unwrap();
+        let refreshed_json: Value = serde_json::from_slice(&refreshed_plain).unwrap();
+        assert_eq!(refreshed_json["mixed_video_id_map"]["1004"][0], "7600002");
+
+        // 4. Resolve ep 3 (within 60s expiry margin) -> cache miss -> issues fresh player/v1 batch!
+        let _ = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    gen0,
+                    HostEvent::SourceResolve {
+                        request_id: Id(912),
+                        source_id: SOURCE_ID.into(),
+                        folder_id: None,
+                        entry_id: "ep/7598772971283008537/7600003".into(),
+                        variant: Some("auto".into()),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        let ep3_req = take_http(&mut host, "/novel/player/multi_video_model/player/v1");
+        let ep3_plain =
+            crate::crypto::tt_encrypt::gzip_decompress(ep3_req.body_bytes.as_deref().unwrap())
+                .unwrap();
+        let ep3_json: Value = serde_json::from_slice(&ep3_plain).unwrap();
+        assert_eq!(
+            ep3_json["mixed_video_id_map"]["1004"],
+            json!(["7600003", "7600004", "7600005", "7600006"])
+        );
     }
 }

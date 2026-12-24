@@ -244,7 +244,7 @@ pub fn parse_web_rank_html(html: &str, chart: ChartSlug) -> Result<FeedPageResul
         .and_then(Value::as_object)
         .ok_or_else(|| "web rank HTML missing loaderData".to_string())?;
 
-    let expected_key = format!("rank_{}/page", chart.as_str());
+    let expected_key = format!("rank_{}/page", chart.web_slug());
     let entry = loader
         .get(&expected_key)
         .and_then(Value::as_object)
@@ -525,7 +525,12 @@ pub fn parse_app_rank_response(body: &[u8], chart: ChartSlug) -> Result<FeedPage
     }
 
     let allowed_types: &[u32] = match chart {
-        ChartSlug::HotDrama => &[1, 1004],
+        ChartSlug::RecommendDrama
+        | ChartSlug::HotDrama
+        | ChartSlug::NewDrama
+        | ChartSlug::HotSearchDrama
+        | ChartSlug::MustWatchDrama
+        | ChartSlug::SeriesAlbum => &[1, 1004],
         ChartSlug::HotRealDrama => &[1],
         ChartSlug::HotComicDrama | ChartSlug::HotAiDrama => &[1004],
     };
@@ -1031,45 +1036,10 @@ pub fn parse_detail_preload_response(
     })
 }
 
-/// Parses a playback model response from `GET /reading/bookapi/video_tab/multi_video_model/v1/`,
-/// `POST /novel/player/multi_video_model/player/v1`, or `POST /novel/player/video_model/v1/`.
-///
-/// Supports `data.video_model_data[vid].video_model`, `data["1004"][vid].video_model`,
-/// `data[vid].video_model`, and `data.video_model` (either JSON string or object), and decodes
-/// plain, Base64-encoded, or spade-encrypted (`key_seed`) media URLs.
-pub fn parse_video_tab_response(body: &[u8], vid: &str) -> Result<ResolvedPlayModel, String> {
-    let expected_vid = vid.trim();
-    if expected_vid.is_empty() {
-        return Err("vid must not be empty".to_string());
-    }
-
-    let root = parse_json_object(body, "video_tab")?;
-    check_business_code(&root, "video_tab")?;
-
-    let data = root
-        .get("data")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "video_tab response missing data object".to_string())?;
-
-    let row = if let Some(vmd) = data.get("video_model_data").and_then(Value::as_object) {
-        vmd.get(expected_vid)
-            .and_then(Value::as_object)
-            .ok_or_else(|| format!("video_tab video_model_data missing vid {expected_vid}"))?
-    } else if let Some(group) = data.get("1004").and_then(Value::as_object) {
-        group
-            .get(expected_vid)
-            .and_then(Value::as_object)
-            .ok_or_else(|| format!("video_tab group 1004 missing vid {expected_vid}"))?
-    } else if let Some(direct_row) = data.get(expected_vid).and_then(Value::as_object) {
-        direct_row
-    } else if data.contains_key("video_model") {
-        data
-    } else {
-        return Err(format!(
-            "video_tab response missing entry for vid {expected_vid}"
-        ));
-    };
-
+fn parse_video_model_row(
+    row: &serde_json::Map<String, Value>,
+    expected_vid: &str,
+) -> Result<ResolvedPlayModel, String> {
     let raw_model = row
         .get("video_model")
         .ok_or_else(|| format!("video_tab entry for {expected_vid} missing video_model"))?;
@@ -1094,6 +1064,89 @@ pub fn parse_video_tab_response(body: &[u8], vid: &str) -> Result<ResolvedPlayMo
         .filter(|s| !s.is_empty());
 
     parse_play_model_object(model_obj, expected_vid, key_seed)
+}
+
+fn find_video_model_row<'a>(
+    data: &'a serde_json::Map<String, Value>,
+    expected_vid: &str,
+) -> Option<&'a serde_json::Map<String, Value>> {
+    if let Some(vmd) = data.get("video_model_data").and_then(Value::as_object) {
+        vmd.get(expected_vid).and_then(Value::as_object)
+    } else if let Some(group) = data.get("1004").and_then(Value::as_object) {
+        group.get(expected_vid).and_then(Value::as_object)
+    } else if let Some(direct_row) = data.get(expected_vid).and_then(Value::as_object) {
+        Some(direct_row)
+    } else if data.contains_key("video_model") {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+/// Parses a playback model response from `GET /reading/bookapi/video_tab/multi_video_model/v1/`,
+/// `POST /novel/player/multi_video_model/player/v1`, or `POST /novel/player/video_model/v1/`.
+///
+/// Supports `data.video_model_data[vid].video_model`, `data["1004"][vid].video_model`,
+/// `data[vid].video_model`, and `data.video_model` (either JSON string or object), and decodes
+/// plain, Base64-encoded, or spade-encrypted (`key_seed`) media URLs.
+pub fn parse_video_tab_response(body: &[u8], vid: &str) -> Result<ResolvedPlayModel, String> {
+    let expected_vid = vid.trim();
+    if expected_vid.is_empty() {
+        return Err("vid must not be empty".to_string());
+    }
+
+    let root = parse_json_object(body, "video_tab")?;
+    check_business_code(&root, "video_tab")?;
+
+    let data = root
+        .get("data")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "video_tab response missing data object".to_string())?;
+
+    let row = find_video_model_row(data, expected_vid)
+        .ok_or_else(|| format!("video_tab response missing entry for vid {expected_vid}"))?;
+    parse_video_model_row(row, expected_vid)
+}
+
+/// Parses a batch `POST /novel/player/multi_video_model/player/v1` response, strictly requiring
+/// `primary_vid` while extracting any additional valid prefetched models from `batch_vids`.
+pub fn parse_player_v5_batch_response(
+    body: &[u8],
+    primary_vid: &str,
+    batch_vids: &[String],
+) -> Result<(ResolvedPlayModel, Vec<(String, ResolvedPlayModel)>), String> {
+    let primary = primary_vid.trim();
+    if primary.is_empty() {
+        return Err("primary_vid must not be empty".to_string());
+    }
+
+    let root = parse_json_object(body, "player_v5")?;
+    check_business_code(&root, "player_v5")?;
+
+    let data = root
+        .get("data")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "player_v5 response missing data object".to_string())?;
+
+    let primary_row = find_video_model_row(data, primary)
+        .ok_or_else(|| format!("player_v5 response missing entry for vid {primary}"))?;
+    let primary_model = parse_video_model_row(primary_row, primary)?;
+
+    let mut extras = Vec::new();
+    for raw_vid in batch_vids {
+        let vid = raw_vid.trim();
+        if vid.is_empty() || vid == primary {
+            continue;
+        }
+        if let Some(row) = find_video_model_row(data, vid)
+            && let Ok(model) = parse_video_model_row(row, vid)
+            && !model.candidates.is_empty()
+        {
+            extras.push((vid.to_string(), model));
+        }
+    }
+
+    Ok((primary_model, extras))
 }
 
 /// Parses a `fallback_api` (`/video/fplay/...`) JSON response, decrypting `main_url` /

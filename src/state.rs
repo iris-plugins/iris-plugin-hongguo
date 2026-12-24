@@ -131,16 +131,26 @@ impl QualityPref {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ChartSlug {
+    RecommendDrama,
     #[default]
     HotDrama,
+    NewDrama,
+    HotSearchDrama,
+    MustWatchDrama,
+    SeriesAlbum,
     HotRealDrama,
     HotComicDrama,
     HotAiDrama,
 }
 
 impl ChartSlug {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 9] = [
+        Self::RecommendDrama,
         Self::HotDrama,
+        Self::NewDrama,
+        Self::HotSearchDrama,
+        Self::MustWatchDrama,
+        Self::SeriesAlbum,
         Self::HotRealDrama,
         Self::HotComicDrama,
         Self::HotAiDrama,
@@ -148,16 +158,41 @@ impl ChartSlug {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::RecommendDrama => "recommend-drama",
             Self::HotDrama => "hot-drama",
+            Self::NewDrama => "new-drama",
+            Self::HotSearchDrama => "hot-search",
+            Self::MustWatchDrama => "must-watch",
+            Self::SeriesAlbum => "series-album",
             Self::HotRealDrama => "hot-real-drama",
             Self::HotComicDrama => "hot-comic-drama",
             Self::HotAiDrama => "hot-ai-drama",
         }
     }
 
+    /// Corresponding `hongguoduanju.com/rank/{slug}` fallback route when App rank is unavailable.
+    pub const fn web_slug(self) -> &'static str {
+        match self {
+            Self::HotRealDrama => "hot-real-drama",
+            Self::HotComicDrama => "hot-comic-drama",
+            Self::HotAiDrama => "hot-ai-drama",
+            Self::RecommendDrama
+            | Self::HotDrama
+            | Self::NewDrama
+            | Self::HotSearchDrama
+            | Self::MustWatchDrama
+            | Self::SeriesAlbum => "hot-drama",
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
+            Self::RecommendDrama => "推荐榜",
             Self::HotDrama => "全站热榜",
+            Self::NewDrama => "新剧榜",
+            Self::HotSearchDrama => "热搜榜",
+            Self::MustWatchDrama => "必看榜",
+            Self::SeriesAlbum => "系列剧榜",
             Self::HotRealDrama => "真人热剧",
             Self::HotComicDrama => "漫剧热榜",
             Self::HotAiDrama => "AI短剧榜",
@@ -166,7 +201,12 @@ impl ChartSlug {
 
     pub fn from_slug(raw: &str) -> Option<Self> {
         match raw.trim() {
+            "recommend-drama" => Some(Self::RecommendDrama),
             "hot-drama" => Some(Self::HotDrama),
+            "new-drama" => Some(Self::NewDrama),
+            "hot-search" => Some(Self::HotSearchDrama),
+            "must-watch" => Some(Self::MustWatchDrama),
+            "series-album" => Some(Self::SeriesAlbum),
             "hot-real-drama" => Some(Self::HotRealDrama),
             "hot-comic-drama" => Some(Self::HotComicDrama),
             "hot-ai-drama" => Some(Self::HotAiDrama),
