@@ -976,6 +976,23 @@ pub struct FeedCursor {
     pub search_id: String,
     pub passback: String,
     pub has_more: bool,
+    /// Dramas listed by earlier pages of a chart; `None` once a page's place is unknown.
+    pub listed: Option<u32>,
+}
+
+impl FeedCursor {
+    pub fn is_first_page(&self) -> bool {
+        self.page <= 1 && self.offset == 0 && self.session_id.is_empty()
+    }
+
+    /// Dramas listed before the page this cursor asks for.
+    pub fn listed_before(&self) -> Option<u32> {
+        if self.is_first_page() {
+            Some(0)
+        } else {
+            self.listed
+        }
+    }
 }
 
 /// Progress of an in-flight web QR login, rendered by the login modal.

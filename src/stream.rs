@@ -61,7 +61,7 @@ const MAX_FULL_200_SLICE_END: u64 = 2 * 1024 * 1024;
 const MAX_LAZY_MOOV_SIZE: u64 = 4 * 1024 * 1024;
 
 const CONTEXT_MAGIC: [u8; 4] = *b"HGSX";
-const CONTEXT_VERSION: u8 = 1;
+const CONTEXT_VERSION: u8 = 2;
 const CONTEXT_KIND_READY: u8 = 0;
 const CONTEXT_KIND_LAZY: u8 = 1;
 const MAX_CONTEXT_META_BYTES: usize = 128 * 1024;
@@ -77,6 +77,8 @@ pub enum StreamBlobPayload {
         key: Option<[u8; 16]>,
         /// Compact binary bytes produced by `Mp4StreamingPlan::to_compact_bytes()`.
         plan_bytes: Vec<u8>,
+        /// A bounded prefix of the exact remote resource, from the control probe.
+        prefix: Vec<u8>,
     },
     /// Fallback when a giant episode's compact plan exceeds [`STREAM_CONTEXT_SOFT_LIMIT`]:
     /// `StreamStore` fetches `moov` once on the first `StreamRead` and builds the plan.
@@ -96,6 +98,7 @@ pub enum StreamBlobPayload {
 
 #[derive(Serialize, Deserialize)]
 struct ReadyMeta {
+    plan_len: usize,
     url: String,
     #[serde(default)]
     fallback_urls: Vec<String>,
@@ -123,7 +126,7 @@ struct LazyMeta {
     inline_ftyp_offset: Option<u64>,
 }
 
-/// Encodes a [`StreamBlobPayload`] into the compact `HGSX` v1 binary envelope
+/// Encodes a [`StreamBlobPayload`] into the compact `HGSX` v2 binary envelope
 /// (JSON metadata + unescaped raw binary tail so `plan_bytes` suffers zero JSON expansion),
 /// enforcing Iris's 1 MiB [`STREAM_CONTEXT_HARD_LIMIT`].
 pub fn encode_stream_context(payload: &StreamBlobPayload) -> Result<Vec<u8>, String> {
@@ -134,6 +137,7 @@ pub fn encode_stream_context(payload: &StreamBlobPayload) -> Result<Vec<u8>, Str
             headers,
             key,
             plan_bytes,
+            prefix: _,
         } => {
             if url.trim().is_empty() {
                 return Err("StreamBlobPayload::Ready requires a non-empty url".into());
@@ -142,6 +146,7 @@ pub fn encode_stream_context(payload: &StreamBlobPayload) -> Result<Vec<u8>, Str
                 return Err("StreamBlobPayload::Ready requires non-empty plan_bytes".into());
             }
             let meta = ReadyMeta {
+                plan_len: plan_bytes.len(),
                 url: url.clone(),
                 fallback_urls: fallback_urls.clone(),
                 headers: headers.clone(),
@@ -194,6 +199,10 @@ pub fn encode_stream_context(payload: &StreamBlobPayload) -> Result<Vec<u8>, Str
     if meta_bytes.len() > MAX_CONTEXT_META_BYTES {
         return Err("StreamBlobPayload metadata exceeds limit".into());
     }
+    let prefix = match payload {
+        StreamBlobPayload::Ready { prefix, .. } => prefix.as_slice(),
+        _ => &[],
+    };
     let total_len = 10usize
         .checked_add(meta_bytes.len())
         .and_then(|n| n.checked_add(tail_bytes.len()))
@@ -204,7 +213,10 @@ pub fn encode_stream_context(payload: &StreamBlobPayload) -> Result<Vec<u8>, Str
         ));
     }
 
-    let mut out = Vec::with_capacity(total_len);
+    let prefix = &prefix[..prefix
+        .len()
+        .min(STREAM_CONTEXT_SOFT_LIMIT.saturating_sub(total_len))];
+    let mut out = Vec::with_capacity(total_len + prefix.len());
     out.extend_from_slice(&CONTEXT_MAGIC);
     out.push(CONTEXT_VERSION);
     out.push(kind);
@@ -213,6 +225,7 @@ pub fn encode_stream_context(payload: &StreamBlobPayload) -> Result<Vec<u8>, Str
     out.extend_from_slice(&meta_len.to_le_bytes());
     out.extend_from_slice(&meta_bytes);
     out.extend_from_slice(tail_bytes);
+    out.extend_from_slice(prefix);
     Ok(out)
 }
 
@@ -254,7 +267,7 @@ pub fn decode_stream_context(bytes: &[u8]) -> Result<StreamBlobPayload, String> 
             if meta.url.trim().is_empty() {
                 return Err("StreamBlobPayload::Ready url is empty".into());
             }
-            if tail_slice.is_empty() {
+            if meta.plan_len == 0 || meta.plan_len > tail_slice.len() {
                 return Err("StreamBlobPayload::Ready missing plan_bytes".into());
             }
             Ok(StreamBlobPayload::Ready {
@@ -262,7 +275,8 @@ pub fn decode_stream_context(bytes: &[u8]) -> Result<StreamBlobPayload, String> 
                 fallback_urls: meta.fallback_urls,
                 headers: meta.headers,
                 key: meta.key,
-                plan_bytes: tail_slice.to_vec(),
+                plan_bytes: tail_slice[..meta.plan_len].to_vec(),
+                prefix: tail_slice[meta.plan_len..].to_vec(),
             })
         }
         CONTEXT_KIND_LAZY => {
@@ -449,6 +463,7 @@ impl StreamSession {
                 headers,
                 key,
                 plan_bytes,
+                ..
             } => {
                 let plan = Mp4StreamingPlan::from_compact_bytes(&plan_bytes)?;
                 let mut urls = Vec::with_capacity(1 + fallback_urls.len());
@@ -689,21 +704,47 @@ impl HongguoStreamState {
 
     fn install_context<H: Host>(&mut self, host: &mut H, bytes: &[u8], fail_existing: bool) {
         self.reset_session(host, fail_existing);
-        if let Ok(payload) = decode_stream_context(bytes)
-            && let Ok(session) = StreamSession::from_payload(payload)
-        {
+        if let Ok(mut payload) = decode_stream_context(bytes) {
+            let prefix = match &mut payload {
+                StreamBlobPayload::Ready { prefix, .. } => std::mem::take(prefix),
+                _ => Vec::new(),
+            };
+            let Ok(session) = StreamSession::from_payload(payload) else {
+                return;
+            };
             let first_remote = session
                 .plan
                 .as_ref()
-                .and_then(|plan| next_remote_run(plan, 0))
-                .map(|(start, _)| start);
+                .and_then(|plan| next_remote_run(plan, 0));
             self.session = Some(session);
             // Stream init / context change events are session-scoped, so the read-ahead
             // started here survives individual reads and overlaps mpv's own startup.
-            if let Some(start) = first_remote {
-                self.prefetch_frontier = start;
+            if let Some((start, end)) = first_remote {
                 self.read_cursor = start;
-                self.top_up_prefetch(host);
+                let through = end.min(prefix.len() as u64);
+                if through > start {
+                    self.prefetch_frontier = through;
+                    let key = self.next_prefetch_key;
+                    self.next_prefetch_key = self.next_prefetch_key.wrapping_add(1);
+                    self.prefetches.insert(
+                        key,
+                        PendingPrefetch {
+                            start,
+                            end_inclusive: through - 1,
+                            url_index: 0,
+                            phase: FetchPhase::HttpStart,
+                            http_handle: None,
+                            current_op: None,
+                            response_is_full_200: true,
+                            body: prefix,
+                            waiters: Vec::new(),
+                        },
+                    );
+                    self.finish_prefetch(host, key);
+                } else {
+                    self.prefetch_frontier = start;
+                    self.top_up_prefetch(host);
+                }
             }
         }
     }
@@ -2493,6 +2534,7 @@ mod tests {
             fallback_urls: vec!["https://v6.douyinvod.com/a.mp4".into()],
             headers: vec![("User-Agent".into(), "IrisTest/1.0".into())],
             key: Some([0xAB; 16]),
+            prefix: Vec::new(),
             plan_bytes: vec![1, 2, 3, 4, 5, 6],
         };
         let encoded = encode_stream_context(&ready).unwrap();
@@ -2505,6 +2547,7 @@ mod tests {
             fallback_urls: Vec::new(),
             headers: Vec::new(),
             key: Some([0x11; 16]),
+            prefix: Vec::new(),
             plan_bytes: vec![0x5Au8; 300 * 1024],
         };
         let big_encoded = encode_stream_context(&big_ready).unwrap();
@@ -2517,6 +2560,7 @@ mod tests {
             fallback_urls: Vec::new(),
             headers: Vec::new(),
             key: None,
+            prefix: Vec::new(),
             plan_bytes: vec![0u8; STREAM_CONTEXT_HARD_LIMIT],
         };
         assert!(encode_stream_context(&oversized).is_err());
@@ -2540,6 +2584,7 @@ mod tests {
                 fallback_urls: Vec::new(),
                 headers: vec![("Referer".into(), "https://hongguoduanju.com/".into())],
                 key: Some(key),
+                prefix: Vec::new(),
                 plan_bytes: probed.plan.to_compact_bytes(),
             };
 
@@ -2598,6 +2643,7 @@ mod tests {
                 fallback_urls: Vec::new(),
                 headers: Vec::new(),
                 key: Some(key),
+                prefix: Vec::new(),
                 plan_bytes: probed.plan.to_compact_bytes(),
             };
 
@@ -2712,6 +2758,7 @@ mod tests {
             fallback_urls: vec![fallback1.clone(), fallback2.clone()],
             headers: Vec::new(),
             key: Some(key),
+            prefix: Vec::new(),
             plan_bytes: probed.plan.to_compact_bytes(),
         };
 
@@ -2775,6 +2822,7 @@ mod tests {
             fallback_urls: Vec::new(),
             headers: Vec::new(),
             key: Some(key),
+            prefix: Vec::new(),
             plan_bytes: probed.plan.to_compact_bytes(),
         };
 
@@ -2931,6 +2979,7 @@ mod tests {
             fallback_urls: Vec::new(),
             headers: Vec::new(),
             key: Some(key),
+            prefix: Vec::new(),
             plan_bytes: probed.plan.to_compact_bytes(),
         };
         let new_payload = StreamBlobPayload::Ready {
@@ -2938,6 +2987,7 @@ mod tests {
             fallback_urls: Vec::new(),
             headers: Vec::new(),
             key: Some(key),
+            prefix: Vec::new(),
             plan_bytes: probed.plan.to_compact_bytes(),
         };
 
@@ -3010,6 +3060,7 @@ mod tests {
             fallback_urls: Vec::new(),
             headers: Vec::new(),
             key: Some(key),
+            prefix: Vec::new(),
             plan_bytes: probed.plan.to_compact_bytes(),
         };
 
@@ -3069,6 +3120,7 @@ mod tests {
             fallback_urls: Vec::new(),
             headers: Vec::new(),
             key: Some(key),
+            prefix: Vec::new(),
             plan_bytes: probed.plan.to_compact_bytes(),
         };
 
@@ -3223,6 +3275,35 @@ mod tests {
     }
 
     #[test]
+    fn warm_prefix_satisfies_first_read_without_a_second_http_request() {
+        for case in load_golden_cases() {
+            let remote = decode_hex(&case.encrypted_mp4_hex);
+            let expected = decode_hex(&case.expected_decrypted_full_mp4_hex);
+            let payload = StreamBlobPayload::Ready {
+                url: "https://v3.fqnovelvod.com/video.mp4".into(),
+                fallback_urls: Vec::new(),
+                headers: Vec::new(),
+                key: Some(decode_key(&case.key_hex)),
+                plan_bytes: probe_and_plan(&remote).plan.to_compact_bytes(),
+                prefix: remote.clone(),
+            };
+            let mut state = HongguoStreamState::default();
+            let mut host = StreamMockHost::default();
+            init_stream_store_with_read_ahead(&mut state, &mut host, &payload);
+            let mut server = MockHttpServer::new(remote, 41);
+            state
+                .handle_event(&mut host, stream_read_event(511, 0, 64 * 1024))
+                .unwrap();
+            server.drive_all(&mut state, &mut host);
+            assert_eq!(server.http_starts, 0);
+            assert!(host.failed.is_empty());
+            let (_, bytes, _) = host.replied.pop().expect("warm read");
+            assert!(!bytes.is_empty());
+            assert_eq!(bytes, expected[..bytes.len()]);
+        }
+    }
+
+    #[test]
     fn read_ahead_starts_at_stream_init_and_serves_whole_file_from_cache() {
         for case in load_golden_cases() {
             let remote = decode_hex(&case.encrypted_mp4_hex);
@@ -3234,6 +3315,7 @@ mod tests {
                 fallback_urls: Vec::new(),
                 headers: Vec::new(),
                 key: Some(key),
+                prefix: Vec::new(),
                 plan_bytes: probed.plan.to_compact_bytes(),
             };
             let mut state = HongguoStreamState::default();
@@ -3296,6 +3378,7 @@ mod tests {
                 fallback_urls: Vec::new(),
                 headers: Vec::new(),
                 key: Some(decode_key(&case.key_hex)),
+                prefix: Vec::new(),
                 plan_bytes: probed.plan.to_compact_bytes(),
             };
             let mut state = HongguoStreamState::default();
@@ -3326,6 +3409,7 @@ mod tests {
             fallback_urls: Vec::new(),
             headers: Vec::new(),
             key: Some(decode_key(&case.key_hex)),
+            prefix: Vec::new(),
             plan_bytes: probed.plan.to_compact_bytes(),
         };
         let mut state = HongguoStreamState::default();

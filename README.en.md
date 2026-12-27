@@ -2,9 +2,11 @@
 
 # Hongguo Short Drama Plugin (`hongguo.drama` · Protocol 2 / ABI 2)
 
-For Iris v0.0.43 and later, including v0.0.59, use release 0.3.4 (API `0.0.3`). If already installed from GitHub, check for updates in Settings → Plugins to keep your existing data.
+The player uses timed comment counts, likes and short previews to build an activity curve. Hiding the overlay keeps the curve enabled. This requires the media enhancement permission.
 
-A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player](https://github.com/Alpenl/iris) (`v0.0.43` or later, Plugin API `0.0.3`). Compiled in pure Rust to `wasm32-unknown-unknown` with zero WASI and zero external processes, it brings native browse tabs, streaming encrypted MP4 playback, a binge-watching preset with three layouts, multi-season linking, optional QR account sync, and top timed danmaku.
+Hongguo 0.0.5 requires Iris v0.0.63 or later (plugin API 0.0.9). On the video surface, swipe up/down for the next/previous episode, left/right for the next/previous drama, or double-click to toggle favorites. Disable these in Mouse & Gestures → Plugin gestures. Adjacent episodes can fetch 512 KiB each into memory. A cover slides into view while playback starts.
+
+A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player](https://github.com/Alpenl/iris) (Plugin API `0.0.9`). Compiled in pure Rust to `wasm32-unknown-unknown` with zero WASI and zero external processes, it brings native browse tabs, streaming encrypted MP4 playback, a binge-watching preset with three layouts, multi-season linking, optional QR account sync, and top timed danmaku.
 
 ## Features
 
@@ -12,7 +14,7 @@ A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player]
 - **One Binge-Watching Preset, Three Layouts**: Iris's preset menu lists one preset, **红果竖屏刷剧 9:16** (portrait). The plugin switches between portrait `9:16`, landscape `16:9` and always-on-top immersive layouts, from its settings panel or its commands. All three set `exclusive_sidebar: true`, so the sidebar stays on Hongguo until you leave the preset.
 - **Streaming Encrypted MP4 Decryption (`StreamSource::RandomAccess`)**: Uses anonymous device registration and v5 signed API requests to fetch complete episode catalogs and direct streams, automatically skipping unsupported `bytevc2` tracks in favor of `h264`/`hevc`, and performing `moov` faststart remuxing + AES-128-CTR decryption on demand inside ~1–2 MiB of memory.
 - **Two-Page Sidebar Integration (`Playlist / Browse`)**:
-  - **Browse**: Single **红果短剧** location entry with five tabs (`Recommend / Rank / Category / Favorites / History`), remote search on Recommend/Rank/Category, and resume-from-last-episode playback.
+  - **Browse**: Single **红果短剧** location entry with five tabs (`Recommend / Rank / Category / Favorites / History`), remote search on Recommend/Rank/Category, and resume-from-last-episode playback. Rank opens on the overall hot chart with chips for all nine charts, Category picks channel and genre on one page, and History shows how many episodes are left. Going back from a drama keeps the chips you picked.
   - **Playlist**: Up to 450+ slimmed ordinal episode entries (`第 N 集`) displayed as a compact episode number grid, with **Favorite / Danmaku / Speed / Portrait-Landscape** action buttons under the title.
   - **Settings Panel**: Focused on account sync status, playback preferences, window layouts, and **Season Switching (`分季切换`)** when playing multi-season dramas.
 - **Native Multi-Season Drama Linking (`v0.3.0`)**: Parses upstream `is_multi_season`, `season_index`, and `related_album_id` metadata, verifies sibling seasons automatically, surfaces a compact **分季切换** section in the sidebar, and optionally auto-advances to the next season when the final episode finishes (`auto_next_season`).
@@ -49,7 +51,7 @@ A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player]
 
 ## Compatibility & Verified Platforms
 
-- **Iris v0.0.43 or later** · Protocol 2 / ABI 2 · API `0.0.3`.
+- **Iris** · Protocol 2 / ABI 2 · API `0.0.9`.
 - **Verified platforms**: Unit tests, Clippy (native + `wasm32-unknown-unknown`), manifest validation, and reproducible Wasm packaging verified on macOS, Windows, and Linux CI (`ubuntu-24.04`).
 
 ## Local Development & Reproducible Packaging

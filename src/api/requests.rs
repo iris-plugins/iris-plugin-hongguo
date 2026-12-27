@@ -410,7 +410,7 @@ pub fn build_app_rank_request(
     rng: &mut dyn FnMut(&mut [u8]),
 ) -> HttpRequestSpec {
     let (selected_items, sub_selected_items) = chart_selector_pair(chart);
-    let is_first_page = cursor.page <= 1 && cursor.offset == 0 && cursor.session_id.is_empty();
+    let is_first_page = cursor.is_first_page();
 
     let mut pairs = vec![
         (
@@ -483,7 +483,7 @@ pub fn build_app_category_request(
     };
 
     let (req_scene, genre) = category_request_pair(category);
-    let is_first_page = cursor.page <= 1 && cursor.offset == 0 && cursor.session_id.is_empty();
+    let is_first_page = cursor.is_first_page();
 
     let payload = json!({
         "filter_ids": "",

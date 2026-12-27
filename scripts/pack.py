@@ -121,6 +121,9 @@ def validate_manifest(manifest: dict) -> None:
         raise ValueError("manifest 'name' must be a non-empty string (<= 256 UTF-8 bytes)")
     if any(ord(ch) < 32 for ch in name):
         raise ValueError("manifest 'name' must be a single line without control characters")
+    for field in ("version", "api_version"):
+        if not re.fullmatch(r"0\.0\.(?:0|[1-9][0-9]*)", str(manifest.get(field, ""))):
+            raise ValueError(f"{field} must remain below 0.1.0 unless explicitly authorized")
     version = manifest.get("version")
     if not isinstance(version, str) or not version.strip() or len(version.encode("utf-8")) > 64:
         raise ValueError("manifest 'version' must be a non-empty string (<= 64 UTF-8 bytes)")

@@ -1186,6 +1186,10 @@ mod tests {
                 Widget::Divider
                 | Widget::Progress { .. }
                 | Widget::Slider { .. }
+                | Widget::RichText { .. }
+                | Widget::Collection { .. }
+                | Widget::TextArea { .. }
+                | Widget::Document { .. }
                 | Widget::Link { .. } => {}
             }
         }

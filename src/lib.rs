@@ -26,7 +26,7 @@ use iris_plugin_sdk::{
         v2::{
             ErrorCode, Generation, HostCommand, HostEvent, Id, LogLevel, Role,
             enhance::OverlayWindow,
-            source::BreadcrumbItem,
+            source::SourcePage,
             task::{CredentialBucket, Task},
             task_result::{HttpResult, ReadResult, StoreRead, StoreWrite},
         },
@@ -84,26 +84,27 @@ use crate::{
         ACT_PREFIX_SWITCH_SEASON, ACT_PRESET_IMMERSE, ACT_PRESET_LANDSCAPE, ACT_PRESET_PORTRAIT,
         ACT_REFRESH, ACT_RESET_DEVICE, ACT_SEARCH_CLEAR, ACT_SEARCH_SEASONS, ACT_SEARCH_SUBMIT,
         ACT_SYNC_NOW, ACT_TAB_CATEGORY, ACT_TAB_RANK, ACT_TAB_RECOMMEND, ACT_TAB_SEARCH,
-        ACT_THEME_PICK, CMD_CYCLE_SPEED, CMD_EXIT_PRESET, CMD_LIBRARY, CMD_NEXT_DRAMA,
-        CMD_NEXT_EPISODE, CMD_PREV_EPISODE, CMD_SEARCH, CMD_SETTINGS, CMD_TOGGLE_DANMAKU,
-        CMD_TOGGLE_DRAWER, CMD_TOGGLE_FAVORITE, CMD_TOGGLE_IMMERSE, CMD_TOGGLE_ORIENTATION,
-        DANMAKU_TRACK_ID, MODAL_LOGIN_ID, MODAL_SETTINGS_ID, PRESET_IMMERSE, PRESET_LANDSCAPE,
-        PRESET_PORTRAIT, SOURCE_CATEGORY, SOURCE_FAVORITES, SOURCE_HISTORY, SOURCE_ID, SOURCE_RANK,
-        format_speed_label, is_own_source, next_orientation_preset, next_speed,
-        normalize_preset_id, preset_short_label, recommended_preset_for_orientation,
+        ACT_THEME_PICK, ALL_SOURCE_IDS, CMD_CYCLE_SPEED, CMD_EXIT_PRESET, CMD_LIBRARY,
+        CMD_NEXT_DRAMA, CMD_NEXT_EPISODE, CMD_PREV_DRAMA, CMD_PREV_EPISODE, CMD_SEARCH,
+        CMD_SETTINGS, CMD_TOGGLE_DANMAKU, CMD_TOGGLE_DRAWER, CMD_TOGGLE_FAVORITE,
+        CMD_TOGGLE_IMMERSE, CMD_TOGGLE_ORIENTATION, DANMAKU_TRACK_ID, MODAL_LOGIN_ID,
+        MODAL_SETTINGS_ID, PRESET_IMMERSE, PRESET_LANDSCAPE, PRESET_PORTRAIT, SOURCE_CATEGORY,
+        SOURCE_FAVORITES, SOURCE_HISTORY, SOURCE_ID, SOURCE_RANK, format_speed_label,
+        is_own_source, next_orientation_preset, next_speed, normalize_preset_id,
+        preset_short_label, recommended_preset_for_orientation,
     },
     source::{
-        ENTRY_ACT_FAV_TOGGLE, ENTRY_ACT_PLAY_EP1, FILTER_THEME_ID, FolderPath, LazyFallbackInfo,
-        ResolveTarget, build_category_root_page, build_drama_episodes_page, build_drama_list_page,
-        build_favorites_page, build_history_page, build_rank_root_page, build_resolved_media,
-        build_theme_source_filter, decode_feed_cursor, decode_offset_cursor, drama_entry_id,
-        episode_entry_id, parse_entry_id, parse_folder_id,
+        ENTRY_ACT_FAV_TOGGLE, FolderPath, LazyFallbackInfo, ListedDrama, ResolveTarget,
+        build_channel_filter, build_chart_filter, build_drama_episodes_page, build_drama_list_page,
+        build_favorites_page, build_history_page, build_resolved_media, build_theme_filter,
+        category_from_filters, chart_from_filters, decode_feed_cursor, decode_kept_cursor,
+        decode_offset_cursor, drama_entry_id, episode_entry_id, parse_entry_id, parse_folder_id,
     },
     state::{
-        AccountProfile, CategorySlug, ChartSlug, CloudView, DeviceSession, DramaDetail,
-        DramaSummary, EpisodeInfo, FavoriteEntry, FeedCursor, HistoryEntry, LoginStage, LoginView,
-        MineSub, NavTab, NowPlayingState, PluginPersistedState, QualityPref, STATE_STORAGE_KEY,
-        SeasonRef, SeriesMeta, SidebarPage, UiViewState, extract_series_stem,
+        AccountProfile, CategoryFilter, CategorySlug, ChartSlug, CloudView, DeviceSession,
+        DramaDetail, DramaSummary, EpisodeInfo, FavoriteEntry, FeedCursor, HistoryEntry,
+        LoginStage, LoginView, MineSub, NavTab, NowPlayingState, PluginPersistedState, QualityPref,
+        STATE_STORAGE_KEY, SeasonRef, SeriesMeta, SidebarPage, UiViewState, extract_series_stem,
     },
     stream::HongguoStreamState,
     ui::{
@@ -268,6 +269,7 @@ impl WindowCtx {
 }
 
 struct EpisodeDanmakuCache {
+    activity: Vec<iris_plugin_sdk::api::v2::enhance::ActivitySample>,
     vid: String,
     cues: Vec<TimedCue>,
 }
@@ -330,6 +332,7 @@ struct ResolvePipeline {
     probe_step_count: usize,
     probe_range_start: u64,
     probe_range_end: u64,
+    warm_prefix: Vec<u8>,
     /// Where playback starts in the chosen episode (resume point), in seconds.
     start_secs: f64,
     /// Already waited once for a watch-history download.
@@ -352,6 +355,7 @@ enum HttpJobKind {
     },
     WebRank {
         chart: ChartSlug,
+        listed: Option<u32>,
         target: FeedTarget,
     },
     AppCategory {
@@ -380,6 +384,8 @@ enum HttpJobKind {
     ResolveVideoTab(Box<ResolvePipeline>),
     ResolveFallbackPlay(Box<ResolvePipeline>),
     ResolveMp4Probe(Box<ResolvePipeline>),
+    WarmModels(Vec<String>),
+    WarmHead(String),
     Danmaku {
         series_id: String,
         vid: String,
@@ -551,6 +557,9 @@ pub struct HongguoControlPlugin {
     view: UiViewState,
     detail_cache: VecDeque<DramaDetail>,
     play_model_cache: VecDeque<CachedPlayModel>,
+    // Only exact signed URLs are reusable. Never persist these bytes or URLs.
+    warm_heads: BTreeMap<String, HttpDone>,
+    playing_quality: Option<QualityPref>,
     danmaku_cache: Option<EpisodeDanmakuCache>,
     in_flight_http: BTreeMap<Id, PendingHttp>,
     device_reg_in_flight: bool,
@@ -579,9 +588,19 @@ pub struct HongguoControlPlugin {
     last_history_fetch_ms: u64,
     /// Resolves parked until the in-flight history download lands.
     history_waiters: Vec<ResolvePipeline>,
-    /// Browse requests for a source other than [`SOURCE_ID`]: their pages are built with
-    /// `SOURCE_ID` and get this id written back on the way out (Iris checks it).
-    browse_sources: BTreeMap<Id, &'static str>,
+    /// Open browse requests. Pages are built with `SOURCE_ID` and no folder for search results;
+    /// the requested source and folder are written back on the way out (Iris checks both).
+    browse_sources: BTreeMap<Id, BrowseOrigin>,
+    /// Chart last shown in the 「榜单」 tab. Iris forgets chips when a drama is opened, so going
+    /// back relies on this.
+    browse_chart: ChartSlug,
+    /// Channel and genre last shown in the 「分类」 tab.
+    browse_category: (CategorySlug, Option<String>),
+    /// Dramas on screen in the open tab or search.
+    listing: Option<Listing>,
+    /// A star was clicked and Iris was asked to refresh: the next request for the same list gets
+    /// the loaded rows again, so the list neither shrinks nor changes order under the user.
+    replay_listing: bool,
     /// True only while handling a `HostEvent::Window` turn (window-scoped host commands allowed).
     in_window_turn: bool,
     /// Multi-season album groups keyed by upstream `related_album_id`.
@@ -590,6 +609,32 @@ pub struct HongguoControlPlugin {
     album_discovered: BTreeSet<String>,
     /// Album IDs currently running background season discovery.
     album_discovery_in_flight: BTreeSet<String>,
+}
+
+struct BrowseOrigin {
+    source_id: &'static str,
+    /// Folder a search was started from; its results must name it.
+    search_folder: Option<String>,
+    /// Page asked for; `None` starts the list.
+    cursor: Option<FeedCursor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListingKey {
+    Home,
+    Chart(ChartSlug),
+    Category(CategorySlug, Option<String>),
+    Search(String),
+}
+
+/// A drama list as Iris shows it: every page loaded so far.
+struct Listing {
+    key: ListingKey,
+    rows: Vec<ListedDrama>,
+    themes: Vec<CategoryFilter>,
+    next: FeedCursor,
+    /// False when the rows before a page are unknown.
+    from_start: bool,
 }
 
 /// Most browse requests remembered in `browse_sources`; Iris answers or cancels each one.
@@ -625,6 +670,7 @@ impl HongguoControlPlugin {
         }
         self.pending_after_device.clear();
         self.play_model_cache.clear();
+        self.stop_warming(host);
         self.device_reg_in_flight = false;
         self.windows.clear();
         self.active_window = None;
@@ -739,6 +785,9 @@ impl HongguoControlPlugin {
                 win.overlay_window = None;
                 if let Some(np) = self.view.now_playing.as_mut() {
                     np.paused = snapshot.paused;
+                    if snapshot.duration.is_finite() && snapshot.duration > 0. {
+                        np.duration_secs = snapshot.duration;
+                    }
                     np.opened = true;
                     if snapshot.position.is_finite() && snapshot.position > 0.0 {
                         np.position_secs = snapshot.position;
@@ -755,6 +804,7 @@ impl HongguoControlPlugin {
                 self.ensure_danmaku_for_now_playing(host, win, cmds);
                 if let Some(detail) = self.playing_detail().cloned() {
                     self.maybe_discover_seasons_for_detail(host, &detail, cmds);
+                    self.warm_neighbors(host, true);
                 }
                 self.push_ui_refresh(cmds);
             }
@@ -769,6 +819,9 @@ impl HongguoControlPlugin {
                     && np.paused != snapshot.paused
                 {
                     np.paused = snapshot.paused;
+                    if snapshot.duration.is_finite() && snapshot.duration > 0. {
+                        np.duration_secs = snapshot.duration;
+                    }
                     self.push_ui_refresh(cmds);
                 }
             }
@@ -813,6 +866,7 @@ impl HongguoControlPlugin {
                 self.push_ui_refresh(cmds);
             }
             HostEvent::MediaClosed { .. } => {
+                self.stop_warming(host);
                 self.save_progress(host, cmds);
                 win.current_media = None;
                 win.overlay_generation = None;
@@ -1013,8 +1067,8 @@ impl HongguoControlPlugin {
             CMD_PREV_EPISODE => {
                 self.step_episode(-1, cmds);
             }
-            CMD_NEXT_DRAMA => {
-                self.play_next_drama(cmds);
+            CMD_NEXT_DRAMA | CMD_PREV_DRAMA => {
+                self.step_drama(id == CMD_NEXT_DRAMA, cmds);
             }
             CMD_CYCLE_SPEED => {
                 let (next_idx, next_spd) = next_speed(self.persisted.settings.speed_index);
@@ -1170,6 +1224,7 @@ impl HongguoControlPlugin {
                     self.persisted.device.as_ref().map(|d| d.profile_id.clone());
                 self.persisted.device = None;
                 self.play_model_cache.clear();
+                self.stop_warming(host);
                 self.device_reg_cooldown_until_ms = 0;
                 self.device_last_rotated_ms = 0;
                 self.save_state(host, true);
@@ -1529,38 +1584,16 @@ impl HongguoControlPlugin {
                 series_id.as_str()
             }
         };
-        match action_id {
-            ENTRY_ACT_FAV_TOGGLE => {
-                let entry = self.build_favorite_entry_for_series(host, series_id);
-                self.toggle_favorite_entry(host, entry, cmds);
-                // The star shows on every tab, and 收藏 lists the result.
-                for source_id in [SOURCE_ID, SOURCE_FAVORITES, SOURCE_HISTORY] {
-                    cmds.push(HostCommand::RefreshSource {
-                        source_id: source_id.to_string(),
-                    });
-                }
+        if action_id == ENTRY_ACT_FAV_TOGGLE {
+            let entry = self.build_favorite_entry_for_series(host, series_id);
+            self.toggle_favorite_entry(host, entry, cmds);
+            // The star shows on every tab, and 收藏 lists the result. Iris refreshes the open one.
+            self.replay_listing = true;
+            for source_id in ALL_SOURCE_IDS {
+                cmds.push(HostCommand::RefreshSource {
+                    source_id: source_id.to_string(),
+                });
             }
-            ENTRY_ACT_PLAY_EP1 => {
-                let title = self.find_drama_title(series_id);
-                if let Some(detail) = self.get_cached_detail(series_id)
-                    && let Some(first_ep) = detail.episodes.first()
-                {
-                    cmds.push(playback::open_source_entry(
-                        SOURCE_ID,
-                        episode_entry_id(series_id, &first_ep.vid),
-                        None,
-                        title,
-                    ));
-                } else {
-                    cmds.push(playback::open_source_entry(
-                        SOURCE_ID,
-                        drama_entry_id(series_id),
-                        None,
-                        title,
-                    ));
-                }
-            }
-            _ => {}
         }
     }
 
@@ -1602,7 +1635,7 @@ impl HongguoControlPlugin {
         });
     }
 
-    fn play_next_drama(&mut self, cmds: &mut Vec<HostCommand>) {
+    fn step_drama(&mut self, forward: bool, cmds: &mut Vec<HostCommand>) {
         let candidates: Vec<(String, String)> = self.collect_active_drama_candidates();
         if candidates.is_empty() {
             cmds.push(playback::show_osd("暂无可切换的短剧片单"));
@@ -1615,8 +1648,14 @@ impl HongguoControlPlugin {
             .map(|np| np.series_id.as_str());
         let next_idx = current_sid
             .and_then(|sid| candidates.iter().position(|(id, _)| id == sid))
-            .map(|pos| (pos + 1) % candidates.len())
-            .unwrap_or(0);
+            .map(|pos| {
+                if forward {
+                    (pos + 1) % candidates.len()
+                } else {
+                    (pos + candidates.len() - 1) % candidates.len()
+                }
+            })
+            .unwrap_or(if forward { 0 } else { candidates.len() - 1 });
         let (next_sid, next_title) = &candidates[next_idx];
         cmds.push(playback::open_source_entry(
             SOURCE_ID,
@@ -1695,30 +1734,34 @@ impl HongguoControlPlugin {
         filters: &BTreeMap<String, String>,
         cmds: &mut Vec<HostCommand>,
     ) {
-        let (source_id, root_folder) = match source_id {
-            SOURCE_ID => (SOURCE_ID, None),
-            SOURCE_RANK => (SOURCE_RANK, Some("rank")),
-            SOURCE_CATEGORY => (SOURCE_CATEGORY, Some("category")),
-            SOURCE_FAVORITES => (SOURCE_FAVORITES, Some("favorites")),
-            SOURCE_HISTORY => (SOURCE_HISTORY, Some("history")),
-            _ => {
-                cmds.push(source_error(request_id, "未知的红果短剧数据源"));
+        let replay = std::mem::take(&mut self.replay_listing) && page.is_none();
+        let Some(source_id) = ALL_SOURCE_IDS.into_iter().find(|id| *id == source_id) else {
+            cmds.push(source_error(request_id, "未知的红果短剧数据源"));
+            return;
+        };
+        let query = query.map(str::trim).filter(|s| !s.is_empty());
+        if self.browse_sources.len() >= MAX_BROWSE_SOURCES {
+            self.browse_sources.pop_first();
+        }
+        self.browse_sources.insert(
+            request_id,
+            BrowseOrigin {
+                source_id,
+                search_folder: query.and(folder_id).map(str::to_string),
+                cursor: page.map(|_| decode_feed_cursor(page)),
+            },
+        );
+
+        if let Some(from) = decode_kept_cursor(page) {
+            self.emit_listing(request_id, from, false, cmds);
+            return;
+        }
+
+        if let Some(q) = query {
+            if replay && self.has_listing(&ListingKey::Search(q.to_string())) {
+                self.emit_listing(request_id, 0, true, cmds);
                 return;
             }
-        };
-        if source_id != SOURCE_ID {
-            if self.browse_sources.len() >= MAX_BROWSE_SOURCES {
-                self.browse_sources.pop_first();
-            }
-            self.browse_sources.insert(request_id, source_id);
-        }
-        // Each tab opens at its own folder; Iris accepts a root page that names its folder.
-        let folder_id = folder_id
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-            .or(root_folder);
-
-        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
             let cur = decode_feed_cursor(page);
             self.start_search_fetch(
                 host,
@@ -1736,75 +1779,65 @@ impl HongguoControlPlugin {
         };
 
         match path {
-            FolderPath::RankRoot => match build_rank_root_page() {
-                Ok(p) => cmds.push(HostCommand::ProvideSourcePage {
+            FolderPath::Root => match source_id {
+                SOURCE_RANK => {
+                    if let Some(chart) = chart_from_filters(filters) {
+                        self.browse_chart = chart;
+                    }
+                    if replay && self.has_listing(&ListingKey::Chart(self.browse_chart)) {
+                        self.emit_listing(request_id, 0, true, cmds);
+                        return;
+                    }
+                    self.start_rank_fetch(
+                        host,
+                        self.browse_chart,
+                        decode_feed_cursor(page),
+                        FeedTarget::SourceBrowse { request_id },
+                        cmds,
+                    );
+                }
+                SOURCE_CATEGORY => {
+                    if let Some(picked) = category_from_filters(filters) {
+                        self.browse_category = picked;
+                    }
+                    let (channel, theme_id) = self.browse_category.clone();
+                    if replay && self.has_listing(&ListingKey::Category(channel, theme_id.clone()))
+                    {
+                        self.emit_listing(request_id, 0, true, cmds);
+                        return;
+                    }
+                    self.start_category_fetch(
+                        host,
+                        channel,
+                        theme_id,
+                        decode_feed_cursor(page),
+                        FeedTarget::SourceBrowse { request_id },
+                        cmds,
+                    );
+                }
+                SOURCE_FAVORITES => push_source_page(
                     request_id,
-                    page: Box::new(p),
-                }),
-                Err(_) => cmds.push(source_error(request_id, "构建榜单目录失败")),
-            },
-            FolderPath::CategoryRoot => match build_category_root_page() {
-                Ok(p) => cmds.push(HostCommand::ProvideSourcePage {
+                    build_favorites_page(&self.persisted, decode_offset_cursor(page)),
+                    "构建收藏列表失败",
+                    cmds,
+                ),
+                SOURCE_HISTORY => push_source_page(
                     request_id,
-                    page: Box::new(p),
-                }),
-                Err(_) => cmds.push(source_error(request_id, "构建分类目录失败")),
+                    build_history_page(&self.persisted, decode_offset_cursor(page)),
+                    "构建历史列表失败",
+                    cmds,
+                ),
+                // 「推荐」 shows the home feed.
+                _ => {
+                    if replay && self.has_listing(&ListingKey::Home) {
+                        self.emit_listing(request_id, 0, true, cmds);
+                    } else if !self.view.home_sections.is_empty() {
+                        self.list_home(request_id, cmds);
+                    } else {
+                        self.start_web_home(host, Some(request_id));
+                    }
+                }
             },
-            FolderPath::Favorites => {
-                let offset = decode_offset_cursor(page);
-                match build_favorites_page(&self.persisted, offset) {
-                    Ok(p) => cmds.push(HostCommand::ProvideSourcePage {
-                        request_id,
-                        page: Box::new(p),
-                    }),
-                    Err(_) => cmds.push(source_error(request_id, "构建收藏列表失败")),
-                }
-            }
-            FolderPath::History => {
-                let offset = decode_offset_cursor(page);
-                match build_history_page(&self.persisted, offset) {
-                    Ok(p) => cmds.push(HostCommand::ProvideSourcePage {
-                        request_id,
-                        page: Box::new(p),
-                    }),
-                    Err(_) => cmds.push(source_error(request_id, "构建历史列表失败")),
-                }
-            }
-            // 「推荐」 opens straight at the home feed.
-            FolderPath::Root | FolderPath::Home => {
-                if !self.view.home_sections.is_empty() {
-                    let items = flatten_home_sections(&self.view.home_sections);
-                    self.emit_home_browse_page(request_id, &items, cmds);
-                } else {
-                    self.start_web_home(host, Some(request_id));
-                }
-            }
-            FolderPath::Rank(chart) => {
-                let cursor = decode_feed_cursor(page);
-                self.start_rank_fetch(
-                    host,
-                    chart,
-                    cursor,
-                    FeedTarget::SourceBrowse { request_id },
-                    cmds,
-                );
-            }
-            FolderPath::Category(category) => {
-                let cursor = decode_feed_cursor(page);
-                let theme_id = filters
-                    .get(FILTER_THEME_ID)
-                    .map(String::as_str)
-                    .filter(|v| !v.is_empty() && *v != "all")
-                    .map(str::to_string);
-                self.start_category_fetch(
-                    host,
-                    category,
-                    theme_id,
-                    cursor,
-                    FeedTarget::SourceBrowse { request_id },
-                    cmds,
-                );
-            }
             FolderPath::Drama(series_id) => {
                 let offset = decode_offset_cursor(page);
                 if let Some(detail) = self.get_cached_detail(&series_id) {
@@ -1882,6 +1915,7 @@ impl HongguoControlPlugin {
             probe_step_count: 0,
             probe_range_start: 0,
             probe_range_end: INITIAL_MP4_PROBE_END,
+            warm_prefix: Vec::new(),
             start_secs: 0.0,
             history_waited: false,
         });
@@ -1895,7 +1929,7 @@ impl HongguoControlPlugin {
     // Async Orchestration & Single-Flight Device Registration
     // -----------------------------------------------------------------------
 
-    /// Writes the requested source id into pages answered for [`Self::browse_sources`].
+    /// Writes the requested source id and search folder into pages answered for [`Self::browse_sources`].
     fn retarget_source_pages(&mut self, cmds: &mut [HostCommand]) {
         if self.browse_sources.is_empty() {
             return;
@@ -1903,8 +1937,11 @@ impl HongguoControlPlugin {
         for cmd in cmds {
             match cmd {
                 HostCommand::ProvideSourcePage { request_id, page } => {
-                    if let Some(source_id) = self.browse_sources.remove(request_id) {
-                        page.source_id = source_id.to_string();
+                    if let Some(origin) = self.browse_sources.remove(request_id) {
+                        page.source_id = origin.source_id.to_string();
+                        if origin.search_folder.is_some() {
+                            page.folder_id = origin.search_folder;
+                        }
                     }
                 }
                 HostCommand::SourceError { request_id, .. } => {
@@ -2041,6 +2078,7 @@ impl HongguoControlPlugin {
         self.last_rotated_profile_id = self.persisted.device.as_ref().map(|d| d.profile_id.clone());
         self.persisted.device = None;
         self.play_model_cache.clear();
+        self.stop_warming(host);
         self.device_reg_cooldown_until_ms = 0;
         self.device_last_rotated_ms = now;
         self.save_state(host, false);
@@ -2085,14 +2123,13 @@ impl HongguoControlPlugin {
                     )
                     .is_err()
                 {
-                    let page_num = cursor.page.max(1);
                     let fallback_target = match cancel_id {
                         Some(rid) => FeedTarget::SourceBrowse { request_id: rid },
                         None => FeedTarget::Sidebar {
                             append: cursor.offset > 0,
                         },
                     };
-                    self.start_web_rank(host, chart, page_num, fallback_target);
+                    self.start_web_rank(host, chart, &cursor, fallback_target);
                 }
             }
             DeviceWork::AppCategory {
@@ -2275,7 +2312,7 @@ impl HongguoControlPlugin {
                 cursor,
                 target,
             } => {
-                self.start_web_rank(host, chart, cursor.page.max(1), target);
+                self.start_web_rank(host, chart, &cursor, target);
             }
             DeviceWork::AppCategory {
                 category,
@@ -2480,14 +2517,25 @@ impl HongguoControlPlugin {
         &mut self,
         host: &mut H,
         chart: ChartSlug,
-        page: u32,
+        cursor: &FeedCursor,
         target: FeedTarget,
     ) {
         let cancel_id = target_request_id(&target);
+        // The website restarts at page 1 when the App feed breaks off midway, so those rows
+        // have no known place.
+        let listed = if cursor.page > 1 || cursor.is_first_page() {
+            cursor.listed_before()
+        } else {
+            None
+        };
         let _ = self.start_http(
             host,
-            build_web_rank_request(chart, page),
-            HttpJobKind::WebRank { chart, target },
+            build_web_rank_request(chart, cursor.page.max(1)),
+            HttpJobKind::WebRank {
+                chart,
+                listed,
+                target,
+            },
             MAX_API_BODY_BYTES,
             false,
             cancel_id,
@@ -2818,6 +2866,89 @@ impl HongguoControlPlugin {
         self.start_mp4_probe_range(host, pipeline, cmds);
     }
 
+    fn stop_warming<H: Host>(&mut self, host: &mut H) {
+        self.close_jobs(host, |job| {
+            matches!(
+                job.kind,
+                HttpJobKind::WarmHead(_) | HttpJobKind::WarmModels(_)
+            )
+        });
+        self.warm_heads.clear();
+    }
+
+    fn warm_neighbors<H: Host>(&mut self, host: &mut H, refresh: bool) {
+        if refresh {
+            self.stop_warming(host);
+        }
+        let (Some(np), Some(detail), Some(quality)) = (
+            &self.view.now_playing,
+            self.playing_detail(),
+            self.playing_quality,
+        ) else {
+            return;
+        };
+        let vids = [1, -1]
+            .into_iter()
+            .filter_map(|delta| detail.adjacent_episode(&np.vid, delta))
+            .map(|e| e.vid.clone())
+            .collect::<Vec<_>>();
+        let now = self.now_ms(host);
+        let mut missing = Vec::new();
+        for vid in vids {
+            let Some(model) = self.get_cached_play_model(&vid, now) else {
+                missing.push(vid);
+                continue;
+            };
+            let Ok(stream) = select_best_stream(&model, quality) else {
+                continue;
+            };
+            let url = stream.primary_url;
+            if self.warm_heads.contains_key(&url)
+                || self
+                    .in_flight_http
+                    .values()
+                    .any(|j| matches!(&j.kind,HttpJobKind::WarmHead(u) if u==&url))
+            {
+                continue;
+            }
+            let mut headers = media_download_headers();
+            headers.push(("Range".into(), format!("bytes=0-{INITIAL_MP4_PROBE_END}")));
+            let spec = HttpRequestSpec {
+                method: "GET",
+                url: url.clone(),
+                headers,
+                body: None,
+            };
+            let _ = self.start_http(
+                host,
+                spec,
+                HttpJobKind::WarmHead(url),
+                (INITIAL_MP4_PROBE_END + 1) as usize,
+                true,
+                None,
+            );
+        }
+        if refresh
+            && !missing.is_empty()
+            && let Some(device) = self.persisted.device.clone()
+        {
+            let api = device.active_sticky_host(now).unwrap_or(VIDEO_TAB_HOSTS[0]);
+            let refs = missing.iter().map(String::as_str).collect::<Vec<_>>();
+            if let Ok(spec) = self.with_rng(host, |rng| {
+                build_player_v5_request(&device, api, &refs, now, rng)
+            }) {
+                let _ = self.start_http(
+                    host,
+                    spec,
+                    HttpJobKind::WarmModels(missing),
+                    MAX_API_BODY_BYTES,
+                    false,
+                    None,
+                );
+            }
+        }
+    }
+
     fn start_mp4_probe_range<H: Host>(
         &mut self,
         host: &mut H,
@@ -2858,6 +2989,17 @@ impl HongguoControlPlugin {
             return;
         };
 
+        if pipeline.probe_range_start == 0
+            && pipeline.probe_range_end == INITIAL_MP4_PROBE_END
+            && let Some(done) = self.warm_heads.remove(&url)
+        {
+            pipeline.warm_prefix = done.body.clone();
+            self.handle_mp4_probe_completion(host, &mut pipeline, Ok(done), cmds);
+            return;
+        }
+        if pipeline.probe_range_start == 0 {
+            pipeline.warm_prefix.clear();
+        }
         let mut headers = media_download_headers();
         headers.push((
             "Range".into(),
@@ -3313,8 +3455,7 @@ impl HongguoControlPlugin {
                         self.view.home_sections = sections;
                         self.view.home_section_idx = 0;
                         if let Some(rid) = source_request_id {
-                            let flat = flatten_home_sections(&self.view.home_sections);
-                            self.emit_home_browse_page(rid, &flat, cmds);
+                            self.list_home(rid, cmds);
                         }
                     }
                     Err(err) => {
@@ -3345,20 +3486,26 @@ impl HongguoControlPlugin {
                         }
                     });
                 match parsed {
-                    Ok(feed) => self.deliver_rank_feed(chart, feed, target, cmds),
+                    Ok(feed) => {
+                        self.deliver_rank_feed(chart, cursor.listed_before(), feed, target, cmds)
+                    }
                     Err(_) => {
-                        self.start_web_rank(host, chart, cursor.page.max(1), target);
+                        self.start_web_rank(host, chart, &cursor, target);
                     }
                 }
             }
-            HttpJobKind::WebRank { chart, target, .. } => {
+            HttpJobKind::WebRank {
+                chart,
+                listed,
+                target,
+            } => {
                 let parsed = outcome.map_err(diagnostic).and_then(|done| {
                     let html = std::str::from_utf8(&done.body)
                         .map_err(|_| "rank HTML is not valid UTF-8".to_string())?;
                     parse_web_rank_html(html, chart)
                 });
                 match parsed {
-                    Ok(feed) => self.deliver_rank_feed(chart, feed, target, cmds),
+                    Ok(feed) => self.deliver_rank_feed(chart, listed, feed, target, cmds),
                     Err(err) => {
                         log_warn(cmds, format!("hongguo rank: {err}"));
                         self.deliver_feed_error(target, "榜单没有加载出来，请稍后重试", cmds)
@@ -3671,6 +3818,35 @@ impl HongguoControlPlugin {
                     }
                 }
             }
+            HttpJobKind::WarmModels(vids) => {
+                if let Ok(done) = outcome
+                    && let Some(first) = vids.first()
+                    && let Ok((model, more)) =
+                        parse_player_v5_batch_response(&done.body, first, &vids)
+                {
+                    let now = self.now_ms(host);
+                    self.cache_play_model(first.clone(), model, now);
+                    for (vid, model) in more {
+                        self.cache_play_model(vid, model, now);
+                    }
+                    self.warm_neighbors(host, false);
+                }
+            }
+            HttpJobKind::WarmHead(url) => {
+                if let Ok(done) = outcome
+                    && done.status == 206
+                    && self.warm_heads.len() < 2
+                    && done.headers.iter().any(|(k, v)| {
+                        k.eq_ignore_ascii_case("content-range") && v.starts_with("bytes 0-")
+                    })
+                    && parse_total_size_from_headers(done.status, &done.headers, &done.body)
+                        .is_some_and(|n| {
+                            n >= 16 && n.min(INITIAL_MP4_PROBE_END + 1) == done.body.len() as u64
+                        })
+                {
+                    self.warm_heads.insert(url, done);
+                }
+            }
             HttpJobKind::ResolveMp4Probe(mut pipeline) => {
                 self.handle_mp4_probe_completion(
                     host,
@@ -3715,9 +3891,16 @@ impl HongguoControlPlugin {
                 }
 
                 if should_commit {
+                    let activity = iris_plugin_sdk::source::audience_activity(
+                        duration_secs,
+                        accumulated
+                            .iter()
+                            .map(|d| (d.offset_ms, d.likes, d.text.as_str())),
+                    );
                     let cues = build_danmaku_cues(&accumulated, duration_secs);
                     let count = cues.len();
                     self.danmaku_cache = Some(EpisodeDanmakuCache {
+                        activity,
                         vid: vid.clone(),
                         cues,
                     });
@@ -3728,6 +3911,7 @@ impl HongguoControlPlugin {
                         .is_some_and(|np| np.vid == vid)
                     {
                         self.view.danmaku_count = count;
+                        self.emit_activity(win, cmds);
                         self.maybe_emit_danmaku_overlay(host, win, cmds);
                         self.push_ui_refresh(cmds);
                     }
@@ -3867,6 +4051,7 @@ impl HongguoControlPlugin {
                     selected,
                     &plan,
                     LazyFallbackInfo {
+                        prefix: &pipeline.warm_prefix,
                         total_remote_size,
                         boxes: &boxes,
                         moov_box: &moov_box,
@@ -3896,6 +4081,7 @@ impl HongguoControlPlugin {
                     ep.duration_secs
                 };
 
+                self.playing_quality = Some(pipeline.quality);
                 // Keep how far the outgoing episode got before it is replaced.
                 self.save_progress(host, cmds);
                 self.view.now_playing = Some(NowPlayingState {
@@ -3993,7 +4179,8 @@ impl HongguoControlPlugin {
     fn deliver_rank_feed(
         &mut self,
         chart: ChartSlug,
-        feed: FeedPageResult,
+        listed: Option<u32>,
+        mut feed: FeedPageResult,
         target: FeedTarget,
         cmds: &mut Vec<HostCommand>,
     ) {
@@ -4010,37 +4197,8 @@ impl HongguoControlPlugin {
                 self.push_ui_refresh(cmds);
             }
             FeedTarget::SourceBrowse { request_id } => {
-                let folder = format!("rank/{}", chart.as_str());
-                let breadcrumbs = vec![
-                    BreadcrumbItem {
-                        folder_id: None,
-                        label: "红果短剧".into(),
-                    },
-                    BreadcrumbItem {
-                        folder_id: Some("rank".into()),
-                        label: "热门榜单".into(),
-                    },
-                    BreadcrumbItem {
-                        folder_id: Some(folder.clone()),
-                        label: chart.label().into(),
-                    },
-                ];
-                match build_drama_list_page(
-                    Some(folder),
-                    Some("rank".into()),
-                    chart.label(),
-                    breadcrumbs,
-                    &feed.items,
-                    Some(&feed.next_cursor),
-                    Vec::new(),
-                    &self.persisted,
-                ) {
-                    Ok(p) => cmds.push(HostCommand::ProvideSourcePage {
-                        request_id,
-                        page: Box::new(p),
-                    }),
-                    Err(_) => cmds.push(source_error(request_id, "构建榜单页面失败")),
-                }
+                feed.next_cursor.listed = listed.map(|n| n.saturating_add(feed.items.len() as u32));
+                self.list_feed(request_id, ListingKey::Chart(chart), listed, feed, cmds);
             }
         }
     }
@@ -4069,40 +4227,8 @@ impl HongguoControlPlugin {
                 self.push_ui_refresh(cmds);
             }
             FeedTarget::SourceBrowse { request_id } => {
-                let folder = format!("cat/{}", category.as_str());
-                let breadcrumbs = vec![
-                    BreadcrumbItem {
-                        folder_id: None,
-                        label: "红果短剧".into(),
-                    },
-                    BreadcrumbItem {
-                        folder_id: Some("category".into()),
-                        label: "分类精选".into(),
-                    },
-                    BreadcrumbItem {
-                        folder_id: Some(folder.clone()),
-                        label: category.label().into(),
-                    },
-                ];
-                let filters: Vec<_> = build_theme_source_filter(&feed.themes, selected_theme)
-                    .into_iter()
-                    .collect();
-                match build_drama_list_page(
-                    Some(folder),
-                    Some("category".into()),
-                    category.label(),
-                    breadcrumbs,
-                    &feed.items,
-                    Some(&feed.next_cursor),
-                    filters,
-                    &self.persisted,
-                ) {
-                    Ok(p) => cmds.push(HostCommand::ProvideSourcePage {
-                        request_id,
-                        page: Box::new(p),
-                    }),
-                    Err(_) => cmds.push(source_error(request_id, "构建分类页面失败")),
-                }
+                let key = ListingKey::Category(category, selected_theme.map(str::to_string));
+                self.list_feed(request_id, key, None, feed, cmds);
             }
         }
     }
@@ -4127,33 +4253,8 @@ impl HongguoControlPlugin {
                 self.push_ui_refresh(cmds);
             }
             FeedTarget::SourceBrowse { request_id } => {
-                let title = format!("搜索：{query}");
-                let breadcrumbs = vec![
-                    BreadcrumbItem {
-                        folder_id: None,
-                        label: "红果短剧".into(),
-                    },
-                    BreadcrumbItem {
-                        folder_id: None,
-                        label: title.clone(),
-                    },
-                ];
-                match build_drama_list_page(
-                    None,
-                    None,
-                    &title,
-                    breadcrumbs,
-                    &feed.items,
-                    Some(&feed.next_cursor),
-                    Vec::new(),
-                    &self.persisted,
-                ) {
-                    Ok(p) => cmds.push(HostCommand::ProvideSourcePage {
-                        request_id,
-                        page: Box::new(p),
-                    }),
-                    Err(_) => cmds.push(source_error(request_id, "构建搜索结果页面失败")),
-                }
+                let key = ListingKey::Search(query.to_string());
+                self.list_feed(request_id, key, None, feed, cmds);
             }
         }
     }
@@ -4176,38 +4277,92 @@ impl HongguoControlPlugin {
         }
     }
 
-    fn emit_home_browse_page(
-        &self,
+    fn list_home(&mut self, request_id: Id, cmds: &mut Vec<HostCommand>) {
+        let feed = FeedPageResult {
+            items: flatten_home_sections(&self.view.home_sections),
+            themes: Vec::new(),
+            next_cursor: FeedCursor::default(),
+        };
+        self.list_feed(request_id, ListingKey::Home, None, feed, cmds);
+    }
+
+    /// Adds a downloaded page to the list on screen, or starts a new list, and answers with it.
+    /// `listed` is how many dramas of a chart come before this page.
+    fn list_feed(
+        &mut self,
         request_id: Id,
-        items: &[DramaSummary],
+        key: ListingKey,
+        listed: Option<u32>,
+        feed: FeedPageResult,
         cmds: &mut Vec<HostCommand>,
     ) {
-        let breadcrumbs = vec![
-            BreadcrumbItem {
-                folder_id: None,
-                label: "红果短剧".into(),
-            },
-            BreadcrumbItem {
-                folder_id: Some("home".into()),
-                label: "首页热播".into(),
-            },
-        ];
-        match build_drama_list_page(
-            Some("home".into()),
-            None,
-            "首页热播",
-            breadcrumbs,
-            items,
-            None,
-            Vec::new(),
-            &self.persisted,
-        ) {
-            Ok(p) => cmds.push(HostCommand::ProvideSourcePage {
-                request_id,
-                page: Box::new(p),
-            }),
-            Err(_) => cmds.push(source_error(request_id, "构建首页页面失败")),
-        }
+        let rows = (1u32..).zip(feed.items).map(|(place, drama)| ListedDrama {
+            rank: listed.map(|n| n.saturating_add(place)),
+            drama,
+        });
+        let cursor = self
+            .browse_sources
+            .get(&request_id)
+            .and_then(|origin| origin.cursor.as_ref());
+        let from = match (&mut self.listing, cursor) {
+            (Some(list), Some(cursor)) if list.key == key && list.next == *cursor => {
+                let from = list.rows.len();
+                list.rows.extend(rows);
+                list.next = feed.next_cursor;
+                from
+            }
+            _ => {
+                self.listing = Some(Listing {
+                    key,
+                    rows: rows.collect(),
+                    themes: feed.themes,
+                    next: feed.next_cursor,
+                    from_start: cursor.is_none(),
+                });
+                0
+            }
+        };
+        self.emit_listing(request_id, from, false, cmds);
+    }
+
+    fn has_listing(&self, key: &ListingKey) -> bool {
+        self.listing
+            .as_ref()
+            .is_some_and(|list| list.from_start && list.key == *key)
+    }
+
+    /// Answers with the loaded rows starting at `from`; `whole` replaces the list on screen.
+    fn emit_listing(&self, request_id: Id, from: usize, whole: bool, cmds: &mut Vec<HostCommand>) {
+        let Some(list) = &self.listing else {
+            cmds.push(source_error(request_id, "列表已过期，请刷新"));
+            return;
+        };
+        let (title, filters) = match &list.key {
+            ListingKey::Home => ("推荐".to_string(), Vec::new()),
+            ListingKey::Chart(chart) => {
+                (chart.label().to_string(), vec![build_chart_filter(*chart)])
+            }
+            ListingKey::Category(channel, theme) => {
+                let mut filters = vec![build_channel_filter(*channel)];
+                filters.extend(build_theme_filter(*channel, &list.themes, theme.as_deref()));
+                (channel.label().to_string(), filters)
+            }
+            ListingKey::Search(query) => (format!("搜索：{query}"), Vec::new()),
+        };
+        push_source_page(
+            request_id,
+            build_drama_list_page(
+                &title,
+                &list.rows,
+                from,
+                Some(&list.next),
+                &filters,
+                &self.persisted,
+                whole,
+            ),
+            "构建列表页面失败",
+            cmds,
+        );
     }
 
     fn has_danmaku_fetch_in_flight(&self, vid: &str) -> bool {
@@ -4226,13 +4381,13 @@ impl HongguoControlPlugin {
         win: &WindowCtx,
         cmds: &mut Vec<HostCommand>,
     ) {
-        if !self.persisted.settings.danmaku_enabled {
-            return;
-        }
         let Some(np) = self.view.now_playing.clone() else {
             return;
         };
         if self.danmaku_cache.as_ref().is_some_and(|c| c.vid == np.vid) {
+            if win.overlay_window.is_none() {
+                self.emit_activity(win, cmds);
+            }
             self.maybe_emit_danmaku_overlay(host, win, cmds);
             return;
         }
@@ -4248,6 +4403,27 @@ impl HongguoControlPlugin {
             },
             cmds,
         );
+    }
+
+    fn emit_activity(&self, win: &WindowCtx, cmds: &mut Vec<HostCommand>) {
+        if let Some((media, generation)) = win.overlay_target()
+            && let Some(cache) = &self.danmaku_cache
+            && !cache.activity.is_empty()
+            && self
+                .view
+                .now_playing
+                .as_ref()
+                .is_some_and(|np| np.vid == cache.vid)
+        {
+            cmds.push(HostCommand::SetTimelineMeta {
+                media,
+                generation,
+                chapters: vec![],
+                heat: vec![],
+                skip: vec![],
+                activity: cache.activity.clone(),
+            });
+        }
     }
 
     fn maybe_emit_danmaku_overlay<H: Host>(
@@ -4753,7 +4929,7 @@ impl HongguoControlPlugin {
         self.play_model_cache.retain(|e| e.vid != vid);
     }
 
-    /// Collects `primary_vid` plus up to `MAX_PLAYER_V5_BATCH - 1` upcoming uncached episode
+    /// Collects `primary_vid` plus up to `MAX_PLAYER_V5_BATCH - 1` neighboring uncached episode
     /// `vid`s from `detail` so one `multi_video_model/player/v1` round-trip prefetches the next
     /// episodes cleanly.
     fn collect_prefetch_vids(
@@ -4772,7 +4948,13 @@ impl HongguoControlPlugin {
         let Some(pos) = detail.episodes.iter().position(|e| e.vid == primary_vid) else {
             return out;
         };
-        for ep in detail.episodes.iter().skip(pos + 1) {
+        for ep in detail
+            .episodes
+            .get(pos + 1)
+            .into_iter()
+            .chain(detail.episodes[..pos].last())
+            .chain(detail.episodes.iter().skip(pos + 2))
+        {
             if out.len() >= MAX_PLAYER_V5_BATCH {
                 break;
             }
@@ -4874,6 +5056,11 @@ impl HongguoControlPlugin {
             .chain(self.view.rank_items.iter())
             .chain(self.view.category_items.iter())
             .chain(self.view.search_items.iter())
+            .chain(
+                self.listing
+                    .iter()
+                    .flat_map(|list| list.rows.iter().map(|row| &row.drama)),
+            )
         {
             if summary.series_id == series_id {
                 return FavoriteEntry {
@@ -5058,6 +5245,7 @@ fn take_pipeline_for_retry(p: &mut ResolvePipeline) -> Box<ResolvePipeline> {
         probe_step_count: p.probe_step_count,
         probe_range_start: p.probe_range_start,
         probe_range_end: p.probe_range_end,
+        warm_prefix: std::mem::take(&mut p.warm_prefix),
         start_secs: p.start_secs,
         history_waited: p.history_waited,
     })
@@ -5090,6 +5278,21 @@ fn parse_total_size_from_headers(
     } else {
         None
     }
+}
+
+fn push_source_page(
+    request_id: Id,
+    page: Result<SourcePage, ErrorCode>,
+    failure: &str,
+    cmds: &mut Vec<HostCommand>,
+) {
+    cmds.push(match page {
+        Ok(page) => HostCommand::ProvideSourcePage {
+            request_id,
+            page: Box::new(page),
+        },
+        Err(_) => source_error(request_id, failure),
+    });
 }
 
 fn flatten_home_sections(sections: &[(String, Vec<DramaSummary>)]) -> Vec<DramaSummary> {
@@ -5579,44 +5782,284 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn browse(
+        plugin: &mut HongguoPlugin,
+        host: &mut DualTestHost,
+        generation: Generation,
+        rid: u64,
+        source_id: &str,
+        folder_id: Option<&str>,
+        query: Option<&str>,
+        filters: &[(&str, &str)],
+    ) -> Vec<HostCommand> {
+        let event = HostEvent::SourceBrowse {
+            request_id: Id(rid),
+            source_id: source_id.into(),
+            folder_id: folder_id.map(str::to_string),
+            page: None,
+            query: query.map(str::to_string),
+            filters: filters
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        plugin
+            .on_event(scoped_event(1, generation, event), host)
+            .unwrap()
+    }
+
+    fn source_page(cmds: &[HostCommand], rid: u64) -> &SourcePage {
+        cmds.iter()
+            .find_map(|c| match c {
+                HostCommand::ProvideSourcePage { request_id, page } if *request_id == Id(rid) => {
+                    Some(page.as_ref())
+                }
+                _ => None,
+            })
+            .expect("source page")
+    }
+
+    fn selected(page: &SourcePage, filter: &str) -> Option<String> {
+        let f = page.filters.iter().find(|f| f.id == filter).unwrap();
+        f.selected.clone()
+    }
+
+    #[test]
+    fn rank_and_category_tabs_list_dramas_and_remember_the_chips() {
+        let (mut plugin, mut host, gen0) = boot_control_plugin();
+        plugin.control.persisted.device = Some(test_device());
+        let card = json!({
+            "series_id": "7001", "vid": "8001", "title": "剧一", "episode_cnt": 80,
+            "cover": "https://p3-novel.byteimg.com/novel-pic/abc.heic",
+            "vertical": true, "content_type": 1
+        });
+        let category = json!({ "code": 0, "data": {
+            "video_data": [card],
+            "selector_rows": [{ "type": "category_dim_theme", "items": [
+                { "selector_item_id": "cate_5000", "show_name": "爱情" }
+            ]}]
+        }})
+        .to_string();
+        let answer = |plugin: &mut HongguoPlugin, host: &mut DualTestHost| {
+            let op = take_http(host, "/category/landpage/").op;
+            deliver_http_response(
+                plugin,
+                host,
+                gen0,
+                op,
+                200,
+                vec![],
+                category.as_bytes(),
+                true,
+            )
+        };
+
+        // Pick a genre, open a drama, come back: Iris sends no chips, the tab stays put.
+        let picked: &[(&str, &str)] = &[
+            ("channel", "comic-drama"),
+            ("theme", "comic-drama:cate_5000"),
+        ];
+        for (rid, filters) in [(1, picked), (2, &[][..])] {
+            browse(
+                &mut plugin,
+                &mut host,
+                gen0,
+                rid,
+                SOURCE_CATEGORY,
+                None,
+                None,
+                filters,
+            );
+            let cmds = answer(&mut plugin, &mut host);
+            let page = source_page(&cmds, rid);
+            assert_eq!(page.source_id, SOURCE_CATEGORY);
+            assert_eq!(page.folder_id, None);
+            assert_eq!(page.entries[0].id, "drama/7001");
+            assert_eq!(selected(page, "channel").as_deref(), Some("comic-drama"));
+            assert_eq!(
+                selected(page, "theme").as_deref(),
+                Some("comic-drama:cate_5000")
+            );
+        }
+        // 「不限」 clears the genre and keeps the channel.
+        let any = &[("channel", "comic-drama")];
+        browse(
+            &mut plugin,
+            &mut host,
+            gen0,
+            3,
+            SOURCE_CATEGORY,
+            None,
+            None,
+            any,
+        );
+        let cmds = answer(&mut plugin, &mut host);
+        let page = source_page(&cmds, 3);
+        assert_eq!(selected(page, "channel").as_deref(), Some("comic-drama"));
+        assert_eq!(selected(page, "theme"), None);
+
+        // The chart tab opens on 全站热榜, then keeps the picked chart.
+        assert_eq!(plugin.control.browse_chart, ChartSlug::HotDrama);
+        let new_chart = &[("chart", "new-drama")];
+        browse(
+            &mut plugin,
+            &mut host,
+            gen0,
+            4,
+            SOURCE_RANK,
+            None,
+            None,
+            new_chart,
+        );
+        browse(
+            &mut plugin,
+            &mut host,
+            gen0,
+            5,
+            SOURCE_RANK,
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(plugin.control.browse_chart, ChartSlug::NewDrama);
+        let feed = FeedPageResult {
+            items: vec![DramaSummary {
+                series_id: "7001".into(),
+                title: "剧一".into(),
+                ..Default::default()
+            }],
+            themes: Vec::new(),
+            next_cursor: FeedCursor {
+                offset: 20,
+                session_id: "s".into(),
+                has_more: true,
+                ..Default::default()
+            },
+        };
+        let mut cmds = Vec::new();
+        let target = FeedTarget::SourceBrowse { request_id: Id(5) };
+        plugin
+            .control
+            .deliver_rank_feed(ChartSlug::NewDrama, Some(20), feed, target, &mut cmds);
+        let page = source_page(&cmds, 5);
+        assert_eq!(selected(page, "chart").as_deref(), Some("new-drama"));
+        assert_eq!(page.entries[0].subtitle.as_deref(), Some("第 21 名"));
+        assert_eq!(
+            decode_feed_cursor(page.next_page.as_deref()).listed_before(),
+            Some(21)
+        );
+    }
+
+    #[test]
+    fn starring_a_chart_row_sends_the_loaded_rows_again() {
+        let (mut plugin, mut host, gen0) = boot_control_plugin();
+        let feed = |ids: std::ops::Range<u32>, offset: u64| FeedPageResult {
+            items: ids
+                .map(|n| DramaSummary {
+                    series_id: n.to_string(),
+                    title: format!("剧{n}"),
+                    episode_count: 80,
+                    ..Default::default()
+                })
+                .collect(),
+            themes: Vec::new(),
+            next_cursor: FeedCursor {
+                offset,
+                has_more: true,
+                ..Default::default()
+            },
+        };
+        let on_page = |rid: u64, page: Option<String>| HostEvent::SourceBrowse {
+            request_id: Id(rid),
+            source_id: SOURCE_RANK.into(),
+            folder_id: None,
+            page,
+            query: None,
+            filters: BTreeMap::new(),
+        };
+        let mut page = None;
+        for (rid, ids, listed) in [(1, 1..4, 0), (2, 4..7, 3)] {
+            plugin
+                .on_event(scoped_event(1, gen0, on_page(rid, page)), &mut host)
+                .unwrap();
+            let mut cmds = Vec::new();
+            plugin.control.deliver_rank_feed(
+                ChartSlug::HotDrama,
+                Some(listed),
+                feed(ids, 20 * rid),
+                FeedTarget::SourceBrowse {
+                    request_id: Id(rid),
+                },
+                &mut cmds,
+            );
+            let sent = source_page(&cmds, rid);
+            assert_eq!(sent.entries.len(), 3);
+            page = sent.next_page.clone();
+        }
+
+        let star = HostEvent::SourceEntryAction {
+            source_id: SOURCE_RANK.into(),
+            folder_id: None,
+            entry_id: "drama/5".into(),
+            action_id: ENTRY_ACT_FAV_TOGGLE.into(),
+        };
+        let cmds = plugin
+            .on_event(scoped_event(1, gen0, star), &mut host)
+            .unwrap();
+        for source in [SOURCE_RANK, SOURCE_CATEGORY] {
+            assert!(cmds.iter().any(
+                |c| matches!(c, HostCommand::RefreshSource { source_id } if source_id == source)
+            ));
+        }
+        // The favorite takes its title from the row.
+        assert_eq!(plugin.control.persisted.favorites[0].title, "剧5");
+
+        // The refresh gets both pages, the new star and the same next page, with no download.
+        let refreshed = plugin
+            .on_event(scoped_event(1, gen0, on_page(3, None)), &mut host)
+            .unwrap();
+        let sent = source_page(&refreshed, 3);
+        let stars: Vec<_> = sent
+            .entries
+            .iter()
+            .map(|e| e.actions[0].icon.as_deref() == Some("star-fill"))
+            .collect();
+        assert_eq!(stars, [false, false, false, false, true, false]);
+        assert_eq!(sent.entries[4].subtitle.as_deref(), Some("第 5 名"));
+        assert_eq!(sent.next_page, page);
+        assert_eq!(sent.source_id, SOURCE_RANK);
+
+        // Any other request downloads the chart again.
+        let fresh = plugin
+            .on_event(scoped_event(1, gen0, on_page(4, None)), &mut host)
+            .unwrap();
+        assert!(
+            !fresh
+                .iter()
+                .any(|c| matches!(c, HostCommand::ProvideSourcePage { .. }))
+        );
+    }
+
     #[test]
     fn source_browse_search_entry_action_and_media_ended_history() {
         let (mut plugin, mut host, gen0) = boot_control_plugin();
 
-        // 1. Each tab source opens at its own folder; pages carry the requested source id.
-        for (rid, source_id, folder, entries) in [
-            (101, SOURCE_RANK, "rank", ChartSlug::ALL.len()),
-            (103, SOURCE_CATEGORY, "category", CategorySlug::ALL.len()),
-            (104, SOURCE_FAVORITES, "favorites", 0),
-        ] {
-            let cmds = plugin
-                .on_event(
-                    scoped_event(
-                        1,
-                        gen0,
-                        HostEvent::SourceBrowse {
-                            request_id: Id(rid),
-                            source_id: source_id.into(),
-                            folder_id: None,
-                            page: None,
-                            query: None,
-                            filters: BTreeMap::new(),
-                        },
-                    ),
-                    &mut host,
-                )
-                .unwrap();
-            assert!(
-                cmds.iter().any(|c| matches!(
-                    c,
-                    HostCommand::ProvideSourcePage { request_id, page }
-                        if *request_id == Id(rid)
-                            && page.source_id == source_id
-                            && page.folder_id.as_deref() == Some(folder)
-                            && page.entries.len() == entries
-                )),
-                "{source_id}"
+        // 1. Tabs answer without a folder of their own; pages carry the requested source id.
+        for (rid, source_id) in [(103, SOURCE_HISTORY), (104, SOURCE_FAVORITES)] {
+            let cmds = browse(
+                &mut plugin,
+                &mut host,
+                gen0,
+                rid,
+                source_id,
+                None,
+                None,
+                &[],
             );
+            let page = source_page(&cmds, rid);
+            assert_eq!(page.source_id, source_id);
+            assert!(page.folder_id.is_none() && page.breadcrumbs.is_empty());
         }
         assert!(plugin.control.browse_sources.is_empty());
         let cmds = plugin
@@ -5652,8 +6095,8 @@ mod tests {
                     gen0,
                     HostEvent::SourceBrowse {
                         request_id: Id(102),
-                        source_id: SOURCE_ID.into(),
-                        folder_id: None,
+                        source_id: SOURCE_RANK.into(),
+                        folder_id: Some("drama/7001".into()),
                         page: None,
                         query: Some("玫瑰".into()),
                         filters: BTreeMap::new(),
@@ -5712,7 +6155,11 @@ mod tests {
         assert!(cmds.iter().any(|c| matches!(
             c,
             HostCommand::ProvideSourcePage { request_id: Id(102), page }
-                if page.entries.len() == 1 && page.entries[0].id == "drama/7598772971283008537"
+                if page.entries.len() == 1
+                    && page.entries[0].id == "drama/7598772971283008537"
+                    // Iris rejects results that do not name the place the search started from.
+                    && page.source_id == SOURCE_RANK
+                    && page.folder_id.as_deref() == Some("drama/7001")
         )));
 
         // 3. SourceEntryAction fav_toggle adds favorite and refreshes source.
@@ -6287,6 +6734,7 @@ mod tests {
         let cmds =
             deliver_http_response(&mut plugin, &mut host, gen0, dm2_op, 500, vec![], b"", true);
         assert_eq!(plugin.control.view_state().danmaku_count, 2);
+        assert!(cmds.iter().any(|c| matches!(c,HostCommand::SetTimelineMeta{activity,heat,..} if heat.is_empty() && activity.len()==2 && activity[0].likes==12)));
         let cues_blob_id = cmds
             .iter()
             .find_map(|c| match c {
@@ -6336,6 +6784,7 @@ mod tests {
             ..NowPlayingState::default()
         });
         plugin.control.danmaku_cache = Some(EpisodeDanmakuCache {
+            activity: Vec::new(),
             vid: "8888".into(),
             cues: build_danmaku_cues(
                 &[crate::state::DanmakuItem {
@@ -7127,6 +7576,60 @@ mod tests {
     }
 
     #[test]
+    fn viewport_bindings_open_the_expected_episode_and_drama() {
+        let (mut plugin, mut host, generation) = boot_control_plugin();
+        let detail = three_episode_detail();
+        let sid = detail.series_id.clone();
+        plugin.control.cache_detail(detail);
+        plugin.control.view.now_playing = Some(NowPlayingState {
+            series_id: sid.clone(),
+            vid: "7600002".into(),
+            ..Default::default()
+        });
+        plugin.control.view.page = SidebarPage::Discover;
+        plugin.control.view.active_tab = NavTab::Search;
+        plugin.control.view.search_items = ["100", sid.as_str(), "200"]
+            .into_iter()
+            .map(|id| DramaSummary {
+                series_id: id.into(),
+                title: id.into(),
+                ..Default::default()
+            })
+            .collect();
+        use iris_plugin_sdk::ViewportGesture::*;
+        let manifest: iris_plugin_sdk::api::v2::Manifest =
+            serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        assert_eq!(
+            manifest.viewport_gestures[&DoubleClick],
+            CMD_TOGGLE_FAVORITE
+        );
+        for (g, expected) in [
+            (SwipeUp, episode_entry_id(&sid, "7600003")),
+            (SwipeDown, episode_entry_id(&sid, "7600001")),
+            (SwipeLeft, drama_entry_id("200")),
+            (SwipeRight, drama_entry_id("100")),
+        ] {
+            let cmds = plugin
+                .on_event(
+                    scoped_event(1, generation, command(&manifest.viewport_gestures[&g])),
+                    &mut host,
+                )
+                .unwrap();
+            let entries = cmds
+                .iter()
+                .filter_map(|cmd| {
+                    if let HostCommand::OpenSourceEntry { entry_id, .. } = cmd {
+                        Some(entry_id)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(entries, vec![&expected]);
+        }
+    }
+
+    #[test]
     fn resume_point_continues_saved_episode_or_moves_past_finished_one() {
         let detail = three_episode_detail();
         let mut hist = HistoryEntry {
@@ -7200,7 +7703,7 @@ mod tests {
         let pv5_json: Value = serde_json::from_slice(&pv5_plain).unwrap();
         assert_eq!(
             pv5_json["mixed_video_id_map"]["1004"],
-            json!(["7600002", "7600003"])
+            json!(["7600002", "7600003", "7600001"])
         );
         let start = plugin
             .control
@@ -8292,7 +8795,7 @@ mod tests {
         let ep3_json: Value = serde_json::from_slice(&ep3_plain).unwrap();
         assert_eq!(
             ep3_json["mixed_video_id_map"]["1004"],
-            json!(["7600003", "7600004", "7600005", "7600006"])
+            json!(["7600003", "7600004", "7600002", "7600005", "7600006"])
         );
     }
 }

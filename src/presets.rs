@@ -49,6 +49,7 @@ pub const DANMAKU_TRACK_ID: &str = "hongguo_danmaku";
 pub const CMD_LIBRARY: &str = "library";
 pub const CMD_NEXT_EPISODE: &str = "next_episode";
 pub const CMD_PREV_EPISODE: &str = "prev_episode";
+pub const CMD_PREV_DRAMA: &str = "prev_drama";
 pub const CMD_NEXT_DRAMA: &str = "next_drama";
 pub const CMD_TOGGLE_ORIENTATION: &str = "toggle_orientation";
 pub const CMD_TOGGLE_IMMERSE: &str = "toggle_immerse";
@@ -65,7 +66,7 @@ pub const CMD_SETTINGS: &str = "settings";
 pub const CONTEXT_COMMAND_COUNT: usize = 4;
 
 /// All 13 declared command IDs in manifest order.
-pub const ALL_COMMAND_IDS: [&str; 13] = [
+pub const ALL_COMMAND_IDS: [&str; 14] = [
     CMD_TOGGLE_FAVORITE,
     CMD_TOGGLE_DANMAKU,
     CMD_CYCLE_SPEED,
@@ -73,6 +74,7 @@ pub const ALL_COMMAND_IDS: [&str; 13] = [
     CMD_LIBRARY,
     CMD_NEXT_EPISODE,
     CMD_PREV_EPISODE,
+    CMD_PREV_DRAMA,
     CMD_NEXT_DRAMA,
     CMD_TOGGLE_IMMERSE,
     CMD_TOGGLE_DRAWER,
@@ -193,7 +195,7 @@ pub fn normalize_preset_id(raw: &str) -> Option<&'static str> {
 }
 
 /// Builds the runtime [`PresetSpec`] corresponding to one of Hongguo's binge layouts
-/// (for dynamic switching via `HostCommand::SetPreset` under Plugin API `0.0.3`).
+/// (for dynamic switching via `HostCommand::SetPreset` under Plugin API `0.1.6`).
 pub fn build_preset_spec(preset_id: &str) -> iris_plugin_sdk::api::PresetSpec {
     use iris_plugin_sdk::api::{
         AspectMode, PresetDockStyle, PresetOnEof, PresetOsdAnchor, PresetSide, PresetWindowFrame,
@@ -335,7 +337,7 @@ mod tests {
         assert_eq!(manifest.id, PLUGIN_ID);
         assert_eq!(manifest.name, "红果短剧");
         assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(manifest.api_version.as_deref(), Some("0.0.3"));
+        assert_eq!(manifest.api_version.as_deref(), Some("0.0.9"));
         assert_eq!(manifest.protocol, 2);
         assert_eq!(manifest.abi, 2);
         assert_eq!(manifest.entry.as_deref(), Some("plugin.wasm"));
@@ -344,6 +346,7 @@ mod tests {
         let expected_perms = [
             Capability::NetHttp,
             Capability::MediaSource,
+            Capability::MediaEnhance,
             Capability::ReadState,
             Capability::ControlPlayback,
             Capability::Secrets,

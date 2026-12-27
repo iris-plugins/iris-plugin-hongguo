@@ -1,16 +1,17 @@
 {
   "id": "hongguo.drama",
   "name": "红果短剧",
-  "version": "0.3.4",
+  "version": "0.0.5",
   "protocol": 2,
   "abi": 2,
-  "api_version": "0.0.3",
+  "api_version": "0.0.9",
   "author": "Community",
   "description": "红果短剧专用追剧插件：在 Iris 浏览页按推荐 / 榜单 / 分类 / 收藏 / 历史浏览短剧，播放列表按集号排开；扫码登录后收藏和观看记录与手机同步、竖屏 9:16 / 横屏 16:9 / 沉浸置顶三套预设、加密 MP4 边下边解与顶部定时弹幕。",
   "entry": "plugin.wasm",
   "permissions": [
     "net_http",
     "media_source",
+    "media_enhance",
     "read_state",
     "control_playback",
     "secrets",
@@ -174,6 +175,13 @@
     "workspace_changed"
   ],
   "settings_command_id": "settings",
+  "viewport_gestures": {
+    "swipe_up": "next_episode",
+    "swipe_down": "prev_episode",
+    "swipe_left": "next_drama",
+    "swipe_right": "prev_drama",
+    "double_click": "toggle_favorite"
+  },
   "commands": [
     {
       "id": "toggle_favorite",
@@ -223,6 +231,12 @@
       "subtitle": "切换到当前短剧的上一集",
       "shortcut_hint": "K",
       "context_menu": false
+    },
+    {
+      "id": "prev_drama",
+      "shortcut_hint": "Shift+N",
+      "title": "上一部短剧",
+      "subtitle": "切换到片单中的上一部短剧"
     },
     {
       "id": "next_drama",
