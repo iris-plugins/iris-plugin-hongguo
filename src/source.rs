@@ -481,24 +481,16 @@ pub fn build_drama_episodes_page(
         .build())
 }
 
-/// Constructs [`ResolvedMedia`] (`StreamSource::RandomAccess` + episode `playlist`) for playback.
-///
-/// - Encodes `StreamBlobPayload::Ready` (or falls back to `StreamBlobPayload::LazyProbe` if the
-///   compact plan exceeds [`STREAM_CONTEXT_SOFT_LIMIT`]) and transfers the blob handle.
-/// - Sets `size: Some(WireU64(plan.virtual_size))` so Iris relay emits `Accept-Ranges: bytes`.
-/// - Populates `playlist` with drama episodes (capped by [`RESOLVED_MEDIA_JSON_BUDGET`] and
-///   [`MAX_PLAYLIST_ENTRIES`]) so `PageUp`/`PageDown` and `on_eof: "next"` work natively.
-#[allow(clippy::too_many_arguments)]
-pub fn build_resolved_media<H: Host>(
+/// Share the same readable episode stream with the host's isolated preview.
+/// Playlist construction and playback state remain exclusive to a real open.
+pub fn episode_stream<H: Host>(
     host: &mut H,
-    detail: &DramaDetail,
     ep: &EpisodeInfo,
     selected: &SelectedStream,
     plan: &Mp4StreamingPlan,
     lazy_fallback: LazyFallbackInfo<'_>,
-    active_quality: QualityPref,
     now_ms: u64,
-) -> Result<ResolvedMedia, ErrorCode> {
+) -> Result<StreamBuilder, ErrorCode> {
     let headers = media_download_headers();
     let ready_payload = StreamBlobPayload::Ready {
         url: selected.primary_url.clone(),
@@ -540,16 +532,8 @@ pub fn build_resolved_media<H: Host>(
         None
     };
 
-    let ep_num = ep.index.max(1);
-    let drama_title = clean_or_fallback(&detail.title, &detail.series_id);
-    let stream_title = if detail.total_episodes() > 0 {
-        format!("{drama_title} · 第 {ep_num}/{} 集", detail.total_episodes())
-    } else {
-        format!("{drama_title} · 第 {ep_num} 集")
-    };
-
     let resource_id = format!("ep_{}.mp4", sanitize_resource_part(&ep.vid));
-    let builder = StreamBuilder::random_access(
+    Ok(StreamBuilder::random_access(
         resource_id,
         Some(plan.virtual_size),
         StreamContext {
@@ -559,14 +543,43 @@ pub fn build_resolved_media<H: Host>(
             transports: vec![Capability::NetHttp],
             expires_unix_ms,
         },
-    )
-    .source_entry(SOURCE_ID, episode_entry_id(&detail.series_id, &ep.vid))
-    .title(sanitize_single_line(&stream_title, 256))
-    .kind(SourceEntryKind::Video)
-    .variants(
-        quality_variants(),
-        Some(active_quality.as_str().to_string()),
-    );
+    ))
+}
+
+/// Constructs [`ResolvedMedia`] (`StreamSource::RandomAccess` + episode `playlist`) for playback.
+///
+/// - Encodes `StreamBlobPayload::Ready` (or falls back to `StreamBlobPayload::LazyProbe` if the
+///   compact plan exceeds [`STREAM_CONTEXT_SOFT_LIMIT`]) and transfers the blob handle.
+/// - Sets `size: Some(WireU64(plan.virtual_size))` so Iris relay emits `Accept-Ranges: bytes`.
+/// - Populates `playlist` with drama episodes (capped by [`RESOLVED_MEDIA_JSON_BUDGET`] and
+///   [`MAX_PLAYLIST_ENTRIES`]) so `PageUp`/`PageDown` and `on_eof: "next"` work natively.
+#[allow(clippy::too_many_arguments)]
+pub fn build_resolved_media<H: Host>(
+    host: &mut H,
+    detail: &DramaDetail,
+    ep: &EpisodeInfo,
+    selected: &SelectedStream,
+    plan: &Mp4StreamingPlan,
+    lazy_fallback: LazyFallbackInfo<'_>,
+    active_quality: QualityPref,
+    now_ms: u64,
+) -> Result<ResolvedMedia, ErrorCode> {
+    let ep_num = ep.index.max(1);
+    let drama_title = clean_or_fallback(&detail.title, &detail.series_id);
+    let stream_title = if detail.total_episodes() > 0 {
+        format!("{drama_title} · 第 {ep_num}/{} 集", detail.total_episodes())
+    } else {
+        format!("{drama_title} · 第 {ep_num} 集")
+    };
+
+    let builder = episode_stream(host, ep, selected, plan, lazy_fallback, now_ms)?
+        .source_entry(SOURCE_ID, episode_entry_id(&detail.series_id, &ep.vid))
+        .title(sanitize_single_line(&stream_title, 256))
+        .kind(SourceEntryKind::Video)
+        .variants(
+            quality_variants(),
+            Some(active_quality.as_str().to_string()),
+        );
 
     // Populate playlist entries safely within Iris's 64 KiB MESSAGE_LIMIT and 1000-entry host cap
     // using O(1) incremental byte-budget accounting per entry (avoids O(N^2) JSON re-serialization

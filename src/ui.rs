@@ -387,12 +387,19 @@ pub fn build_statuses(persisted: &PluginPersistedState, view: &UiViewState) -> V
     badges
 }
 
-/// Builds the 5 icon-only toolbar buttons (Iris shows them when the video is >= ~620 px wide).
+/// The host projects marked buttons into the active stream’s portrait window in this order.
 pub fn build_toolbar(persisted: &PluginPersistedState, view: &UiViewState) -> Vec<ToolbarButton> {
     let is_fav = view
         .now_playing
         .as_ref()
         .is_some_and(|np| persisted.is_favorite(&np.series_id));
+    let speed = persisted.settings.playback_speed();
+    let changed_speed = (speed - 1.0).abs() > 0.01;
+    let speed_label = if changed_speed {
+        format_speed_label(speed)
+    } else {
+        "倍速".to_owned()
+    };
     vec![
         ToolbarButtonBuilder::new("hg_tb_lib", "片库", ACT_LIBRARY)
             .icon("filmstrip")
@@ -409,6 +416,7 @@ pub fn build_toolbar(persisted: &PluginPersistedState, view: &UiViewState) -> Ve
             .build(),
         ToolbarButtonBuilder::new("hg_tb_eps", "选集", ACT_OPEN_EPISODES)
             .icon("layers")
+            .portrait_rail(true)
             .tooltip("查看本剧全部剧集")
             .build(),
         ToolbarButtonBuilder::new(
@@ -417,6 +425,7 @@ pub fn build_toolbar(persisted: &PluginPersistedState, view: &UiViewState) -> Ve
             ACT_TOGGLE_FAVORITE,
         )
         .icon(if is_fav { "star-fill" } else { "star" })
+        .portrait_rail(true)
         .active(is_fav)
         .accent(is_fav)
         .tooltip(if is_fav {
@@ -425,6 +434,22 @@ pub fn build_toolbar(persisted: &PluginPersistedState, view: &UiViewState) -> Ve
             "收藏这部剧"
         })
         .build(),
+        ToolbarButtonBuilder::new("hg_tb_danmaku", "弹幕", ACT_TOGGLE_DANMAKU)
+            .icon("subtitles")
+            .portrait_rail(true)
+            .active(persisted.settings.danmaku_enabled)
+            .tooltip(if persisted.settings.danmaku_enabled {
+                "关闭弹幕"
+            } else {
+                "开启弹幕"
+            })
+            .build(),
+        ToolbarButtonBuilder::new("hg_tb_speed", speed_label, ACT_CYCLE_SPEED)
+            .icon("sliders")
+            .portrait_rail(true)
+            .active(changed_speed)
+            .tooltip(format!("切换倍速 · {}", format_speed_label(speed)))
+            .build(),
     ]
 }
 
@@ -1184,12 +1209,12 @@ mod tests {
                     );
                 }
                 Widget::Divider
-                | Widget::Progress { .. }
-                | Widget::Slider { .. }
                 | Widget::RichText { .. }
                 | Widget::Collection { .. }
                 | Widget::TextArea { .. }
                 | Widget::Document { .. }
+                | Widget::Progress { .. }
+                | Widget::Slider { .. }
                 | Widget::Link { .. } => {}
             }
         }
@@ -1498,7 +1523,35 @@ mod tests {
         assert_eq!(statuses[0].text, "第 6/78 集");
 
         let toolbar = build_toolbar(&persisted, &view);
-        assert_eq!(toolbar.len(), 5);
+        assert_eq!(toolbar.len(), 7);
+        assert_eq!(
+            toolbar
+                .iter()
+                .filter(|b| b.portrait_rail)
+                .map(|b| b.action_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                ACT_OPEN_EPISODES,
+                ACT_TOGGLE_FAVORITE,
+                ACT_TOGGLE_DANMAKU,
+                ACT_CYCLE_SPEED
+            ]
+        );
+        assert_eq!(
+            toolbar
+                .iter()
+                .find(|b| b.action_id == ACT_TOGGLE_DANMAKU)
+                .unwrap()
+                .active,
+            persisted.settings.danmaku_enabled
+        );
+        let mut faster = persisted.clone();
+        faster.settings.speed_index = 1;
+        assert!(
+            build_toolbar(&faster, &view)
+                .iter()
+                .any(|b| b.action_id == ACT_CYCLE_SPEED && b.label == "1.25×" && b.active)
+        );
         let mut tb_ids = BTreeSet::new();
         for btn in &toolbar {
             assert!(is_valid_id(&btn.id));

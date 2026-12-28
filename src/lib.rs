@@ -85,13 +85,13 @@ use crate::{
         ACT_REFRESH, ACT_RESET_DEVICE, ACT_SEARCH_CLEAR, ACT_SEARCH_SEASONS, ACT_SEARCH_SUBMIT,
         ACT_SYNC_NOW, ACT_TAB_CATEGORY, ACT_TAB_RANK, ACT_TAB_RECOMMEND, ACT_TAB_SEARCH,
         ACT_THEME_PICK, ALL_SOURCE_IDS, CMD_CYCLE_SPEED, CMD_EXIT_PRESET, CMD_LIBRARY,
-        CMD_NEXT_DRAMA, CMD_NEXT_EPISODE, CMD_PREV_DRAMA, CMD_PREV_EPISODE, CMD_SEARCH,
-        CMD_SETTINGS, CMD_TOGGLE_DANMAKU, CMD_TOGGLE_DRAWER, CMD_TOGGLE_FAVORITE,
-        CMD_TOGGLE_IMMERSE, CMD_TOGGLE_ORIENTATION, DANMAKU_TRACK_ID, MODAL_LOGIN_ID,
-        MODAL_SETTINGS_ID, PRESET_IMMERSE, PRESET_LANDSCAPE, PRESET_PORTRAIT, SOURCE_CATEGORY,
-        SOURCE_FAVORITES, SOURCE_HISTORY, SOURCE_ID, SOURCE_RANK, format_speed_label,
-        is_own_source, next_orientation_preset, next_speed, normalize_preset_id,
-        preset_short_label, recommended_preset_for_orientation,
+        CMD_NEXT_DRAMA, CMD_NEXT_EPISODE, CMD_PORTRAIT_WINDOW, CMD_PREV_DRAMA, CMD_PREV_EPISODE,
+        CMD_RESTORE_WINDOW, CMD_SEARCH, CMD_SETTINGS, CMD_TOGGLE_DANMAKU, CMD_TOGGLE_DRAWER,
+        CMD_TOGGLE_FAVORITE, CMD_TOGGLE_IMMERSE, CMD_TOGGLE_ORIENTATION, DANMAKU_TRACK_ID,
+        MODAL_LOGIN_ID, MODAL_SETTINGS_ID, PRESET_IMMERSE, PRESET_LANDSCAPE, PRESET_PORTRAIT,
+        SOURCE_CATEGORY, SOURCE_FAVORITES, SOURCE_HISTORY, SOURCE_ID, SOURCE_RANK,
+        format_speed_label, is_own_source, next_orientation_preset, next_speed,
+        normalize_preset_id, preset_short_label, recommended_preset_for_orientation,
     },
     source::{
         ENTRY_ACT_FAV_TOGGLE, FolderPath, LazyFallbackInfo, ListedDrama, ResolveTarget,
@@ -168,6 +168,10 @@ const MAX_DETAIL_CACHE: usize = 24;
 
 /// In-memory LRU capacity for prefetched episode [`ResolvedPlayModel`] entries.
 const MAX_PLAY_MODEL_CACHE: usize = 32;
+
+/// Allow two intervening swipes for a metadata request. Only immediate
+/// neighbors are submitted for video read-ahead.
+const LINK_LOOKAHEAD: i32 = 3;
 
 /// Safety margin before upstream `url_expire` (60s) when reusing a cached play model.
 const PLAY_MODEL_EXPIRE_MARGIN_MS: u64 = 60 * 1_000;
@@ -254,6 +258,8 @@ iris_plugin_sdk::export_typed_plugin!(HongguoPlugin, |plugin, event| {
 #[derive(Clone, Default)]
 struct WindowCtx {
     current_media: Option<(Id, Generation)>,
+    // The shared control store can be resolving another window's episode.
+    opened_vid: Option<String>,
     overlay_generation: Option<Generation>,
     overlay_window: Option<OverlayWindow>,
     sidebar_open: bool,
@@ -382,10 +388,17 @@ enum HttpJobKind {
     },
     ResolveDetail(Box<ResolvePipeline>),
     ResolveVideoTab(Box<ResolvePipeline>),
+    PreloadEpisodes {
+        window: Id,
+        series_id: String,
+        batch: Vec<String>,
+    },
     ResolveFallbackPlay(Box<ResolvePipeline>),
     ResolveMp4Probe(Box<ResolvePipeline>),
-    WarmModels(Vec<String>),
-    WarmHead(String),
+    PreviewHeader {
+        preload_id: Id,
+        url: String,
+    },
     Danmaku {
         series_id: String,
         vid: String,
@@ -557,9 +570,6 @@ pub struct HongguoControlPlugin {
     view: UiViewState,
     detail_cache: VecDeque<DramaDetail>,
     play_model_cache: VecDeque<CachedPlayModel>,
-    // Only exact signed URLs are reusable. Never persist these bytes or URLs.
-    warm_heads: BTreeMap<String, HttpDone>,
-    playing_quality: Option<QualityPref>,
     danmaku_cache: Option<EpisodeDanmakuCache>,
     in_flight_http: BTreeMap<Id, PendingHttp>,
     device_reg_in_flight: bool,
@@ -670,7 +680,6 @@ impl HongguoControlPlugin {
         }
         self.pending_after_device.clear();
         self.play_model_cache.clear();
-        self.stop_warming(host);
         self.device_reg_in_flight = false;
         self.windows.clear();
         self.active_window = None;
@@ -696,6 +705,7 @@ impl HongguoControlPlugin {
     ) -> Result<Vec<HostCommand>, ErrorCode> {
         match event {
             HostEvent::WindowClosed { window } => {
+                self.cancel_episode_links(host, window);
                 self.windows.remove(window);
                 if self.active_window == Some(window) {
                     self.active_window = None;
@@ -716,6 +726,7 @@ impl HongguoControlPlugin {
                         |state, old, new| {
                             if old.media != new.media {
                                 state.current_media = None;
+                                state.opened_vid = None;
                                 state.overlay_generation = None;
                                 state.overlay_window = None;
                             }
@@ -776,11 +787,51 @@ impl HongguoControlPlugin {
                 }
                 self.push_ui_refresh(cmds);
             }
+            HostEvent::VideoPreloaded {
+                preload_id,
+                resource,
+            } => {
+                // The host already holds this range. No speculative playback,
+                // fallback retries or history mutation for previews.
+                if win.current_media.is_some()
+                    && self
+                        .view
+                        .now_playing
+                        .as_ref()
+                        .is_some_and(|np| np.opened && win.opened_vid.as_ref() == Some(&np.vid))
+                    && let Some((gesture, _, _)) =
+                        self.preview_target(&resource.url, self.now_ms(host))
+                {
+                    let mut headers = resource.headers;
+                    headers.push(("Range".into(), format!("bytes=0-{INITIAL_MP4_PROBE_END}")));
+                    let spec = HttpRequestSpec {
+                        url: resource.url.clone(),
+                        method: "GET",
+                        headers,
+                        body: None,
+                    };
+                    let _ = self.start_http(
+                        host,
+                        spec,
+                        HttpJobKind::PreviewHeader {
+                            preload_id,
+                            url: resource.url,
+                        },
+                        INITIAL_MP4_PROBE_END as usize + 1,
+                        true,
+                        None,
+                    );
+                    self.refill_episode_links(host, Some(gesture), cmds);
+                }
+            }
             HostEvent::MediaOpened {
                 generation,
                 snapshot,
             } => {
                 win.current_media = snapshot.media.map(|m| (m, generation));
+                win.opened_vid = snapshot
+                    .media
+                    .and_then(|_| self.view.now_playing.as_ref().map(|np| np.vid.clone()));
                 win.overlay_generation = snapshot.media.map(|_| generation);
                 win.overlay_window = None;
                 if let Some(np) = self.view.now_playing.as_mut() {
@@ -803,8 +854,14 @@ impl HongguoControlPlugin {
                 // Launch auto-danmaku & multi-season discovery outside SourceResolve's cancel scope.
                 self.ensure_danmaku_for_now_playing(host, win, cmds);
                 if let Some(detail) = self.playing_detail().cloned() {
+                    if snapshot.media.is_some() {
+                        let ready = self.episode_preloads(&detail, self.now_ms(host));
+                        if !ready.is_empty() {
+                            cmds.push(playback::preload_swipes(ready));
+                        }
+                        self.refill_episode_links(host, None, cmds);
+                    }
                     self.maybe_discover_seasons_for_detail(host, &detail, cmds);
-                    self.warm_neighbors(host, true);
                 }
                 self.push_ui_refresh(cmds);
             }
@@ -866,9 +923,9 @@ impl HongguoControlPlugin {
                 self.push_ui_refresh(cmds);
             }
             HostEvent::MediaClosed { .. } => {
-                self.stop_warming(host);
                 self.save_progress(host, cmds);
                 win.current_media = None;
+                win.opened_vid = None;
                 win.overlay_generation = None;
                 win.overlay_window = None;
                 self.view.now_playing = None;
@@ -1020,6 +1077,8 @@ impl HongguoControlPlugin {
                 cmds.push(playback::show_osd("已退回 Iris 默认模式"));
                 self.push_ui_refresh(cmds);
             }
+            CMD_PORTRAIT_WINDOW => cmds.push(playback::set_portrait_window(true)),
+            CMD_RESTORE_WINDOW => cmds.push(playback::set_portrait_window(false)),
             CMD_TOGGLE_ORIENTATION => {
                 let target = next_orientation_preset(self.view.active_preset.as_deref());
                 self.activate_preset_cmd(target, cmds);
@@ -1052,14 +1111,13 @@ impl HongguoControlPlugin {
                 ));
             }
             ACT_OPEN_EPISODES => {
-                if self.view.now_playing.is_some() {
-                    self.view.page = SidebarPage::Watching;
-                } else {
-                    self.view.page = SidebarPage::Discover;
-                    self.ensure_tab_loaded(host, cmds);
-                }
-                self.focus_plugin_sidebar(win, cmds);
-                self.push_ui_refresh(cmds);
+                // Iris owns the episode grid and its selection in both window layouts.
+                win.sidebar_open = true;
+                win.sidebar_mode = Some(SidebarTab::Playlist);
+                cmds.push(playback::focus_sidebar(
+                    Some(true),
+                    Some(SidebarTab::Playlist),
+                ));
             }
             CMD_NEXT_EPISODE => {
                 self.step_episode(1, cmds);
@@ -1224,7 +1282,6 @@ impl HongguoControlPlugin {
                     self.persisted.device.as_ref().map(|d| d.profile_id.clone());
                 self.persisted.device = None;
                 self.play_model_cache.clear();
-                self.stop_warming(host);
                 self.device_reg_cooldown_until_ms = 0;
                 self.device_last_rotated_ms = 0;
                 self.save_state(host, true);
@@ -1609,11 +1666,205 @@ impl HongguoControlPlugin {
         self.push_ui_refresh(cmds);
     }
 
-    fn step_episode(&mut self, delta: i32, cmds: &mut Vec<HostCommand>) {
-        if let Some(np) = self.view.now_playing.as_ref()
-            && let Some(detail) = self.playing_detail()
-            && let Some(adj) = detail.adjacent_episode(&np.vid, delta)
+    fn cancel_episode_links<H: Host>(&mut self, host: &mut H, window: Id) {
+        self.close_jobs(host, |job| {
+            matches!(&job.kind, HttpJobKind::PreloadEpisodes { window: owner, .. } if *owner == window)
+        });
+    }
+
+    /// A link missing for the very next swipe is urgent. Farther links
+    /// share control I/O with video read-ahead, so wait until the host
+    /// has the neighbor's header before starting that direction's batch.
+    fn refill_episode_links<H: Host>(
+        &mut self,
+        host: &mut H,
+        buffered: Option<iris_plugin_sdk::ViewportGesture>,
+        cmds: &mut Vec<HostCommand>,
+    ) {
+        use iris_plugin_sdk::ViewportGesture::{SwipeDown, SwipeUp};
+        let (Some(window), Some(np), Some(detail)) = (
+            self.active_window,
+            self.view.now_playing.as_ref(),
+            self.playing_detail(),
+        ) else {
+            return;
+        };
+        let now = self.now_ms(host);
+        let missing = (1..=LINK_LOOKAHEAD)
+            .flat_map(|distance| [distance, -distance])
+            .find_map(|delta| {
+                let ep = detail.adjacent_episode(&np.vid, delta)?;
+                self.get_cached_play_model(&ep.vid, now)
+                    .is_none()
+                    .then_some((ep, delta))
+            });
+        let Some((ep, delta)) = missing else { return };
+        let trigger = match delta {
+            1 | -1 => None,
+            n if n > 0 => Some(SwipeUp),
+            _ => Some(SwipeDown),
+        };
+        if buffered != trigger || self.get_cached_play_model(&np.vid, now).is_none() {
+            return;
+        }
+        if self.in_flight_http.values().any(|job| {
+            matches!(&job.kind, HttpJobKind::PreloadEpisodes { window: owner, series_id, batch }
+                if *owner == window && series_id == &detail.series_id && batch.contains(&ep.vid))
+        }) {
+            return;
+        }
+        let Some(device) = self.persisted.device.clone() else {
+            return;
+        };
+        let Some(endpoint) = device.active_sticky_host(now) else {
+            return;
+        };
+        let series_id = detail.series_id.clone();
+        let batch = self.collect_prefetch_vids(Some(detail), &ep.vid, delta.signum(), now);
+        // A non-adjacent jump can make the previous batch irrelevant.
+        // Only one background address request may run in this window.
+        self.cancel_episode_links(host, window);
+        let refs: Vec<_> = batch.iter().map(String::as_str).collect();
+        let count = batch.len();
+        if let Ok(spec) = self.with_rng(host, |rng| {
+            build_player_v5_request(&device, endpoint, &refs, now, rng)
+        }) && self
+            .start_http(
+                host,
+                spec,
+                HttpJobKind::PreloadEpisodes {
+                    window,
+                    series_id,
+                    batch,
+                },
+                MAX_API_BODY_BYTES,
+                false,
+                None,
+            )
+            .is_ok()
         {
+            cmds.push(HostCommand::Log {
+                level: LogLevel::Debug,
+                message: format!("episode batch requested distance={delta} count={count}"),
+            });
+        }
+    }
+
+    /// Select only fresh links in playback quality order. No speculative
+    /// resolve, playback state, or history update.
+    fn episode_preloads(
+        &self,
+        detail: &DramaDetail,
+        now: u64,
+    ) -> Vec<(
+        iris_plugin_sdk::ViewportGesture,
+        iris_plugin_sdk::api::RemoteResource,
+    )> {
+        self.neighbor_streams(detail, now)
+            .map(|(gesture, _, selected)| {
+                (
+                    gesture,
+                    iris_plugin_sdk::api::RemoteResource {
+                        url: selected.primary_url,
+                        headers: media_download_headers(),
+                        origin_grant: None,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn neighbor_streams<'a>(
+        &'a self,
+        detail: &'a DramaDetail,
+        now: u64,
+    ) -> impl Iterator<
+        Item = (
+            iris_plugin_sdk::api::v2::ViewportGesture,
+            &'a EpisodeInfo,
+            SelectedStream,
+        ),
+    > + 'a {
+        use iris_plugin_sdk::api::v2::ViewportGesture::{SwipeDown, SwipeUp};
+        [(SwipeUp, 1), (SwipeDown, -1)]
+            .into_iter()
+            .filter_map(move |(gesture, delta)| {
+                let ep = detail.adjacent_episode(&self.view.now_playing.as_ref()?.vid, delta)?;
+                let model = self.get_cached_play_model(&ep.vid, now)?;
+                let selected = select_best_stream(model, self.persisted.settings.quality).ok()?;
+                Some((gesture, ep, selected))
+            })
+    }
+
+    fn preview_target(
+        &self,
+        url: &str,
+        now: u64,
+    ) -> Option<(
+        iris_plugin_sdk::api::v2::ViewportGesture,
+        &EpisodeInfo,
+        SelectedStream,
+    )> {
+        self.neighbor_streams(self.playing_detail()?, now)
+            .find(|(_, _, sel)| sel.primary_url == url)
+    }
+
+    fn predecode_episode<H: Host>(
+        &self,
+        host: &mut H,
+        preload_id: Id,
+        url: &str,
+        header: HttpDone,
+    ) -> Option<HostCommand> {
+        if header.status != 206 {
+            return None;
+        }
+        let now = self.now_ms(host);
+        let (gesture, episode, selected) = self.preview_target(url, now)?;
+        let total = parse_total_size_from_headers(header.status, &header.headers, &header.body)?;
+        let ProbeStep::Ready {
+            boxes,
+            moov_box,
+            moov_bytes,
+            ftyp_bytes,
+        } = MoovProbe::new(total).feed_chunk(0, &header.body).ok()?
+        else {
+            return None;
+        };
+        let ftyp = ftyp_bytes
+            .as_ref()
+            .map(|(offset, bytes)| (*offset, bytes.as_slice()));
+        let plan = build_streaming_plan(total, &boxes, &moov_bytes, ftyp).ok()?;
+        let builder = crate::source::episode_stream(
+            host,
+            episode,
+            &selected,
+            &plan,
+            LazyFallbackInfo {
+                total_remote_size: total,
+                prefix: &[],
+                boxes: &boxes,
+                moov_box: &moov_box,
+                inline_ftyp: ftyp,
+            },
+            now,
+        )
+        .ok()?;
+        Some(playback::predecode_video(
+            preload_id,
+            gesture,
+            Some(builder.build().stream.source),
+        ))
+    }
+
+    fn step_episode(&mut self, delta: i32, cmds: &mut Vec<HostCommand>) {
+        // Gestures, toolbar and shortcuts navigate the same drama. Falling through
+        // to the host queue here could open an unrelated item or wrap the series.
+        let Some((np, detail)) = self.view.now_playing.as_ref().zip(self.playing_detail()) else {
+            cmds.push(playback::show_osd("当前剧集信息不可用"));
+            return;
+        };
+        if let Some(adj) = detail.adjacent_episode(&np.vid, delta) {
             let title = format!("{} · 第 {} 集", detail.title, adj.index.max(1));
             cmds.push(playback::open_source_entry(
                 SOURCE_ID,
@@ -1628,11 +1879,11 @@ impl HongguoControlPlugin {
             )));
             return;
         }
-        cmds.push(if delta > 0 {
-            HostCommand::OpenNext
+        cmds.push(playback::show_osd(if delta > 0 {
+            "已经是最后一集"
         } else {
-            HostCommand::OpenPrevious
-        });
+            "已经是第一集"
+        }));
     }
 
     fn step_drama(&mut self, forward: bool, cmds: &mut Vec<HostCommand>) {
@@ -2078,7 +2329,6 @@ impl HongguoControlPlugin {
         self.last_rotated_profile_id = self.persisted.device.as_ref().map(|d| d.profile_id.clone());
         self.persisted.device = None;
         self.play_model_cache.clear();
-        self.stop_warming(host);
         self.device_reg_cooldown_until_ms = 0;
         self.device_last_rotated_ms = now;
         self.save_state(host, false);
@@ -2761,7 +3011,7 @@ impl HongguoControlPlugin {
             if pipeline.player_v5_idx == 0
                 && pipeline.video_tab_idx == 0
                 && let Some(cached) = self.get_cached_play_model(&vid, now)
-                && let Ok(selected) = select_best_stream(&cached, pipeline.quality)
+                && let Ok(selected) = select_best_stream(cached, pipeline.quality)
             {
                 pipeline.selected = Some(selected);
                 pipeline.from_play_cache = true;
@@ -2785,7 +3035,7 @@ impl HongguoControlPlugin {
             }
 
             if let Some(api_host) = pipeline.playback_hosts.get(pipeline.player_v5_idx).cloned() {
-                let batch_vids = self.collect_prefetch_vids(pipeline.detail.as_ref(), &vid, now);
+                let batch_vids = self.collect_prefetch_vids(pipeline.detail.as_ref(), &vid, 0, now);
                 let batch_refs: Vec<&str> = batch_vids.iter().map(String::as_str).collect();
                 let built = self.with_rng(host, |rng| {
                     build_player_v5_request(device, &api_host, &batch_refs, now, rng)
@@ -2866,89 +3116,6 @@ impl HongguoControlPlugin {
         self.start_mp4_probe_range(host, pipeline, cmds);
     }
 
-    fn stop_warming<H: Host>(&mut self, host: &mut H) {
-        self.close_jobs(host, |job| {
-            matches!(
-                job.kind,
-                HttpJobKind::WarmHead(_) | HttpJobKind::WarmModels(_)
-            )
-        });
-        self.warm_heads.clear();
-    }
-
-    fn warm_neighbors<H: Host>(&mut self, host: &mut H, refresh: bool) {
-        if refresh {
-            self.stop_warming(host);
-        }
-        let (Some(np), Some(detail), Some(quality)) = (
-            &self.view.now_playing,
-            self.playing_detail(),
-            self.playing_quality,
-        ) else {
-            return;
-        };
-        let vids = [1, -1]
-            .into_iter()
-            .filter_map(|delta| detail.adjacent_episode(&np.vid, delta))
-            .map(|e| e.vid.clone())
-            .collect::<Vec<_>>();
-        let now = self.now_ms(host);
-        let mut missing = Vec::new();
-        for vid in vids {
-            let Some(model) = self.get_cached_play_model(&vid, now) else {
-                missing.push(vid);
-                continue;
-            };
-            let Ok(stream) = select_best_stream(&model, quality) else {
-                continue;
-            };
-            let url = stream.primary_url;
-            if self.warm_heads.contains_key(&url)
-                || self
-                    .in_flight_http
-                    .values()
-                    .any(|j| matches!(&j.kind,HttpJobKind::WarmHead(u) if u==&url))
-            {
-                continue;
-            }
-            let mut headers = media_download_headers();
-            headers.push(("Range".into(), format!("bytes=0-{INITIAL_MP4_PROBE_END}")));
-            let spec = HttpRequestSpec {
-                method: "GET",
-                url: url.clone(),
-                headers,
-                body: None,
-            };
-            let _ = self.start_http(
-                host,
-                spec,
-                HttpJobKind::WarmHead(url),
-                (INITIAL_MP4_PROBE_END + 1) as usize,
-                true,
-                None,
-            );
-        }
-        if refresh
-            && !missing.is_empty()
-            && let Some(device) = self.persisted.device.clone()
-        {
-            let api = device.active_sticky_host(now).unwrap_or(VIDEO_TAB_HOSTS[0]);
-            let refs = missing.iter().map(String::as_str).collect::<Vec<_>>();
-            if let Ok(spec) = self.with_rng(host, |rng| {
-                build_player_v5_request(&device, api, &refs, now, rng)
-            }) {
-                let _ = self.start_http(
-                    host,
-                    spec,
-                    HttpJobKind::WarmModels(missing),
-                    MAX_API_BODY_BYTES,
-                    false,
-                    None,
-                );
-            }
-        }
-    }
-
     fn start_mp4_probe_range<H: Host>(
         &mut self,
         host: &mut H,
@@ -2989,17 +3156,6 @@ impl HongguoControlPlugin {
             return;
         };
 
-        if pipeline.probe_range_start == 0
-            && pipeline.probe_range_end == INITIAL_MP4_PROBE_END
-            && let Some(done) = self.warm_heads.remove(&url)
-        {
-            pipeline.warm_prefix = done.body.clone();
-            self.handle_mp4_probe_completion(host, &mut pipeline, Ok(done), cmds);
-            return;
-        }
-        if pipeline.probe_range_start == 0 {
-            pipeline.warm_prefix.clear();
-        }
         let mut headers = media_download_headers();
         headers.push((
             "Range".into(),
@@ -3687,6 +3843,57 @@ impl HongguoControlPlugin {
                     }
                 }
             }
+            HttpJobKind::PreloadEpisodes {
+                window,
+                series_id,
+                batch,
+            } => {
+                // Control HTTP survives a media change. The link cache is keyed
+                // by episode, so a reply during the gap between two opens is
+                // useful even though there is no active video to notify yet.
+                let Some(np) = self.view.now_playing.as_ref() else {
+                    return;
+                };
+                if self.active_window != Some(window)
+                    || np.series_id != series_id
+                    || (np.opened && win.opened_vid.as_ref().is_some_and(|vid| vid != &np.vid))
+                {
+                    return;
+                }
+                let publish = np.opened
+                    && win.current_media.is_some()
+                    && win.opened_vid.as_ref() == Some(&np.vid);
+                let (Ok(done), Some(first)) = (outcome, batch.first()) else {
+                    return;
+                };
+                let Ok((primary, extras)) =
+                    parse_player_v5_batch_response(&done.body, first, &batch)
+                else {
+                    return;
+                };
+                let now = self.now_ms(host);
+                let before = self
+                    .playing_detail()
+                    .filter(|_| publish)
+                    .map(|detail| self.episode_preloads(detail, now));
+                let mut added = 0;
+                for (vid, model) in std::iter::once((first.clone(), primary)).chain(extras) {
+                    if self.get_cached_play_model(&vid, now).is_none() {
+                        self.cache_play_model(vid, model, now);
+                        added += 1;
+                    }
+                }
+                cmds.push(HostCommand::Log {
+                    level: LogLevel::Debug,
+                    message: format!("episode batch cached count={added}"),
+                });
+                if let (Some(before), Some(detail)) = (before, self.playing_detail()) {
+                    let ready = self.episode_preloads(detail, now);
+                    if ready != before {
+                        cmds.push(playback::preload_swipes(ready));
+                    }
+                }
+            }
             HttpJobKind::ResolveVideoTab(mut pipeline) => {
                 let vid = pipeline
                     .episode
@@ -3818,33 +4025,12 @@ impl HongguoControlPlugin {
                     }
                 }
             }
-            HttpJobKind::WarmModels(vids) => {
-                if let Ok(done) = outcome
-                    && let Some(first) = vids.first()
-                    && let Ok((model, more)) =
-                        parse_player_v5_batch_response(&done.body, first, &vids)
+            HttpJobKind::PreviewHeader { preload_id, url } => {
+                if win.current_media.is_some()
+                    && let Ok(header) = outcome
+                    && let Some(command) = self.predecode_episode(host, preload_id, &url, header)
                 {
-                    let now = self.now_ms(host);
-                    self.cache_play_model(first.clone(), model, now);
-                    for (vid, model) in more {
-                        self.cache_play_model(vid, model, now);
-                    }
-                    self.warm_neighbors(host, false);
-                }
-            }
-            HttpJobKind::WarmHead(url) => {
-                if let Ok(done) = outcome
-                    && done.status == 206
-                    && self.warm_heads.len() < 2
-                    && done.headers.iter().any(|(k, v)| {
-                        k.eq_ignore_ascii_case("content-range") && v.starts_with("bytes 0-")
-                    })
-                    && parse_total_size_from_headers(done.status, &done.headers, &done.body)
-                        .is_some_and(|n| {
-                            n >= 16 && n.min(INITIAL_MP4_PROBE_END + 1) == done.body.len() as u64
-                        })
-                {
-                    self.warm_heads.insert(url, done);
+                    cmds.push(command);
                 }
             }
             HttpJobKind::ResolveMp4Probe(mut pipeline) => {
@@ -3969,6 +4155,9 @@ impl HongguoControlPlugin {
                 self.start_mp4_probe_range(host, cloned, cmds);
                 return;
             };
+            // Pass the actual initial probe to the playback store, including
+            // on cache misses. A CDN retry starts with its own probe.
+            pipeline.warm_prefix = done.body.clone();
             pipeline.probe = Some(MoovProbe::new(total));
         }
 
@@ -4081,7 +4270,6 @@ impl HongguoControlPlugin {
                     ep.duration_secs
                 };
 
-                self.playing_quality = Some(pipeline.quality);
                 // Keep how far the outgoing episode got before it is replaced.
                 self.save_progress(host, cmds);
                 self.view.now_playing = Some(NowPlayingState {
@@ -4914,7 +5102,7 @@ impl HongguoControlPlugin {
         });
     }
 
-    fn get_cached_play_model(&self, vid: &str, now_ms: u64) -> Option<ResolvedPlayModel> {
+    fn get_cached_play_model(&self, vid: &str, now_ms: u64) -> Option<&ResolvedPlayModel> {
         let entry = self.play_model_cache.iter().find(|e| e.vid == vid)?;
         let fresh = if entry.model.url_expire_secs > 0 {
             entry.model.url_expire_secs.saturating_mul(1000)
@@ -4922,20 +5110,19 @@ impl HongguoControlPlugin {
         } else {
             now_ms.saturating_sub(entry.cached_at_ms) < PLAY_MODEL_FALLBACK_TTL_MS
         };
-        fresh.then(|| entry.model.clone())
+        fresh.then_some(&entry.model)
     }
 
     fn evict_cached_play_model(&mut self, vid: &str) {
         self.play_model_cache.retain(|e| e.vid != vid);
     }
 
-    /// Collects `primary_vid` plus up to `MAX_PLAYER_V5_BATCH - 1` neighboring uncached episode
-    /// `vid`s from `detail` so one `multi_video_model/player/v1` round-trip prefetches the next
-    /// episodes cleanly.
+    /// Collect the requested episode and uncached neighbors in swipe order.
     fn collect_prefetch_vids(
         &self,
         detail: Option<&DramaDetail>,
         primary_vid: &str,
+        step: i32,
         now_ms: u64,
     ) -> Vec<String> {
         let mut out = Vec::with_capacity(MAX_PLAYER_V5_BATCH);
@@ -4948,13 +5135,14 @@ impl HongguoControlPlugin {
         let Some(pos) = detail.episodes.iter().position(|e| e.vid == primary_vid) else {
             return out;
         };
-        for ep in detail
-            .episodes
-            .get(pos + 1)
-            .into_iter()
-            .chain(detail.episodes[..pos].last())
-            .chain(detail.episodes.iter().skip(pos + 2))
-        {
+        // A direct open may resume in the middle of a drama. Include the
+        // previous episode after the next one. A refill proceeds in one direction.
+        let mut next = detail.episodes[pos + 1..].iter();
+        let mut prev = detail.episodes[..pos].iter().rev();
+        let first = if step < 0 { prev.next() } else { next.next() };
+        let opposite = if step == 0 { prev.next() } else { None };
+        let remaining = std::iter::from_fn(|| if step < 0 { prev.next() } else { next.next() });
+        for ep in first.into_iter().chain(opposite).chain(remaining) {
             if out.len() >= MAX_PLAYER_V5_BATCH {
                 break;
             }
@@ -5521,6 +5709,21 @@ mod tests {
             plugin.control.view_state().active_preset.as_deref(),
             Some(PRESET_PORTRAIT)
         );
+
+        for (id, enabled) in [(CMD_PORTRAIT_WINDOW, true), (CMD_RESTORE_WINDOW, false)] {
+            let out = plugin
+                .on_event(scoped_event(1, gen0, command(id)), &mut host)
+                .unwrap();
+            assert!(out.iter().any(|c| matches!(c, HostCommand::SetPortraitWindow { enabled: value } if *value == enabled)));
+            assert!(!out.iter().any(|c| matches!(
+                c,
+                HostCommand::ActivatePreset { .. } | HostCommand::SetPreset { .. }
+            )));
+            assert_eq!(
+                plugin.control.view_state().active_preset.as_deref(),
+                Some(PRESET_PORTRAIT)
+            );
+        }
 
         // CMD_TOGGLE_ORIENTATION switches portrait -> landscape via user-initiated Command.
         let cmds = plugin
@@ -6550,6 +6753,7 @@ mod tests {
             stream_plugin
                 .on_event(
                     HostEvent::StreamInit {
+                        preview_bytes: None,
                         session: Id(99),
                         generation: Generation::default(),
                         context_blob: sblob,
@@ -7560,10 +7764,14 @@ mod tests {
     }
 
     fn three_episode_detail() -> DramaDetail {
+        episode_detail(3)
+    }
+
+    fn episode_detail(count: u32) -> DramaDetail {
         DramaDetail {
             series_id: "7598772971283008537".into(),
             title: "续播测试剧".into(),
-            episodes: (1..=3)
+            episodes: (1..=count)
                 .map(|i| EpisodeInfo {
                     vid: format!("760000{i}"),
                     index: i,
@@ -7626,6 +7834,458 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(entries, vec![&expected]);
+        }
+    }
+
+    #[test]
+    fn media_opened_preloads_fresh_neighbors_in_swipe_order_without_opening_them() {
+        let (mut plugin, mut host, generation) = boot_control_plugin();
+        let detail = three_episode_detail();
+        plugin.control.cache_detail(detail.clone());
+        plugin.control.view.now_playing = Some(NowPlayingState {
+            series_id: detail.series_id.clone(),
+            vid: detail.episodes[1].vid.clone(),
+            episode_index: 2,
+            ..Default::default()
+        });
+        let now = plugin.control.now_ms(&mut host);
+        for ep in &detail.episodes {
+            let model = ResolvedPlayModel {
+                video_id: ep.vid.clone(),
+                duration_secs: 90.,
+                url_expire_secs: 0,
+                fallback_api_url: None,
+                candidates: vec![crate::api::parser::StreamCandidate {
+                    main_url: format!("https://v3.fqnovelvod.com/{}.mp4", ep.index),
+                    backup_url: None,
+                    definition: "720p".into(),
+                    codec: "h264".into(),
+                    width: 720,
+                    height: 1280,
+                    size: None,
+                    bitrate: 1000,
+                    spade_a: None,
+                    kid: None,
+                    encrypted: false,
+                }],
+            };
+            plugin.control.cache_play_model(ep.vid.clone(), model, now);
+        }
+        let commands = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    generation,
+                    HostEvent::MediaOpened {
+                        generation,
+                        snapshot: iris_plugin_sdk::api::v2::source::PlaybackSnapshot {
+                            media: Some(Id(700)),
+                            ..Default::default()
+                        },
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        let videos = commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                HostCommand::PreloadVideos {
+                    videos,
+                    swipe_targets,
+                } => {
+                    assert_eq!(swipe_targets.get(&SwipeUp), Some(&0));
+                    assert_eq!(swipe_targets.get(&SwipeDown), Some(&1));
+                    Some(videos)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            videos.iter().map(|v| v.url.as_str()).collect::<Vec<_>>(),
+            [
+                "https://v3.fqnovelvod.com/3.mp4",
+                "https://v3.fqnovelvod.com/1.mp4"
+            ]
+        );
+        assert!(
+            videos
+                .iter()
+                .all(|v| v.headers == media_download_headers() && v.origin_grant.is_none())
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|cmd| matches!(cmd, HostCommand::OpenSourceEntry { .. }))
+        );
+        assert!(
+            plugin
+                .control
+                .episode_preloads(&detail, now + PLAY_MODEL_FALLBACK_TTL_MS)
+                .is_empty()
+        );
+        use iris_plugin_sdk::api::v2::ViewportGesture::{SwipeDown, SwipeUp};
+        for (video, direction) in videos.iter().zip([SwipeUp, SwipeDown]) {
+            let (gesture, _, _) = plugin.control.preview_target(&video.url, now).unwrap();
+            assert_eq!(gesture, direction);
+        }
+        let emitted = plugin
+            .on_event(
+                scoped_event(
+                    1,
+                    generation,
+                    HostEvent::VideoPreloaded {
+                        preload_id: Id(820),
+                        resource: videos[0].clone(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(emitted.is_empty());
+        let header = take_http(&mut host, "/3.mp4");
+        assert!(
+            header
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("range") && v == "bytes=0-524287")
+        );
+        plugin.control.view.now_playing.as_mut().unwrap().vid = detail.episodes[0].vid.clone();
+        assert!(plugin.control.preview_target(&videos[0].url, now).is_none());
+        let stale = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            generation,
+            header.op,
+            206,
+            vec![("Content-Range".into(), "bytes 0-3/20".into())],
+            b"data",
+            true,
+        );
+        assert!(!stale.iter().any(|c| matches!(
+            c,
+            HostCommand::PredecodeVideo { .. } | HostCommand::ResolveStream { .. }
+        )));
+        let first = plugin.control.episode_preloads(&detail, now);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].1.url, "https://v3.fqnovelvod.com/2.mp4");
+    }
+
+    fn batch_body(episodes: &[EpisodeInfo]) -> Vec<u8> {
+        let mut models = json!({});
+        for ep in episodes {
+            let vid = &ep.vid;
+            models[vid] = json!({"video_model":json!({
+                "video_id":vid, "video_duration":90.0, "video_list":[
+                    {"definition":"720p","codec_type":"h264","main_url":format!("https://v3.fqnovelvod.com/{vid}.mp4")}
+                ]
+            }).to_string()});
+        }
+        serde_json::to_vec(&json!({"code":0,"data":{"1004":models}})).unwrap()
+    }
+
+    #[test]
+    fn link_lookahead_survives_handoff_without_restarting_or_notifying_the_old_episode() {
+        use iris_plugin_sdk::ViewportGesture::{SwipeDown, SwipeUp};
+        const ENDPOINT: &str = "/multi_video_model/player/v1";
+        let (mut plugin, mut host, generation) = boot_control_plugin();
+        let detail = episode_detail(12);
+        let mut device = test_device();
+        device.sticky_video_tab_host = Some(VIDEO_TAB_HOSTS[0].into());
+        device.sticky_host_until_ms = u64::MAX;
+        plugin.control.persisted.device = Some(device);
+        plugin.control.cache_detail(detail.clone());
+        let now = plugin.control.now_ms(&mut host);
+        for ep in &detail.episodes[..5] {
+            let (model, _) =
+                parse_player_v5_batch_response(&batch_body(std::slice::from_ref(ep)), &ep.vid, &[])
+                    .unwrap();
+            plugin.control.cache_play_model(ep.vid.clone(), model, now);
+        }
+        let open = |plugin: &mut HongguoPlugin, host: &mut DualTestHost, index: u64| {
+            let generation = Generation {
+                media: Id(index),
+                ..generation
+            };
+            plugin.control.view.now_playing = Some(NowPlayingState {
+                series_id: detail.series_id.clone(),
+                vid: detail.episodes[index as usize - 1].vid.clone(),
+                episode_index: index as u32,
+                ..Default::default()
+            });
+            send(
+                plugin,
+                host,
+                generation,
+                HostEvent::MediaOpened {
+                    generation,
+                    snapshot: iris_plugin_sdk::api::v2::source::PlaybackSnapshot {
+                        media: Some(Id(100 + index)),
+                        ..Default::default()
+                    },
+                },
+            )
+        };
+        for index in 1..=4 {
+            let commands = open(&mut plugin, &mut host, index);
+            let (videos, targets) = commands
+                .iter()
+                .find_map(|cmd| match cmd {
+                    HostCommand::PreloadVideos {
+                        videos,
+                        swipe_targets,
+                    } => Some((videos, swipe_targets)),
+                    _ => None,
+                })
+                .unwrap();
+            let current = Generation {
+                media: Id(index),
+                ..generation
+            };
+            let notify = |plugin: &mut HongguoPlugin, host: &mut DualTestHost, gesture| {
+                let pos = usize::from(targets[&gesture]);
+                send(
+                    plugin,
+                    host,
+                    current,
+                    HostEvent::VideoPreloaded {
+                        preload_id: Id(1000 + 2 * index + pos as u64),
+                        resource: videos[pos].clone(),
+                    },
+                );
+            };
+            if index > 1 {
+                notify(&mut plugin, &mut host, SwipeDown);
+            }
+            assert_eq!(count_http(&host, ENDPOINT), usize::from(index > 3));
+            notify(&mut plugin, &mut host, SwipeUp);
+            assert_eq!(count_http(&host, ENDPOINT), usize::from(index >= 3));
+        }
+        let request = take_http(&mut host, ENDPOINT);
+        let HttpJobKind::PreloadEpisodes { batch, .. } =
+            &plugin.control.in_flight_http[&request.op].kind
+        else {
+            panic!("expected a link batch")
+        };
+        assert_eq!(
+            batch,
+            &detail.episodes[5..10]
+                .iter()
+                .map(|ep| ep.vid.clone())
+                .collect::<Vec<_>>()
+        );
+        // A reply can arrive after the generation bump, before MediaOpened.
+        let new_generation = Generation {
+            media: Id(5),
+            ..generation
+        };
+        plugin.control.view.now_playing.as_mut().unwrap().opened = false;
+        let response = deliver_http_response(
+            &mut plugin,
+            &mut host,
+            new_generation,
+            request.op,
+            200,
+            vec![],
+            &batch_body(&detail.episodes[5..10]),
+            true,
+        );
+        assert!(!response.iter().any(|c| matches!(
+            c,
+            HostCommand::PreloadVideos { .. } | HostCommand::OpenSourceEntry { .. }
+        )));
+        assert!(
+            detail.episodes[5..10]
+                .iter()
+                .all(|ep| plugin.control.get_cached_play_model(&ep.vid, now).is_some())
+        );
+        let cmds = open(&mut plugin, &mut host, 5);
+        assert!(cmds.iter().any(|cmd| matches!(cmd,
+            HostCommand::PreloadVideos { videos, .. }
+                if videos.len() == 2 && videos[0].url.ends_with("7600006.mp4")
+                    && videos[1].url.ends_with("7600004.mp4")
+        )));
+        assert_eq!(count_http(&host, ENDPOINT), 0);
+    }
+
+    #[test]
+    fn reverse_link_refill_keeps_the_ready_neighbor_and_closes_with_its_window() {
+        let (mut plugin, mut host, generation) = boot_control_plugin();
+        let detail = episode_detail(12);
+        let mut device = test_device();
+        device.sticky_video_tab_host = Some(VIDEO_TAB_HOSTS[0].into());
+        device.sticky_host_until_ms = u64::MAX;
+        plugin.control.persisted.device = Some(device);
+        plugin.control.cache_detail(detail.clone());
+        let now = plugin.control.now_ms(&mut host);
+        for ep in &detail.episodes[6..] {
+            let (model, _) =
+                parse_player_v5_batch_response(&batch_body(std::slice::from_ref(ep)), &ep.vid, &[])
+                    .unwrap();
+            plugin.control.cache_play_model(ep.vid.clone(), model, now);
+        }
+        plugin.control.view.now_playing = Some(NowPlayingState {
+            series_id: detail.series_id.clone(),
+            vid: detail.episodes[6].vid.clone(),
+            episode_index: 7,
+            ..Default::default()
+        });
+        let cmds = send(
+            &mut plugin,
+            &mut host,
+            generation,
+            HostEvent::MediaOpened {
+                generation,
+                snapshot: iris_plugin_sdk::api::v2::source::PlaybackSnapshot {
+                    media: Some(Id(700)),
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(cmds.iter().any(
+            |cmd| matches!(cmd, HostCommand::PreloadVideos { videos, .. }
+            if videos.len() == 1 && videos[0].url.ends_with("7600008.mp4"))
+        ));
+        let call = take_http(&mut host, "/multi_video_model/player/v1");
+        let HttpJobKind::PreloadEpisodes { batch, .. } =
+            &plugin.control.in_flight_http[&call.op].kind
+        else {
+            panic!("expected a link batch")
+        };
+        assert_eq!(
+            batch,
+            &detail.episodes[1..6]
+                .iter()
+                .rev()
+                .map(|ep| ep.vid.clone())
+                .collect::<Vec<_>>()
+        );
+        for window in [Id(2), Id(1)] {
+            plugin
+                .on_event(HostEvent::WindowClosed { window }, &mut host)
+                .unwrap();
+            assert_eq!(host.inner.closed.contains(&call.op), window == Id(1));
+        }
+        assert!(!plugin.control.in_flight_http.contains_key(&call.op));
+    }
+
+    #[test]
+    fn missing_neighbor_refills_without_opening_or_overwriting_a_later_episode() {
+        let (mut plugin, mut host, generation) = boot_control_plugin();
+        let detail = three_episode_detail();
+        let mut device = test_device();
+        device.sticky_video_tab_host = Some(VIDEO_TAB_HOSTS[0].to_string());
+        device.sticky_host_until_ms = u64::MAX;
+        plugin.control.persisted.device = Some(device);
+        plugin.control.cache_detail(detail.clone());
+        let vid = &detail.episodes[0].vid;
+        let next = &detail.episodes[1].vid;
+        let body = batch_body(&detail.episodes[..2]);
+        let (model, _) = parse_player_v5_batch_response(&body, vid, &[]).unwrap();
+        let now = plugin.control.now_ms(&mut host);
+        plugin.control.cache_play_model(vid.clone(), model, now);
+        plugin.control.view.now_playing = Some(NowPlayingState {
+            series_id: detail.series_id.clone(),
+            vid: vid.clone(),
+            episode_index: 1,
+            ..Default::default()
+        });
+        for stale in [false, true] {
+            plugin.control.evict_cached_play_model(next);
+            let commands = plugin
+                .on_event(
+                    scoped_event(
+                        1,
+                        generation,
+                        HostEvent::MediaOpened {
+                            generation,
+                            snapshot: iris_plugin_sdk::api::v2::source::PlaybackSnapshot {
+                                media: Some(Id(9)),
+                                ..Default::default()
+                            },
+                        },
+                    ),
+                    &mut host,
+                )
+                .unwrap();
+            assert!(!commands.iter().any(|cmd| matches!(
+                cmd,
+                HostCommand::OpenSourceEntry { .. } | HostCommand::PreloadVideos { .. }
+            )));
+            let call = take_http(&mut host, "/multi_video_model/player/v1");
+            if stale {
+                plugin.control.view.now_playing.as_mut().unwrap().vid = next.clone();
+            }
+            let out = deliver_http_response(
+                &mut plugin,
+                &mut host,
+                generation,
+                call.op,
+                200,
+                vec![],
+                &body,
+                true,
+            );
+            assert_eq!(
+                plugin.control.get_cached_play_model(next, now).is_some(),
+                !stale
+            );
+            assert_eq!(
+                out.iter().any(
+                    |cmd| matches!(cmd, HostCommand::PreloadVideos {videos,..} if videos.len()==1)
+                ),
+                !stale
+            );
+        }
+    }
+
+    #[test]
+    fn episode_commands_follow_the_series_without_wrapping_or_opening_the_host_queue() {
+        let (mut plugin, mut host, gen0) = boot_control_plugin();
+        let detail = three_episode_detail();
+        plugin.control.cache_detail(detail.clone());
+        for (current, id, expected) in [
+            (1, CMD_PREV_EPISODE, None),
+            (1, CMD_NEXT_EPISODE, Some(2)),
+            (2, CMD_PREV_EPISODE, Some(1)),
+            (2, CMD_NEXT_EPISODE, Some(3)),
+            (3, CMD_NEXT_EPISODE, None),
+        ] {
+            plugin.control.view.now_playing = Some(NowPlayingState {
+                series_id: detail.series_id.clone(),
+                vid: format!("760000{current}"),
+                episode_index: current,
+                ..Default::default()
+            });
+            let out = plugin
+                .on_event(scoped_event(1, gen0, command(id)), &mut host)
+                .unwrap();
+            assert!(
+                !out.iter()
+                    .any(|c| matches!(c, HostCommand::OpenNext | HostCommand::OpenPrevious))
+            );
+            let targets: Vec<_> = out
+                .iter()
+                .filter_map(|c| match c {
+                    HostCommand::OpenSourceEntry {
+                        source_id,
+                        entry_id,
+                        ..
+                    } => {
+                        assert_eq!(source_id, SOURCE_ID);
+                        Some(entry_id.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let entries: Vec<_> = expected
+                .into_iter()
+                .map(|i| episode_entry_id(&detail.series_id, &format!("760000{i}")))
+                .collect();
+            assert_eq!(targets, entries);
+            if expected.is_none() {
+                assert!(out.iter().any(|c| matches!(c, HostCommand::ShowOsd { .. })));
+            }
         }
     }
 
