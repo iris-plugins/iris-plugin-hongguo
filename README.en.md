@@ -4,9 +4,17 @@
 
 The player uses timed comment counts, likes and short previews to build an activity curve. Hiding the overlay keeps the curve enabled. This requires the media enhancement permission.
 
-Hongguo 0.0.5 requires Iris v0.0.63 or later (plugin API 0.0.9). On the video surface, swipe up/down for the next/previous episode, left/right for the next/previous drama, or double-click to toggle favorites. Disable these in Mouse & Gestures → Plugin gestures. Adjacent episodes can fetch 512 KiB each into memory. A cover slides into view while playback starts.
+Hongguo 0.0.6 requires Iris with plugin API 0.0.10. On the video surface, swipe up/down for the next/previous episode, left/right for the next/previous drama, or double-click to toggle favorites. Disable these in Mouse & Gestures → Plugin gestures.
 
-A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player](https://github.com/Alpenl/iris) (Plugin API `0.0.9`). Compiled in pure Rust to `wasm32-unknown-unknown` with zero WASI and zero external processes, it brings native browse tabs, streaming encrypted MP4 playback, a binge-watching preset with three layouts, multi-season linking, optional QR account sync, and top timed danmaku.
+A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player](https://github.com/Alpenl/iris) (Plugin API `0.0.10`). Compiled in pure Rust to `wasm32-unknown-unknown` with zero WASI and zero external processes, it brings native browse tabs, streaming encrypted MP4 playback, a binge-watching preset with three layouts, multi-season linking, optional QR account sync, and top timed danmaku.
+
+## Portrait playback
+
+Use the Iris command palette to enter the portrait window or restore the previous window. The side rail exposes favorites, episode selection, danmaku and playback speed. Existing layout presets still control the workspace.
+
+Hongguo selects adjacent episodes and prepares upcoming batches of playback URLs. Iris reads video prefixes and decodes preview frames. During a swipe the preview shows the target frame when ready, or the cover while waiting. Cancelling a swipe or reaching a series boundary keeps the current episode.
+
+This branch pins the SDK to an Iris source revision. Use a host supporting API 0.0.10. Published packages retain their own minimum API requirements.
 
 ## Features
 
@@ -34,7 +42,7 @@ A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player]
 | `ui_sidebar` | Render the Account, Settings, Window Layout, and Multi-Season Switcher panel. |
 | `ui_modal` | Show the QR sign-in modal (`PixelGrid`) and Settings dialog. |
 | `ui_status` | Display episode position, orientation mode, speed, and danmaku status badges. |
-| `ui_toolbar` | Provide Library, Prev/Next Episode, Episodes, and Favorite toolbar buttons. |
+| `ui_toolbar` | Provide Library, Prev/Next Episode, Episodes, Favorite, Danmaku and Speed controls. |
 | `ui_overlay` | Emit windowed upper-band timed danmaku cues (`TimedCue`). |
 | `notifications` | Show toast/OSD feedback for favorites, layout switches, settings saves, and season transitions. |
 
@@ -51,7 +59,7 @@ A standalone **Hongguo Short Drama Wasm sandbox plugin** for [Iris Media Player]
 
 ## Compatibility & Verified Platforms
 
-- **Iris** · Protocol 2 / ABI 2 · API `0.0.9`.
+- **Iris** · Protocol 2 / ABI 2 · API `0.0.10`.
 - **Verified platforms**: Unit tests, Clippy (native + `wasm32-unknown-unknown`), manifest validation, and reproducible Wasm packaging verified on macOS, Windows, and Linux CI (`ubuntu-24.04`).
 
 ## Local Development & Reproducible Packaging

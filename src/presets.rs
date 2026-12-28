@@ -46,6 +46,8 @@ pub const MODAL_SETTINGS_ID: &str = "hongguo_settings";
 pub const DANMAKU_TRACK_ID: &str = "hongguo_danmaku";
 
 /// Declared command IDs (matching `plugin.json` `commands[].id`).
+pub const CMD_PORTRAIT_WINDOW: &str = "portrait_window";
+pub const CMD_RESTORE_WINDOW: &str = "restore_window";
 pub const CMD_LIBRARY: &str = "library";
 pub const CMD_NEXT_EPISODE: &str = "next_episode";
 pub const CMD_PREV_EPISODE: &str = "prev_episode";
@@ -63,14 +65,16 @@ pub const CMD_SETTINGS: &str = "settings";
 
 /// The first [`CONTEXT_COMMAND_COUNT`] commands act on the playing drama; Iris shows them as
 /// buttons under the playlist title and in the right-click menu.
-pub const CONTEXT_COMMAND_COUNT: usize = 4;
+pub const CONTEXT_COMMAND_COUNT: usize = 5;
 
-/// All 13 declared command IDs in manifest order.
-pub const ALL_COMMAND_IDS: [&str; 14] = [
+/// All declared command IDs in manifest order.
+pub const ALL_COMMAND_IDS: [&str; 16] = [
     CMD_TOGGLE_FAVORITE,
     CMD_TOGGLE_DANMAKU,
     CMD_CYCLE_SPEED,
     CMD_TOGGLE_ORIENTATION,
+    CMD_PORTRAIT_WINDOW,
+    CMD_RESTORE_WINDOW,
     CMD_LIBRARY,
     CMD_NEXT_EPISODE,
     CMD_PREV_EPISODE,
@@ -320,7 +324,7 @@ mod tests {
     use iris_plugin_sdk::api::{
         AspectMode, PresetDockStyle, PresetOnEof, PresetOsdAnchor, PresetSide, PresetThemeSpec,
         PresetWindowFrame, SidebarTab, ThemeMode, is_valid_hex_color, is_valid_id,
-        v2::{Capability, Manifest},
+        v2::{Capability, Manifest, ViewportGesture},
     };
     use std::collections::BTreeSet;
 
@@ -337,7 +341,18 @@ mod tests {
         assert_eq!(manifest.id, PLUGIN_ID);
         assert_eq!(manifest.name, "红果短剧");
         assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(manifest.api_version.as_deref(), Some("0.0.9"));
+        assert_eq!(manifest.api_version.as_deref(), Some("0.0.10"));
+        assert_eq!(
+            manifest.viewport_gestures,
+            [
+                (ViewportGesture::SwipeUp, CMD_NEXT_EPISODE.to_owned()),
+                (ViewportGesture::SwipeDown, CMD_PREV_EPISODE.to_owned()),
+                (ViewportGesture::SwipeLeft, CMD_NEXT_DRAMA.to_owned()),
+                (ViewportGesture::SwipeRight, CMD_PREV_DRAMA.to_owned()),
+                (ViewportGesture::DoubleClick, CMD_TOGGLE_FAVORITE.to_owned()),
+            ]
+            .into()
+        );
         assert_eq!(manifest.protocol, 2);
         assert_eq!(manifest.abi, 2);
         assert_eq!(manifest.entry.as_deref(), Some("plugin.wasm"));

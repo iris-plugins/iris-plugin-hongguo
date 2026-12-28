@@ -147,16 +147,15 @@ dependencies = [
 
 [[package]]
 name = "iris-api"
-version = "0.0.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2781547345e2a692df0bef733f98299ceccf9bc601b20a034cc408425e0e4eeb"
+version = "0.0.10"
+source = "git+https://github.com/Alpenl/iris.git?rev=6ce5e53a3042a6e770c106d56460234ae2e65012#6ce5e53a3042a6e770c106d56460234ae2e65012"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "iris-plugin-hongguo"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "aes",
  "base64",
@@ -172,9 +171,8 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-sdk"
-version = "0.0.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6ed620e83cb19410016ea9fd7e5647ff6d321efb79bf59e1c296497b02f81ab"
+version = "0.0.10"
+source = "git+https://github.com/Alpenl/iris.git?rev=6ce5e53a3042a6e770c106d56460234ae2e65012#6ce5e53a3042a6e770c106d56460234ae2e65012"
 dependencies = [
  "iris-api",
  "serde",

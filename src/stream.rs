@@ -617,6 +617,8 @@ pub struct HongguoStreamState {
     next_prefetch_key: u64,
     /// Next remote offset the read-ahead will fetch.
     prefetch_frontier: u64,
+    /// Preview stores only serve the host's bounded first-frame probe.
+    preview: bool,
     /// Remote end (exclusive) of the latest read that needed remote bytes.
     read_cursor: u64,
     /// Lets older tests check exact per-read HTTP accounting without read-ahead traffic.
@@ -654,7 +656,12 @@ impl HongguoStreamState {
             HostEvent::Init { role, .. } => {
                 self.role = Some(role);
             }
-            HostEvent::StreamInit { context_blob, .. } => {
+            HostEvent::StreamInit {
+                context_blob,
+                preview_bytes,
+                ..
+            } => {
+                self.preview = preview_bytes.is_some();
                 let bytes = match host.take_blob(context_blob) {
                     Ok(bytes) => bytes,
                     Err(_) => {
@@ -921,8 +928,11 @@ impl HongguoStreamState {
                 }
 
                 let fetch_start = remote_start;
-                let mut fetch_end_inclusive =
-                    compute_prefetch_end(plan, remote_start, remote_end_inclusive);
+                let mut fetch_end_inclusive = if self.preview {
+                    remote_end_inclusive
+                } else {
+                    compute_prefetch_end(plan, remote_start, remote_end_inclusive)
+                };
                 // Stop short of a read-ahead that already covers what follows.
                 if let Some(next_start) = self
                     .prefetches
@@ -1460,6 +1470,9 @@ impl HongguoStreamState {
     /// Keeps up to [`MAX_PREFETCHES_IN_FLIGHT`] read-ahead fetches running, at most
     /// [`PREFETCH_AHEAD_BYTES`] past the latest read. Call only from session-scoped events.
     fn top_up_prefetch<H: Host>(&mut self, host: &mut H) {
+        if self.preview {
+            return;
+        }
         #[cfg(test)]
         if self.read_ahead_off {
             return;
@@ -1481,9 +1494,14 @@ impl HongguoStreamState {
             let Some((start, run_end)) = next_remote_run(plan, self.prefetch_frontier) else {
                 return;
             };
-            let end_inclusive = run_end
-                .min(start.saturating_add(DEFAULT_REMOTE_CHUNK_BYTES as u64))
-                .saturating_sub(1);
+            // Let the first media read fit inside the same range as the
+            // initial MP4 probe. Subsequent reads use full-sized chunks.
+            let end = if start <= crate::INITIAL_MP4_PROBE_END {
+                crate::INITIAL_MP4_PROBE_END + 1
+            } else {
+                start.saturating_add(DEFAULT_REMOTE_CHUNK_BYTES as u64)
+            };
+            let end_inclusive = run_end.min(end).saturating_sub(1);
             self.prefetch_frontier = end_inclusive.saturating_add(1);
             let already = self.cache.covers(start, end_inclusive)
                 || self
@@ -2507,6 +2525,7 @@ mod tests {
             .handle_event(
                 host,
                 HostEvent::StreamInit {
+                    preview_bytes: None,
                     session: Id(1),
                     generation: Generation::default(),
                     context_blob: blob_id,
@@ -3301,6 +3320,56 @@ mod tests {
             assert!(!bytes.is_empty());
             assert_eq!(bytes, expected[..bytes.len()]);
         }
+    }
+
+    #[test]
+    fn preview_store_waits_for_demand_before_starting_any_http() {
+        let case = load_golden_cases().into_iter().next().unwrap();
+        let remote = decode_hex(&case.encrypted_mp4_hex);
+        let plan = probe_and_plan(&remote).plan;
+        let payload = StreamBlobPayload::Ready {
+            url: "https://v3.fqnovelvod.com/video.mp4".into(),
+            fallback_urls: Vec::new(),
+            headers: Vec::new(),
+            key: None,
+            prefix: Vec::new(),
+            plan_bytes: plan.to_compact_bytes(),
+        };
+        let mut state = HongguoStreamState::default();
+        let mut host = StreamMockHost::default();
+        state
+            .handle_event(&mut host, init_event(Role::Stream))
+            .unwrap();
+        let context_blob = host
+            .blob(&encode_stream_context(&payload).unwrap())
+            .unwrap();
+        state
+            .handle_event(
+                &mut host,
+                HostEvent::StreamInit {
+                    preview_bytes: Some(1024 * 1024),
+                    session: Id(1),
+                    generation: Generation::default(),
+                    context_blob,
+                },
+            )
+            .unwrap();
+        assert!(state.is_ready());
+        assert!(host.inner.tasks.is_empty());
+        let offset = plan
+            .segments
+            .iter()
+            .find_map(|part| match part {
+                VirtualSegment::Remote { virtual_start, .. } => Some(*virtual_start),
+                _ => None,
+            })
+            .unwrap();
+        state
+            .handle_event(&mut host, stream_read_event(2, offset, 1))
+            .unwrap();
+        let fetch = state.pending_reads.get(&Id(2)).unwrap();
+        assert_eq!(fetch.fetch_start, fetch.fetch_end_inclusive);
+        assert!(state.prefetches.is_empty());
     }
 
     #[test]
